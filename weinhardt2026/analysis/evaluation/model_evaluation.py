@@ -1,10 +1,7 @@
 import os
 import math
-import sys
 from typing import Callable, Optional
 
-import argparse
-import importlib
 import numpy as np
 import pandas as pd
 import torch
@@ -12,7 +9,7 @@ import matplotlib.pyplot as plt
 from scipy.stats import binomtest
 
 # standard methods and classes used for every model evaluation
-from spice import SpiceEstimator, csv_to_dataset, SpiceDataset
+from spice import SpiceEstimator, SpiceDataset
 from spice.utils.plotting import MODEL_COLORS, palette_colors
 
 

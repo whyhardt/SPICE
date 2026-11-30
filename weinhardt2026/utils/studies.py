@@ -166,7 +166,7 @@ def spice_estimator(spice_module, dataset_train, **overrides):
         n_experiments=len(dataset_train.xs[..., -2].unique()),
         n_reward_features=dataset_train.n_reward_features,
         loss_fn=getattr(spice_module, 'LOSS_FN', cross_entropy_loss),
-        embedding_size=32,
+        embedding_size=8,
         compiled_forward=False,
         device=DEVICE,
     )
@@ -176,7 +176,10 @@ def spice_estimator(spice_module, dataset_train, **overrides):
 
 
 def load_spice(path, spice_module, dataset_train):
-    estimator = spice_estimator(spice_module, dataset_train)
+    """The study's SPICE checkpoint; the embedding size is read from the checkpoint (checkpoints may differ from the default)."""
+    embedding = torch.load(path, map_location='cpu')['model'].get('participant_embedding.weight')
+    overrides = {} if embedding is None else dict(embedding_size=embedding.shape[-1])
+    estimator = spice_estimator(spice_module, dataset_train, **overrides)
     estimator.load_spice(path)
     return estimator
 

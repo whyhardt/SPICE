@@ -36,6 +36,8 @@ def load_dataset() -> SpiceDataset:
 
 
 def load_spice(path: str) -> SpiceEstimator:
+    """The kolff2025 SPICE checkpoint; the embedding size is read from the checkpoint (checkpoints may differ from the default)."""
+    embedding_size = torch.load(path, map_location='cpu')['model']['participant_embedding.weight'].shape[-1]
     estimator = SpiceEstimator(
         spice_class=SpiceModel,
         spice_config=CONFIG,
@@ -43,7 +45,7 @@ def load_spice(path: str) -> SpiceEstimator:
         n_reward_features=0,
         loss_fn=LOSS_FN,
         **ESTIMATOR_KWARGS,
-        embedding_size=8,
+        embedding_size=embedding_size,
         sindy_library_polynomial_degree=1,
         compiled_forward=False,
         device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'),

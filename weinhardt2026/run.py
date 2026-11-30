@@ -38,11 +38,10 @@ if __name__=='__main__':
     parser.add_argument('--gate_penalty', type=float, default=1e-2, help='L1 penalty on the individual-level gates of the RNN modules')
     parser.add_argument('--loss_kwargs', type=json.loads, default='{"label_smoothing": 0.01}', help='Learning rate')
     parser.add_argument('--ensemble', type=int, default=10, help='Number of independent members in the ensemble setup')
-    parser.add_argument('--embedding', type=int, default=32, help='Embedding size of participants')
-    
+    parser.add_argument('--embedding', type=int, default=8, help='Embedding size of participants')
+
     # SINDy training parameters
     parser.add_argument('--sindy_skip_refit', action='store_false', help='Refits the SINDy coefficients in Stage 2 training (default: True)')
-    parser.add_argument('--sindy_target', type=str, default='probabilities', choices=['probabilities', 'trajectories'], help="Stage 2 SGD objective: fit the RNN's output probabilities (default) or its hidden-state trajectories")
     parser.add_argument('--shooting_steps', type=int, default=100, help='Multi-step shooting horizon for Stage 2 SINDy refit (1=one-step-ahead, default: 100)')
     parser.add_argument('--sindy_weight', type=float, default=0., help='Weight for SINDy regularization during RNN training')
     parser.add_argument('--sindy_alpha', type=float, default=5e-4, help='Degree-weighted coefficient penalty strength (ridge alpha)')
@@ -235,7 +234,6 @@ if __name__=='__main__':
         sindy_ensemble_pruning=args.pruning_test,
         sindy_pruning_terms=args.pruning_terms,
         sindy_shooting_steps=args.shooting_steps,
-        sindy_target=args.sindy_target,
         sindy_ridge=True,
 
         # other parameters

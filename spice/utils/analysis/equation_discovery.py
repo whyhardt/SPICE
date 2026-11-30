@@ -46,6 +46,7 @@ columns are passed on to ``csv_to_dataset`` (``--df-choice``, ``--additional-inp
 """
 
 import argparse
+import hashlib
 import importlib
 import os
 import pickle
@@ -173,19 +174,31 @@ def cluster_seed(matrices, n_permutations=10000, grouping_alpha=0.05, min_carrie
     return results
 
 
+def seeds_fingerprint(matrices_per_seed):
+    """Hash of every seed's module matrices (terms, presence, values): identifies the seeds a cache was built on."""
+    digest = hashlib.sha256()
+    for matrices in matrices_per_seed:
+        for module in sorted(matrices):
+            digest.update(module.encode())
+            digest.update('|'.join(matrices[module]['terms']).encode())
+            for key in ('presence', 'values'):
+                digest.update(np.ascontiguousarray(matrices[module][key], dtype=np.float64).tobytes())
+    return digest.hexdigest()
+
+
 def cluster_seeds(matrices_per_seed, cache_path=None, n_jobs=8, **settings):
     """`cluster_seed` for every seed, in parallel. With `cache_path`, the result is cached there together with its
-    `settings` and reused only when the seeds and settings are unchanged."""
+    `settings` and reused only when the seeds (their matrices) and settings are unchanged."""
+    fingerprint = seeds_fingerprint(matrices_per_seed)
     if cache_path and os.path.exists(cache_path):
         with open(cache_path, 'rb') as file:
             cached = pickle.load(file)
-        if isinstance(cached, dict) and cached.get('settings') == settings \
-                and cached.get('n_seeds') == len(matrices_per_seed):
+        if isinstance(cached, dict) and cached.get('settings') == settings and cached.get('seeds') == fingerprint:
             return cached['clusters']
     clusters = Parallel(n_jobs=n_jobs)(delayed(cluster_seed)(matrices, **settings) for matrices in matrices_per_seed)
     if cache_path:
         with open(cache_path, 'wb') as file:
-            pickle.dump({'settings': settings, 'n_seeds': len(matrices_per_seed), 'clusters': clusters}, file)
+            pickle.dump({'settings': settings, 'seeds': fingerprint, 'clusters': clusters}, file)
     return clusters
 
 # ── Loading the seeds ───────────────────────────────────────────────
