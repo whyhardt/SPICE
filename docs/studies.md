@@ -86,7 +86,7 @@ The test blocks are set in `slurm_jobs/grid_search.sh` (`TEST_BLOCKS`) and in ea
 
 **SPICE hyperparameters.** All studies use one configuration (the defaults in `slurm_jobs/grid_search.sh`), with these deviations:
 - **`bruckner2025`, `weber2024`:** gate and feature penalties are 0. These studies use MSE, which is much smaller than cross-entropy in absolute terms, so the penalties would otherwise dominate the loss.
-- **`kolff2025`:** only a group model is fitted, so participant-level feature selection is redundant and gate and feature penalties are 0. `sindy_weight=0.01` instead adds a sparsifying pull on the dynamics. The model also uses a linear SINDy library (`--polynomial_degree 1`).
+- **`kolff2025`:** a group model (`--n_participants 1`) with a linear SINDy library (`--polynomial_degree 1`); the penalties are the defaults. In a group model the gates are global, so the gate penalty switches a module off for all apes at once: the `negotiation_given` module is kept in 8 of the 10 final seeds. Held-out prediction is the same as with gate and feature penalties at 0 and `sindy_weight=0.01` (the earlier configuration, archived in `params/archive_2026-12-01_sw0.01_gp0_fp0/`).
 
 ---
 

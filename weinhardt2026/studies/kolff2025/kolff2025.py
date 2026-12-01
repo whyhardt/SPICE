@@ -54,10 +54,6 @@ estimator = SpiceEstimator(
     ensemble_size=10,
     embedding_size=8,
     dropout=0.1,
-    # group model: gates are global constants, so their penalties are off; linear library
-    gate_penalty=0.,
-    feature_penalty=0.,
-    sindy_weight=0.01,
     sindy_library_polynomial_degree=1,
 
     device=device,

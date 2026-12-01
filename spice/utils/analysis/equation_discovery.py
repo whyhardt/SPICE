@@ -56,7 +56,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle
-from spice.utils.plotting import correlation_cmap, palette_colors
+from spice.utils.plotting import correlation_cmap, palette_colors, rate_cmap
 from joblib import Parallel, delayed
 from scipy.cluster.hierarchy import cophenet, dendrogram, fcluster
 from scipy.spatial.distance import squareform
@@ -72,8 +72,10 @@ from spice.utils.analysis.loading import load_estimator
 
 GROUP_COLORS = palette_colors(6)
 NEUTRAL = '#9a9a9a'
-# phi, shared by the equation matrix (within a mechanism) and the mechanism correlations (between mechanisms)
+# phi of the mechanism correlations; the equation matrix colours the inclusion probability (0..1, same scale's upper half)
 PHI_CMAP, PHI_NORM = correlation_cmap(), Normalize(-1, 1)
+INCLUSION_CMAP, INCLUSION_NORM = rate_cmap(), Normalize(0, 1)
+MECHANISM_EDGE = '#1f1f1f'
 
 
 def text_color(color):
@@ -261,34 +263,20 @@ def model_loader(spice_module, dataset, polynomial_degree=2):
 
 # ── Figures ─────────────────────────────────────────────────────────
 
-def mechanism_coefficients(module, group, seed_results, matrices_per_seed):
-    """Per signed term of `group`: its coefficients in the participants carrying all of `group`, pooled over the
-    seeds in which `group` lies inside a significant group (one value per participant and seed)."""
-    values = {term: [] for term in group}
-    for result, matrices in zip(seed_results, matrices_per_seed):
-        if not any(group <= found for found in result[module]['groups']):
-            continue
-        split = split_by_sign(matrices[module])
-        columns = {term: split['terms'].index(term) for term in group}
-        carriers = (split['presence'][:, list(columns.values())] > 0).all(axis=1)
-        for term, column in columns.items():
-            values[term].extend(split['values'][carriers, column])
-    return {term: np.asarray(v) for term, v in values.items()}
-
-
-def join_distances(module, group, seed_results):
-    """Per signed term of `group`: the distance (1 - phi) at which it first joins another member of `group`,
-    mean over the seeds in which `group` lies inside a significant group."""
-    per_term = {term: [] for term in group}
-    for result in seed_results:
-        r = result[module]
-        if not any(group <= found for found in r['groups']):
-            continue
-        position = {t: i for i, t in enumerate(r['terms'])}
-        for term in group:
-            others = [position[t] for t in group if t != term]
-            per_term[term].append(r['cophenetic'][position[term], others].min())
-    return {term: np.mean(d) for term, d in per_term.items()}
+def full_equation(module, carriers, matrices_per_seed, votes):
+    """The full equation of a mechanism's carriers (boolean mask over participants) in `module`: per generic term of
+    the module's library, its inclusion probability (share of carriers that carry the term by consensus, i.e. in
+    >= `votes` seeds, as the carriers themselves are defined; 1 for the mechanism's own terms) and its median
+    coefficient over the seeds in which those carriers have it (NaN if no carrier carries it)."""
+    equation = {}
+    for column, term in enumerate(matrices_per_seed[0][module]['terms']):
+        present = np.stack([m[module]['presence'][carriers, column] > 0 for m in matrices_per_seed])
+        values = np.stack([m[module]['values'][carriers, column] for m in matrices_per_seed])
+        consensus = present.sum(axis=0) >= votes
+        pooled = present & consensus
+        equation[generic_term(term, module)] = (consensus.mean(),
+                                                np.median(values[pooled]) if pooled.any() else np.nan)
+    return equation
 
 def format_coefficient(value):
     """Two decimals, with a typographic minus."""
@@ -385,9 +373,10 @@ def term_label(generic, family):
     return '$' + r'\,'.join(symbols) + '$'
 
 
-def term_axes(modules, library, cores):
+def term_axes(modules, library, cores, equations, min_inclusion=0.5):
     """Per module family that has a mechanism: (family, its modules that have one, columns). The columns are the
-    generic terms used by these mechanisms, in library order."""
+    generic terms of these mechanisms plus every term whose inclusion probability in the full equation
+    (`equations`, one per core) reaches `min_inclusion` in one of them, in library order."""
     axes = []
     for family in dict.fromkeys(module_family(m) for m in modules):
         members = [m for m in modules if module_family(m) == family and any(c['module'] == m for c in cores)]
@@ -395,25 +384,34 @@ def term_axes(modules, library, cores):
             continue
         used = {generic_term(signed.rsplit(' (', 1)[0], c['module'])
                 for c in cores if c['module'] in members for signed in c['core']}
+        used |= {term for c, equation in zip(cores, equations) if c['module'] in members
+                 for term, (inclusion, _) in equation.items() if inclusion >= min_inclusion}
         in_library_order = dict.fromkeys(generic_term(t, m) for m in members for t in library[m])
         axes.append((family, members, [term for term in in_library_order if term in used]))
     return axes
 
 
-def plot_equation_matrix(modules, library, seed_results, matrices_per_seed, cores, output_path, clean=False):
-    """One study's mechanisms as a reduced equation matrix.
+def plot_equation_matrix(modules, library, matrices_per_seed, cores, votes, output_path, clean=False,
+                         min_inclusion=0.5):
+    """One study's mechanisms as an equation matrix: per mechanism the full equation of its carriers (participants
+    carrying the whole mechanism in >= `votes` seeds), not only the mechanism's own terms.
 
-    A filled cell is a signed term of the mechanism; its value is the term's median coefficient in the participants
-    carrying the whole mechanism (pooled over the seeds carrying it; the median, as coefficients are bounded at zero
-    per sign and skewed), its colour the phi at which the term joins the mechanism (1 - join
-    distance; same scale as the mechanism correlations). Hatched cells: the term is not in that module's library. †: stateless module (its value is the sum of its terms).
+    A cell's colour is the term's inclusion probability: the share of carriers that carry the term by the same
+    consensus (>= `votes` seeds; 0..1, white to yellow; 1 for a mechanism's own terms). Its value is the term's median
+    coefficient over the seeds in which those carriers have it (the median, as coefficients are bounded at zero per
+    sign and skewed). The mechanism's
+    own terms have a dark border. Columns: the mechanisms' terms plus every term with an inclusion probability of at
+    least `min_inclusion` in one of them. Hatched cells: the term is not in that module's library. †: stateless
+    module (its value is the sum of its terms).
     Saved annotated (<output_path>) and, with `clean`, without values and colourbar label (<output_path>_clean)."""
     if not cores:
         print(f'No recurring mechanisms; skipped {output_path}')
         return
     cores = sort_cores(cores, modules)
     codes = mechanism_codes(cores)
-    axes = term_axes(modules, library, cores)
+    presence = mechanism_presence(cores, matrices_per_seed, votes)
+    equations = [full_equation(c['module'], presence[:, i] > 0, matrices_per_seed, votes) for i, c in enumerate(cores)]
+    axes = term_axes(modules, library, cores, equations, min_inclusion)
     n_columns = max(len(columns) for _, _, columns in axes)
     labels = {m: MODULE_LABELS.get(m, m.replace('_', ' ')) + (' †' if m not in library[m] else '') for m in modules}
     label_x = -(0.15 * max(len(labels[m]) for _, members, _ in axes for m in members) + 1.4)
@@ -430,28 +428,29 @@ def plot_equation_matrix(modules, library, seed_results, matrices_per_seed, core
             y += HEADER
 
             for k, module in enumerate(members):
-                module_cores = [(code, c) for code, c in zip(codes, cores) if c['module'] == module]
+                module_rows = [(code, c, eq) for code, c, eq in zip(codes, cores, equations) if c['module'] == module]
                 if k:   # thin line between two modules on one axis
                     ax.plot([label_x, n_columns], [y, y], color='#9a9a9a', linewidth=0.8)
-                ax.text(label_x, y + len(module_cores) / 2, labels[module], va='center', fontsize=8,
+                ax.text(label_x, y + len(module_rows) / 2, labels[module], va='center', fontsize=8,
                         color='#555555', fontweight='bold')
                 applicable = {generic_term(t, module) for t in library[module]}
 
-                for code, core in module_cores:
+                for code, core, equation in module_rows:
                     ax.text(-0.2, y + 0.5, code, ha='right', va='center', fontsize=8.5)
+                    own = {generic_term(signed.rsplit(' (', 1)[0], module) for signed in core['core']}
                     for j, term in enumerate(columns):
-                        not_in_library = term not in applicable
-                        ax.add_patch(Rectangle((j, y), 1, 1, facecolor='#f4f4f4' if not_in_library else 'none',
-                                               edgecolor='#e4e4e4', hatch='////' if not_in_library else None,
-                                               linewidth=0.6, zorder=0))
-                    coefficients = mechanism_coefficients(module, core['core'], seed_results, matrices_per_seed)
-                    distances = join_distances(module, core['core'], seed_results)
-                    for signed, values in coefficients.items():
-                        j = columns.index(generic_term(signed.rsplit(' (', 1)[0], module))
-                        color = PHI_CMAP(PHI_NORM(1 - distances[signed]))
+                        if term not in applicable:
+                            ax.add_patch(Rectangle((j, y), 1, 1, facecolor='#f4f4f4', edgecolor='#e4e4e4',
+                                                   hatch='////', linewidth=0.6, zorder=0))
+                            continue
+                        inclusion, coefficient = equation[term]
+                        color = INCLUSION_CMAP(INCLUSION_NORM(inclusion))
                         ax.add_patch(Rectangle((j, y), 1, 1, facecolor=color, edgecolor='white', linewidth=1.5))
-                        if annotated:
-                            ax.text(j + 0.5, y + 0.5, format_coefficient(np.median(values)), ha='center',
+                        if term in own:
+                            ax.add_patch(Rectangle((j + 0.06, y + 0.06), 0.88, 0.88, facecolor='none',
+                                                   edgecolor=MECHANISM_EDGE, linewidth=1.8, zorder=3))
+                        if annotated and inclusion > 0:
+                            ax.text(j + 0.5, y + 0.5, format_coefficient(coefficient), ha='center',
                                     va='center', fontsize=8, color=text_color(color))
                     y += 1
             y += BLOCK_GAP
@@ -460,8 +459,8 @@ def plot_equation_matrix(modules, library, seed_results, matrices_per_seed, core
         ax.set_ylim(y - BLOCK_GAP, 0)
         ax.set_aspect('equal')
         ax.axis('off')
-        add_horizontal_colorbar(fig, ax, 0, n_columns, PHI_CMAP, PHI_NORM,
-                                'φ at which the term joins the mechanism' if annotated else None)
+        add_horizontal_colorbar(fig, ax, 0, n_columns, INCLUSION_CMAP, INCLUSION_NORM,
+                                f'inclusion probability (share of carriers, >= {votes} seeds)' if annotated else None)
         save_figure(fig, output_path if annotated else f'{output_path}_clean')
 
 
@@ -685,7 +684,7 @@ def equation_discovery(matrices_per_seed, output_dir, votes=6, n_jobs=8, criteri
     seed_results, seed_sets, cores = recurring_mechanisms(
         matrices_per_seed, votes, os.path.join(output_dir, 'seed_clusters.pkl'), n_jobs, **clustering)
 
-    plot_equation_matrix(modules, library, seed_results, matrices_per_seed, cores,
+    plot_equation_matrix(modules, library, matrices_per_seed, cores, votes,
                          os.path.join(output_dir, 'figure_equation_matrix'), clean)
     plot_mechanism_correlations(modules, cores, matrices_per_seed, votes,
                                 os.path.join(output_dir, 'figure_mechanism_correlations'), clean)
