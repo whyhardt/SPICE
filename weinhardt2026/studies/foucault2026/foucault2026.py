@@ -96,12 +96,13 @@ def main(environment: str, train: bool, train_gru: bool, seed: int):
                        dataset_test=dataset_test, epochs=1000, loss_fn=location_mixture_nll, scheduler=False,
                        device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
         torch.save(gru.cpu().state_dict(), path_gru)
-    gru.load_state_dict(torch.load(path_gru, map_location='cpu'))
-    gru.eval()
-    with torch.no_grad():
-        print(f'{"gru_location":22s} {"-":>6s} '
-              f'{log_likelihood_per_trial(gru, dataset_train, location_log_likelihood):15.4f} '
-              f'{log_likelihood_per_trial(gru, dataset_test, location_log_likelihood):14.4f}')
+    if os.path.exists(path_gru):
+        gru.load_state_dict(torch.load(path_gru, map_location='cpu'))
+        gru.eval()
+        with torch.no_grad():
+            print(f'{"gru_location":22s} {"-":>6s} '
+                  f'{log_likelihood_per_trial(gru, dataset_train, location_log_likelihood):15.4f} '
+                  f'{log_likelihood_per_trial(gru, dataset_test, location_log_likelihood):14.4f}')
 
     # SPICE (stage 1, location only): best member of every checkpoint, parameters = SINDy terms + constants
     for path in sorted(glob(os.path.join(PARAMS_DIR, f'spice_foucault2026_{environment}_*_rs{seed}.pkl'))):

@@ -1,7 +1,7 @@
 """Aggregate the benchmark/GRU grid search (benchmark_grid_search.py) over seeds and pick the best grid point.
 
 For every study x model kind x grid point (all hyperparameters except the seed), the test loss
-(NLL or MSE, depending on the study) is aggregated over seeds by its median. The grid point with the
+(the NLL) is aggregated over seeds by its median. The grid point with the
 lowest median test loss is selected; for it, the seed with the lowest test loss and the median seed
 are reported (the checkpoints to use for that study).
 

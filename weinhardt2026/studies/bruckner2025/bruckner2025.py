@@ -66,7 +66,11 @@ def main(train_benchmark: bool, train_gru: bool, seed: int):
                        dataset_test=dataset_test, epochs=1000, loss_fn=update_mixture_nll, scheduler=False,
                        device=torch.device('cpu'))
         torch.save(gru.state_dict(), path_gru)
-    gru.load_state_dict(torch.load(path_gru, map_location='cpu'))
+    if os.path.exists(path_gru):
+        gru.load_state_dict(torch.load(path_gru, map_location='cpu'))
+    else:
+        print(f'No GRU {path_gru}: the GRU is not evaluated')
+        gru = None
 
     analysis_model_evaluation(
         dataset_train=dataset_train,
