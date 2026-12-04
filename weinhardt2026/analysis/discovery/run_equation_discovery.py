@@ -7,7 +7,7 @@ between the mechanisms and their structural beta effects on the study's criteria
 (CRITERIA; data with derived criterion columns: utils/participant_metrics.study_data).
 Every figure is saved with and without annotations.
 
-Output: weinhardt2026/studies/<study>/results/equation_discovery/
+Output: weinhardt2026/studies/<study>/results/equation_discovery/ (foucault2026: .../equation_discovery/<environment>/)
 
 Usage:
     python weinhardt2026/analysis/discovery/run_equation_discovery.py                # every study
@@ -23,7 +23,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..')
 sys.path.insert(0, ROOT)
 
 from spice.utils.analysis.equation_discovery import equation_discovery, load_dataset, model_loader, seed_matrices
-from weinhardt2026.utils.studies import STUDIES
+from weinhardt2026.utils.studies import STUDIES, checkpoint_pattern, results_path, spice_module_name
 from weinhardt2026.utils.participant_metrics import study_data
 
 VOTES = 6
@@ -56,19 +56,21 @@ CRITERIA = {
              criterion_map={1: 'children', 3: 'adults', 4: 'adults'}, comparisons=[('adults', 'children')]),
     ],
     'weber2024': [dict(criterion_col='laser_caught')],
+    'foucault2026_changepoint': [dict(criterion_col='trial_points')],
+    'foucault2026_randomwalk': [dict(criterion_col='trial_points')],
 }
 
 
 def run_study(study):
-    study_dir = os.path.join(ROOT, 'weinhardt2026', 'studies', study)
-    spice_module = importlib.import_module(f'weinhardt2026.studies.{study}.spice_{study}')
+    spice_module = importlib.import_module(spice_module_name(study, package='weinhardt2026.studies'))
     data_kwargs = STUDIES[study]['data_kwargs']
     frame, dataset = load_dataset(study_data(study), spice_module, **data_kwargs)
-    output_dir = os.path.join(study_dir, 'results', 'equation_discovery')
+    output_dir = results_path(study, 'equation_discovery')
     os.makedirs(output_dir, exist_ok=True)
 
-    matrices_per_seed = seed_matrices(os.path.join(study_dir, 'params'), model_loader(spice_module, dataset),
-                                      os.path.join(output_dir, 'equation_matrices.pkl'))
+    checkpoints = checkpoint_pattern(study, 'spice')
+    matrices_per_seed = seed_matrices(os.path.dirname(checkpoints), model_loader(spice_module, dataset),
+                                      os.path.join(output_dir, 'equation_matrices.pkl'), pattern=os.path.basename(checkpoints))
     equation_discovery(matrices_per_seed, output_dir, votes=VOTES, criteria=CRITERIA[study], data=frame,
                        participant_col=data_kwargs.get('df_participant_id', 'participant'), clean=True)
 

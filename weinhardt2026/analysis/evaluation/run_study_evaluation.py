@@ -3,10 +3,10 @@ Predictive performance of single checkpoints of one study, printed as a table (n
 
 Per checkpoint and model (Benchmark, GRU, SPICE-RNN, SPICE-EQ) the metrics of ``run_model_evaluation.py``:
   - discrete:   trial likelihood exp(-NLL / n_trials) over all trials, on the training and the test split
-  - continuous: one-step MSE per trial in the response's units (bruckner2025: px², weber2024: deg²), both splits
+  - likelihood: continuous studies with their own likelihood (bruckner2025: the authors' update mixture;
+                weber2024, foucault2026: the move/stay mixture): log likelihood per trial, both splits
   - AIC / BIC per trial and n_parameters on the training split, per (participant, experiment) group and averaged
-    over groups, only for the interpretable models (Benchmark, SPICE-EQ); continuous studies use a Gaussian
-    likelihood with per-group MLE variance.
+    over groups, only for the interpretable models (Benchmark, SPICE-EQ).
 With 'all', a model gets one row: mean ± SD across its checkpoints (seeds).
 
 Data and models are loaded as in ``run_model_evaluation.py`` (the split the checkpoints were trained on; SPICE as
@@ -38,8 +38,7 @@ from weinhardt2026.analysis.evaluation.model_evaluation import get_participant_e
 from weinhardt2026.utils.final_models import KINDS, final_checkpoints, load_gru
 from weinhardt2026.utils.study_models import best_member
 from weinhardt2026.utils.studies import (
-    ALL_STUDIES, GROUP_STUDIES, STUDIES, continuous_session_sse, discrete_session_nll, load_spice, load_study,
-    n_benchmark_parameters, predict, response_session_sse,
+    ALL_STUDIES, GROUP_STUDIES, STUDIES, load_spice, session_nll, load_study, n_benchmark_parameters, predict,
 )
 
 
@@ -66,14 +65,14 @@ def registry_setup(study):
 
     def load_spice_model(path):
         member = best_member(study, load_spice(path, spice_module, dataset_train), dataset_train)
-        counts = member.count_sindy_coefficients().cpu()
+        counts = member.count_parameters().cpu()
         # a model with one experiment slot (weber2024: conditions are module inputs) shares it across experiments
         shared_experiment = counts.shape[1] == 1
         k_spice = lambda pairs: counts[pairs[:, 0], 0 if shared_experiment else pairs[:, 1]].float()
         return [('SPICE-RNN', member, False, None), ('SPICE-EQ', member, True, k_spice)]
 
     return dict(
-        train=dataset_train, test=dataset_test, continuous=bool(dataset_train.continuous_action), pooled=False,
+        train=dataset_train, test=dataset_test, kind=score_kind(study, dataset_train), pooled=False,
         loaders=dict(benchmark=load_benchmark, gru=load_gru_model, spice=load_spice_model),
     )
 
@@ -95,11 +94,11 @@ def group_study_setup(study):
 
     def load_spice_model(path):
         member = best_member(study, load_group_spice(path), dataset_train)
-        k_spice = member.count_sindy_coefficients().cpu()[0, 0].item()
+        k_spice = member.count_parameters().cpu()[0, 0].item()
         return [('SPICE-RNN', member, False, None), ('SPICE-EQ', member, True, constant_parameters(k_spice))]
 
     return dict(
-        train=dataset_train, test=evaluation_dataset(raw_test), continuous=False, pooled=True,
+        train=dataset_train, test=evaluation_dataset(raw_test), kind='discrete', pooled=True,
         loaders=dict(benchmark=load_benchmark, gru=lambda path: [('GRU', load_gru(path, ModelInputGRU), None, None)],
                      spice=load_spice_model),
     )
@@ -124,43 +123,42 @@ def group_sums(values, dataset):
     return torch.zeros(pairs.shape[0], dtype=torch.float64).scatter_add_(0, group_index, values.double().cpu())
 
 
-def prediction_score(outputs, dataset, study, continuous):
-    """Trial likelihood exp(-NLL / n_trials) (discrete) or one-step MSE per trial in response units (continuous)."""
-    if continuous:
-        sse, n_trials = response_session_sse(outputs, dataset, study)
-        return sse.sum().item() / n_trials.sum().item()
-    nll, n_trials = discrete_session_nll(outputs, dataset)
-    return math.exp(-nll.sum().item() / n_trials.sum().item())
+def score_kind(study, dataset):
+    """'discrete' or 'likelihood' (continuous with the study's own likelihood)."""
+    return 'likelihood' if dataset.continuous_action else 'discrete'
 
 
-def information_criteria(outputs, dataset, study, continuous, pooled, k_per_group):
+def prediction_score(outputs, dataset, study, kind):
+    """Trial likelihood exp(-NLL / n_trials) (discrete) or log likelihood per trial (likelihood)."""
+    nll, n_trials = session_nll(outputs, dataset, study)
+    loglik = -nll.sum().item() / n_trials.sum().item()
+    return loglik if kind == 'likelihood' else math.exp(loglik)
+
+
+def information_criteria(outputs, dataset, study, kind, pooled, k_per_group):
     """AIC / BIC per trial and parameter count of the training split, averaged over (participant, experiment)
     groups (pooled: one group, the parameters are shared by all participants)."""
     pairs, _ = get_participant_experiment_groups(dataset)
     k = k_per_group(pairs).double().cpu()
-    if continuous:
-        loss, n_trials, dim = continuous_session_sse(outputs, dataset, study)
-    else:
-        loss, n_trials = discrete_session_nll(outputs, dataset)
+    loss, n_trials = session_nll(outputs, dataset, study)
     loss, n_trials = group_sums(loss, dataset), group_sums(n_trials, dataset)
     keep = n_trials > 0
     loss, n_trials, k = loss[keep], n_trials[keep], k[keep]
     if pooled:
         loss, n_trials, k = loss.sum(0, keepdim=True), n_trials.sum(0, keepdim=True), k[:1]
-    # continuous: per-group Gaussian with MLE variance, 2*NLL = n*d*(1 + log(2*pi*mse))
-    two_nll = n_trials * dim * (1 + torch.log(2 * math.pi * loss / (n_trials * dim))) if continuous else 2 * loss
+    two_nll = 2 * loss
     return dict(aic=((two_nll + 2 * k) / n_trials).mean().item(),
                 bic=((two_nll + k * torch.log(n_trials)) / n_trials).mean().item(),
                 n_parameters=k.mean().item())
 
 
 def evaluate(setup, study, model, use_sindy, k_per_group):
-    continuous = setup['continuous']
-    scores = {split: prediction_score(predict(model, setup[split], use_sindy), setup[split], study, continuous)
+    kind = setup['kind']
+    scores = {split: prediction_score(predict(model, setup[split], use_sindy), setup[split], study, kind)
               for split in ('train', 'test')}
     if k_per_group is not None:
         scores.update(information_criteria(predict(model, setup['train'], use_sindy), setup['train'], study,
-                                           continuous, setup['pooled'], k_per_group))
+                                           kind, setup['pooled'], k_per_group))
     return scores
 
 
@@ -179,9 +177,9 @@ def format_value(values):
     return f'{pd.Series(values).mean():.4g} ± {pd.Series(values).std():.2g}'
 
 
-def table_row(name, checkpoint, scores, continuous):
+def table_row(name, checkpoint, scores, kind):
     """scores: one dict of metrics per checkpoint."""
-    metric = 'MSE' if continuous else 'trial lik.'
+    metric = {'likelihood': 'LL / trial', 'discrete': 'trial lik.'}[kind]
     columns = (f'train {metric}', f'test {metric}', 'AIC / trial', 'BIC / trial', 'n_parameters')
     row = {'model': name, 'checkpoint': checkpoint}
     row.update({column: format_value([score.get(key) for score in scores]) for column, key in zip(columns, METRICS)})
@@ -219,9 +217,9 @@ if __name__ == '__main__':
         for name, checkpoint_scores in scores.items():
             if aggregate:
                 label = f'all ({len(checkpoint_scores)})' if len(checkpoint_scores) > 1 else checkpoint_scores[0][0]
-                rows.append(table_row(name, label, [score for _, score in checkpoint_scores], setup['continuous']))
+                rows.append(table_row(name, label, [score for _, score in checkpoint_scores], setup['kind']))
             else:
-                rows += [table_row(name, checkpoint, [score], setup['continuous']) for checkpoint, score in checkpoint_scores]
+                rows += [table_row(name, checkpoint, [score], setup['kind']) for checkpoint, score in checkpoint_scores]
 
     print(f'\n{args.study}' + (' (AIC/BIC on the pooled training data)' if setup['pooled'] else '')
           + ': rows of several checkpoints show mean ± SD across them')

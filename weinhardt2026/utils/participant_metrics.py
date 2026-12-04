@@ -9,6 +9,8 @@ or, with a block column, its sum per block averaged over blocks:
                   rate (time spent travelling and missed responses lower it); each row holds reward / duration
     bruckner2025: 'trial_reward' = the coin value r_t if the bag was caught, else 0
     weber2024:    'laser_caught' (a caught beam is the task's reward)
+    foucault2026_<environment>: 'trial_points' — the task's points: +10 for a beam caught by the narrow paddle, +5 by
+                  the wide one, -10 for a miss (caught: the beam within half the paddle's width)
     braun2018:    'points_per_second' — points per second of response time, per block, averaged over blocks. A block
                   ends when the points reach BRAUN_TARGET_POINTS (the reconstructed totals of the gap-free blocks are
                   495-508; participants are assumed correct on every trial), so block points = target. Time = the
@@ -38,12 +40,15 @@ REWARD_COLUMNS = {
     'braun2018': ('points_per_second', 'subject', 'block'),
     'bruckner2025': ('trial_reward', 'participant', None),
     'weber2024': ('laser_caught', 'participant', None),
+    'foucault2026_changepoint': ('trial_points', 'participant', None),
+    'foucault2026_randomwalk': ('trial_points', 'participant', None),
 }
 BRAUN_TARGET_POINTS = 500
 
 
 def study_data(study: str) -> pd.DataFrame:
-    df = pd.read_csv(os.path.join(ROOT, 'weinhardt2026', 'studies', study, 'data', f'{study}.csv'), low_memory=False)
+    from weinhardt2026.utils.studies import study_path
+    df = pd.read_csv(study_path(study, 'data', f'{study}.csv'), low_memory=False)
     if study == 'bruckner2025':
         df['trial_reward'] = df['r_t'] * df['catch']
     if study == 'braun2018':
@@ -55,6 +60,10 @@ def study_data(study: str) -> pd.DataFrame:
         df['rt_switch_cost'] = df['subject'].map(switch_cost)
     if study == 'bustamante2023':
         df['reward_per_second'] = df['reward'] / (df['round_duration'] / 1000)
+    if study.startswith('foucault2026'):
+        distance = ((df['obs'] - df['betloc'] + 180) % 360 - 180).abs()
+        caught = distance <= df['betwid'] / 2
+        df['trial_points'] = np.where(caught, np.where(df['betwid'] < 90, 10., 5.), -10.)
     return df
 
 

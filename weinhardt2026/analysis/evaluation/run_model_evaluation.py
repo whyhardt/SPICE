@@ -1,14 +1,21 @@
 """
 Model evaluation figure: one column per study, rows = held-out prediction, posterior predictive check, AIC, BIC.
 
-Within a row, the columns of one kind share the y-axis span (so equal differences look equal): the discrete studies
-among themselves, and the continuous studies among themselves (their MSEs normalized to nRMSE in [0, 1], see
-RESPONSE_RANGE, so that they share a unit).
+Studies are scored by one of two kinds (column 'kind'):
+  - discrete:   choices, scored by the categorical likelihood
+  - likelihood: continuous responses scored by the study's own likelihood (bruckner2025: the authors' update mixture,
+                spice_bruckner2025.update_log_likelihood; foucault2026_<environment>: the paper's location likelihood,
+                spice_foucault2026.location_log_likelihood; weber2024: the same with the shield's speed limit,
+                spice_weber2024.log_likelihood)
+Within a row, the columns of one kind share the y-axis span (so equal differences look equal). The posterior
+predictive checks of the likelihood studies are scored like the discrete studies' (nRMSE of summary statistics) and
+share their span.
 
 Models per study, every seed of the final models in ``studies/<study>/params/``
 (see ``weinhardt2026/utils/final_models.py``; bars = mean over seeds, dots = single seeds):
   - Benchmark: the study's hand-crafted cognitive model
-  - GRU:       a GRU without participant embedding (hidden size read from the checkpoint)
+  - GRU:       a GRU without participant embedding (bruckner2025, foucault2026: with one of size 8; hidden size read
+               from the checkpoint)
   - SPICE-RNN / SPICE-EQ: the study's SPICE grid-search checkpoints; per seed the ensemble member with the
     highest SPICE-EQ training likelihood (utils/study_models.best_member) supplies both
 
@@ -19,20 +26,17 @@ SPICE checkpoints were trained on.
 Metrics:
   - Held-out prediction (test blocks):
       discrete   → average trial likelihood exp(-NLL / n_trials)
-      continuous → one-step MSE per trial in the response's units (bruckner2025: px², weber2024: deg²); plotted as
-                   nRMSE = sqrt(MSE) / response range (bruckner2025: 300 px screen, weber2024: 180° largest angular error)
+      likelihood → log likelihood per trial (bruckner2025, weber2024, foucault2026)
   - Posterior predictive check (all blocks; computed and saved per study by
     ``weinhardt2026/analysis/evaluation/run_posterior_predictive.py``, read here per seed):
-      discrete   → nRMSE of the summary statistics across participants (mean over panels)
-      continuous → per-trial MSE of an autonomous rollout (bruckner2025: px², weber2024: deg²); plotted as nRMSE
+      nRMSE of the summary statistics across participants (mean over panels)
   - AIC / BIC per trial (training data: per (participant, experiment) group divided by the group's trials, then averaged over groups, see
     ``model_evaluation.grouped_information_criteria``) — only for the
-    interpretable models (Benchmark, SPICE-EQ). Continuous studies use a Gaussian
-    likelihood with per-group MLE variance.
+    interpretable models (Benchmark, SPICE-EQ); likelihood studies use their own likelihood.
 
-Written to weinhardt2026/results/model_evaluation/ (figure, model_evaluation_summary.csv: mean and SD over seeds, raw
-units, plus the plotted heldout_plot/ppc_plot);
-per study, the per-seed evaluation is cached in studies/<study>/results/model_evaluation/model_evaluation.csv.
+Written to weinhardt2026/results/model_evaluation/ (figure, model_evaluation_summary.csv: mean and SD over seeds);
+per study, the per-seed evaluation is cached in studies/<study>/results/model_evaluation/model_evaluation.csv
+(foucault2026: .../model_evaluation/<environment>/).
 
 Usage:
     python weinhardt2026/analysis/evaluation/run_model_evaluation.py            # evaluate (cached) + plot
@@ -64,8 +68,9 @@ from spice.utils.plotting import MODEL_COLORS
 from weinhardt2026.utils.final_models import checkpoint_seed, final_checkpoints, load_gru
 from weinhardt2026.utils.study_models import best_member
 from weinhardt2026.utils.studies import (
-    ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, continuous_session_sse, discrete_session_nll, load_spice, load_study,
-    n_benchmark_parameters, predict, response_session_sse, study_path,
+    ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, discrete_session_nll, load_spice, load_study,
+    session_nll,
+    n_benchmark_parameters, predict, results_path,
 )
 
 OUTPUT_DIR = os.path.join(ROOT, 'weinhardt2026', 'results', 'model_evaluation')
@@ -73,16 +78,23 @@ OUTPUT_DIR = os.path.join(ROOT, 'weinhardt2026', 'results', 'model_evaluation')
 
 def study_evaluation_path(study):
     """Per-study cache of evaluate_study (one row per model and seed)."""
-    return study_path(study, 'results', 'model_evaluation', 'model_evaluation.csv')
+    return results_path(study, 'model_evaluation', 'model_evaluation.csv')
 
 
 # ── Metrics ─────────────────────────────────────────────────────────
 
-def evaluate_discrete(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group):
-    nll_test, n_test = discrete_session_nll(outputs_test, dataset_test)
-    metrics = {'heldout': math.exp(-nll_test.sum().item() / n_test.sum().item())}
+def score_kind(study, dataset):
+    """'discrete' or 'likelihood' (continuous with the study's own likelihood)."""
+    return 'likelihood' if dataset.continuous_action else 'discrete'
+
+
+def evaluate_likelihood(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group, study, kind):
+    """Held-out trial likelihood exp(-NLL / n_trials) (discrete) or log likelihood per trial (likelihood)."""
+    nll_test, n_test = session_nll(outputs_test, dataset_test, study)
+    loglik_test = -nll_test.sum().item() / n_test.sum().item()
+    metrics = {'heldout': math.exp(loglik_test) if kind == 'discrete' else loglik_test}
     if k_per_group is not None:
-        nll_train, n_train = discrete_session_nll(outputs_train, dataset_train)
+        nll_train, n_train = session_nll(outputs_train, dataset_train, study)
         pairs, group_index = get_participant_experiment_groups(dataset_train)
         info = grouped_information_criteria(
             nll_per_session=nll_train, n_trials_per_session=n_train, group_index=group_index,
@@ -93,40 +105,15 @@ def evaluate_discrete(outputs_train, outputs_test, dataset_train, dataset_test, 
     return metrics
 
 
-def evaluate_continuous(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group, study):
-    sse_train, n_train, dim = continuous_session_sse(outputs_train, dataset_train, study)
-
-    # held-out one-step MSE per trial in the response's units
-    sse_test, n_test = response_session_sse(outputs_test, dataset_test, study)
-    metrics = {'heldout': sse_test.sum().item() / n_test.sum().item()}
-
-    if k_per_group is not None:
-        pairs, group_index = get_participant_experiment_groups(dataset_train)
-        n_groups = pairs.shape[0]
-        sse_group = torch.zeros(n_groups, dtype=sse_train.dtype).scatter_add_(0, group_index, sse_train)
-        n_group = torch.zeros(n_groups).scatter_add_(0, group_index, n_train)
-        keep = n_group > 0
-        sse_group, n_group, k = sse_group[keep], n_group[keep], k_per_group(pairs).float().cpu()[keep]
-        # per-group Gaussian with MLE variance: 2*NLL = n*d*(1 + log(2*pi*mse))
-        two_nll = n_group * dim * (1 + torch.log(2 * math.pi * sse_group / (n_group * dim)))
-        metrics.update(
-            aic=((two_nll + 2 * k) / n_group).mean().item(),
-            bic=((two_nll + k * torch.log(n_group)) / n_group).mean().item(),
-        )
-    return metrics
-
-
 def evaluate_study(study):
     config = STUDIES[study]
     spice_module, dataset_train, dataset_test = load_study(study)
-    continuous = bool(dataset_train.continuous_action)
+    kind = score_kind(study, dataset_train)
     n_participants = len(dataset_train.xs[..., -1].unique())
     n_actions = dataset_train.n_actions
 
     def evaluate(outputs_train, outputs_test, k_per_group):
-        if continuous:
-            return evaluate_continuous(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group, study)
-        return evaluate_discrete(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group)
+        return evaluate_likelihood(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group, study, kind)
 
     rows = []
 
@@ -139,7 +126,6 @@ def evaluate_study(study):
 
     for path in final_checkpoints(study, 'gru'):
         gru = config['gru'](path, n_participants, n_actions)
-        assert gru.participant_embedding_size == 0, f'{study}: GRU must not use a participant embedding'
         metrics = evaluate(predict(gru, dataset_train), predict(gru, dataset_test), None)
         rows.append(dict(model='GRU', seed=checkpoint_seed(path), **metrics))
 
@@ -147,7 +133,7 @@ def evaluate_study(study):
         seed = checkpoint_seed(path)
         print(f'  {os.path.basename(path)}', flush=True)
         estimator = best_member(study, load_spice(path, spice_module, dataset_train), dataset_train)
-        coefficient_counts = estimator.count_sindy_coefficients().cpu()
+        coefficient_counts = estimator.count_parameters().cpu()
 
         metrics = evaluate(predict(estimator, dataset_train, use_sindy=False),
                            predict(estimator, dataset_test, use_sindy=False), None)
@@ -166,7 +152,7 @@ def evaluate_study(study):
 
     df = pd.DataFrame(rows)
     df.insert(0, 'study', study)
-    df['continuous'] = continuous
+    df['kind'] = kind
     return df
 
 
@@ -197,7 +183,7 @@ def evaluate_group_study(study):
     for path in final_checkpoints(study, 'spice'):
         print(f'  {os.path.basename(path)}', flush=True)
         estimator = best_member(study, load_group_spice(path), dataset_train)
-        k_spice = estimator.count_sindy_coefficients().cpu()[0, 0].float().item()
+        k_spice = estimator.count_parameters().cpu()[0, 0].float().item()
         rows.append(dict(model='SPICE-RNN', seed=checkpoint_seed(path), **evaluate(estimator, use_sindy=False)))
         rows.append(dict(model='SPICE-EQ', seed=checkpoint_seed(path), **evaluate(estimator, k=k_spice, use_sindy=True)))
         del estimator
@@ -205,7 +191,7 @@ def evaluate_group_study(study):
 
     df = pd.DataFrame(rows)
     df.insert(0, 'study', study)
-    df['continuous'] = False
+    df['kind'] = 'discrete'
     return df
 
 
@@ -214,26 +200,21 @@ def evaluate_group_study(study):
 COLORS = MODEL_COLORS  # comparison models pink / violet, SPICE blue-green (spice.utils.plotting)
 MODEL_ORDER = ['GRU', 'Benchmark', 'SPICE-EQ', 'SPICE-RNN']
 ROWS = [
-    ('heldout', None),  # ylabel depends on discrete/continuous
-    ('ppc', None),      # ylabel depends on discrete/continuous
+    ('heldout', None),  # ylabel depends on the kind
+    ('ppc', None),      # ylabel depends on the kind
     ('aic', 'AIC / trial (train) ↓'),
     ('bic', 'BIC / trial (train) ↓'),
 ]
-HELDOUT_LABEL = {False: 'Held-out trial likelihood ↑', True: 'Held-out one-step nRMSE ↓'}
-PPC_LABEL = {False: 'PPC nRMSE ↓', True: 'Rollout nRMSE ↓'}
+KINDS = ('discrete', 'likelihood')     # column order in the figure
+HELDOUT_LABEL = {'discrete': 'Held-out trial likelihood ↑', 'likelihood': 'Held-out LL / trial ↑'}
+PPC_LABEL = {'discrete': 'PPC nRMSE ↓'}
 KIND_LABELS = {'heldout': HELDOUT_LABEL, 'ppc': PPC_LABEL}
-# continuous studies: range of the response, normalizing the MSEs to nRMSE = sqrt(MSE) / range in [0, 1]
-RESPONSE_RANGE = {'bruckner2025': (300., 'px'), 'weber2024': (180., '°')}
 
 
-def add_plotted_values(results: pd.DataFrame) -> pd.DataFrame:
-    """Columns heldout_plot/ppc_plot: the plotted values; continuous studies' MSEs as nRMSE (RESPONSE_RANGE)."""
-    results = results.copy()
-    scale = results['study'].map(lambda study: RESPONSE_RANGE.get(study, (np.nan,))[0])
-    continuous = results['continuous'].astype(bool)
-    for metric in ('heldout', 'ppc'):
-        results[f'{metric}_plot'] = np.where(continuous, np.sqrt(results[metric]) / scale, results[metric])
-    return results
+def panel_kind(metric, kind):
+    """The kind a panel shares its y-span and label with: the posterior predictive checks of likelihood studies are
+    nRMSEs of summary statistics, as the discrete studies'."""
+    return 'discrete' if metric == 'ppc' and kind == 'likelihood' else kind
 
 
 def add_posterior_predictive(results: pd.DataFrame) -> pd.DataFrame:
@@ -250,14 +231,12 @@ def plot_model_evaluation(results: pd.DataFrame, output_path: str, clean: bool =
 
     The y-axes are zoomed onto the model differences, so bars rise from the bottom
     of each axis rather than from 0 (the continuous studies' AIC/BIC are negative). The columns
-    of a row of one kind (discrete / continuous) span the same y-range: the largest range among them. Held-out and PPC
-    values are read from heldout_plot/ppc_plot (add_plotted_values). With *clean*, also saved without titles, axis labels, units and legend
+    of a row of one kind (panel_kind) span the same y-range: the largest range among them. With *clean*, also saved without titles, axis labels, units and legend
     (<output_path>_clean).
     """
     present = set(results['study'])
-    continuous = results.groupby('study')['continuous'].first().astype(bool)
-    studies = [s for s in ALL_STUDIES if s in present and not continuous[s]] \
-        + [s for s in ALL_STUDIES if s in present and continuous[s]]
+    study_kind = results.groupby('study')['kind'].first()
+    studies = [s for kind in KINDS for s in ALL_STUDIES if s in present and study_kind[s] == kind]
     n_rows, n_cols = len(ROWS), len(studies)
     positions = {model: index for index, model in enumerate(MODEL_ORDER)}
 
@@ -267,13 +246,12 @@ def plot_model_evaluation(results: pd.DataFrame, output_path: str, clean: bool =
         study_results = results[results['study'] == study]
         for row, (metric, _) in enumerate(ROWS):
             model_values = {}
-            column = f'{metric}_plot' if metric in KIND_LABELS else metric
             for model in MODEL_ORDER:
-                values = study_results.loc[study_results['model'] == model, column].dropna().to_numpy()
+                values = study_results.loc[study_results['model'] == model, metric].dropna().to_numpy()
                 if values.size > 0:
                     model_values[model] = values
             panel_values[row, col] = model_values
-            group = (metric, bool(continuous[study]))
+            group = (metric, panel_kind(metric, study_kind[study]))
             if model_values:
                 all_values = np.concatenate(list(model_values.values()))
                 shared_range[group] = max(shared_range.get(group, 0.), np.ptp(all_values))
@@ -282,9 +260,9 @@ def plot_model_evaluation(results: pd.DataFrame, output_path: str, clean: bool =
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(1.9 * n_cols + 0.8, 2.2 * n_rows), squeeze=False)
         rng = np.random.default_rng(0)   # the same seed jitter in both versions
         for col, study in enumerate(studies):
-            is_continuous = bool(continuous[study])
-            first_of_kind = col == 0 or is_continuous != bool(continuous[studies[col - 1]])
             for row, (metric, ylabel) in enumerate(ROWS):
+                kind = panel_kind(metric, study_kind[study])
+                first_of_kind = col == 0 or kind != panel_kind(metric, study_kind[studies[col - 1]])
                 ax = axes[row, col]
                 model_values = panel_values[row, col]
                 if not model_values:
@@ -293,7 +271,7 @@ def plot_model_evaluation(results: pd.DataFrame, output_path: str, clean: bool =
 
                 all_values = np.concatenate(list(model_values.values()))
                 low = all_values.min()
-                value_range = shared_range[metric, is_continuous]
+                value_range = shared_range[metric, kind]
                 margin = 0.15 * value_range if value_range > 0 else 0.05 * abs(low) + 1e-3
                 floor = low - 2 * margin  # keeps the lowest bar visible
                 ax.set_ylim(floor, low + value_range + margin)
@@ -322,11 +300,7 @@ def plot_model_evaluation(results: pd.DataFrame, output_path: str, clean: bool =
                     ax.set_title(LABELS[study], fontsize=9)
                 if metric in KIND_LABELS:
                     if first_of_kind:
-                        ax.set_ylabel(KIND_LABELS[metric][is_continuous], fontsize=8.5)
-                    if is_continuous:
-                        response_range, unit = RESPONSE_RANGE[study]
-                        ax.text(0.02, 0.98, f'RMSE / {response_range:g} {unit}', transform=ax.transAxes, ha='left',
-                                va='top', fontsize=7, color='#555555')
+                        ax.set_ylabel(KIND_LABELS[metric][kind], fontsize=8.5)
                 elif col == 0:
                     ax.set_ylabel(ylabel, fontsize=8.5)
 
@@ -365,8 +339,8 @@ if __name__ == '__main__':
         df.to_csv(cache, index=False)
         frames.append(df)
 
-    results = add_plotted_values(add_posterior_predictive(pd.concat(frames, ignore_index=True)))
-    summary = results.groupby(['study', 'model'], sort=False)[['heldout', 'ppc', 'heldout_plot', 'ppc_plot', 'aic', 'bic', 'n_parameters']].agg(['mean', 'std'])
+    results = add_posterior_predictive(pd.concat(frames, ignore_index=True))
+    summary = results.groupby(['study', 'model'], sort=False)[['heldout', 'ppc', 'aic', 'bic', 'n_parameters']].agg(['mean', 'std'])
     print(summary.to_string(float_format='{:.4f}'.format))
     summary.to_csv(os.path.join(OUTPUT_DIR, 'model_evaluation_summary.csv'))
     plot_model_evaluation(results, os.path.join(OUTPUT_DIR, 'figure_model_evaluation'), clean=True)

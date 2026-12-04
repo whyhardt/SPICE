@@ -218,28 +218,25 @@ The choice is modeled in relative terms, repeat vs. switch (`transcode`; 59% rep
 
 #### SPICE Model (`studies/braun2018/spice_braun2018.py`)
 
-The model uses 6 submodules operating on 3 memory states. Each state has a repeat item (written by the `*_repeat` module) and a switch item (written by the `*_switch` module):
+The model uses 3 submodules operating on 3 memory states. Only the switch item (index 1) of each state carries a value; the repeat item stays at 0 as the anchor. Under a softmax only the logit difference switch − repeat is identifiable, so the switch values alone describe the dynamics of switching, as $\text{EVC}(\text{switch}) - \text{EVC}(\text{repeat})$ does in the benchmark.
 
 | Submodule | Control signals | State updated | Action mask | `include_state` | Description |
 |-----------|----------------|---------------|-------------|-----------------|-------------|
-| `reward_repeat` | $-\Delta r_{\text{tasks}}$ | `value_reward` | repeat item | False | Instantaneous reward sensitivity for repeating |
-| `reward_switch` | $\Delta r_{\text{tasks}}$ | `value_reward` | switch item | False | Instantaneous reward sensitivity for switching |
-| `task_repeat` | `repeat` | `value_control` | repeat item | True | Evolving cognitive-control cost for repeating |
-| `task_switch` | `repeat` | `value_control` | switch item | True | Evolving cognitive-control cost for switching |
-| `fatigue_repeat` | $b / B$ | `value_fatigue` | repeat item | False | Fatigue effect on repeat tendency |
-| `fatigue_switch` | $b / B$ | `value_fatigue` | switch item | False | Fatigue effect on switch tendency |
+| `reward_switch` | $\Delta r_{\text{tasks}}$ | `value_reward` | switch item | False | Instantaneous reward value of switching |
+| `task_switch` | `switch` | `value_control` | switch item | True | Evolving cognitive-control value of switching (switch cost) |
+| `fatigue_switch` | $b / B$ | `value_fatigue` | switch item | False | Fatigue effect on the switch tendency |
 
-**Memory states:** `value_reward`, `value_control`, `value_fatigue`, all with learnable per-participant initial values (`None` in the config).
+**Memory states:** `value_reward`, `value_control`, `value_fatigue`, all initialized at 0.
 
 **Control signal preprocessing:**
-- $\Delta r_{\text{tasks}}$ (`difference`): the other task's value minus the current task's value, divided by 10 (the maximum possible difference, so the input lies in $[-1, 1]$) and negated for the repeat item. This provides a relative reward signal.
-- `repeat`: 1 if the previous action was repeat, 0 otherwise (binary; squared terms are pruned).
+- $\Delta r_{\text{tasks}}$ (`difference`): the other task's value minus the current task's value, i.e. what switching gains, divided by 10 (the maximum possible difference, so the input lies in $[-1, 1]$).
+- `switch`: 1 if the last trial was a switch, 0 otherwise (binary; squared terms are pruned).
 - $b/B$: block number normalized by the total number of blocks ($B = 12$).
 
 **Logit computation:**
-$$\text{logits}_t = V^{\text{reward}}_t + V^{\text{control}}_t + V^{\text{fatigue}}_t$$
+$$\text{logits}_t = V^{\text{reward}}_t + V^{\text{control}}_t + V^{\text{fatigue}}_t, \qquad \text{logit}_t(\text{repeat}) = 0$$
 
-The reward and fatigue modules are stateless and map their control signals to values instantaneously. Only `value_control` evolves across trials.
+The reward and fatigue modules are stateless and map their control signals to values instantaneously. Only `value_control` evolves across trials. The constant terms of the three modules add up in the same logit, so only their sum is identifiable.
 
 **SINDy library degree:** 2.
 
@@ -763,7 +760,7 @@ and take the weighted **circular mean** of the grid angles, $y^* = \text{atan2}\
 | Study | Task | $A$ | SPICE model | Modules | States | SINDy Degree | Benchmark Model | Benchmark Params/Participant |
 |-------|------|-----|-------------|---------|--------|--------------|----------------|------------------------------|
 | Synthetic | Q-learning recovery | 2 | `spice.precoded.choice` | 3 | 2 | 2 | — (ground truth) | — |
-| Braun 2018 | Voluntary task switching | 2 | `spice_braun2018` | 6 | 3 | 2 | Expected Value of Control | 3 |
+| Braun 2018 | Voluntary task switching | 2 | `spice_braun2018` | 3 | 3 | 2 | Expected Value of Control | 3 |
 | Bustamante 2023 | Patch foraging | 2 | `spice_bustamante2023` | 6 | 4 | 2 | MVT with effort costs (Bustamante 2023) | 5 |
 | Eckstein 2026 | Drifting 4-armed bandit | 4 | `spice_eckstein2026` | 6 | 4 | 2 | Best RL (Eckstein 2026) | 6 |
 | Dezfouli 2019 | Two-armed bandit (clinical) | 2 | `spice_dezfouli2019` | 5 | 3 | 2 | Generalized Q-Learning | 12 |

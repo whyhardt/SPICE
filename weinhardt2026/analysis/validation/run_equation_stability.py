@@ -132,7 +132,7 @@ def plot_stability(table, study, output_path, clean=False):
 
 
 def run_equation_stability(study):
-    output_dir = studies.study_path(study, 'results', 'equation_stability')
+    output_dir = studies.results_path(study, 'equation_stability')
     os.makedirs(output_dir, exist_ok=True)
     table = stability_table(seed_matrices(study))
     table.drop(columns=['seed_means', 'seed_sds']).to_csv(os.path.join(output_dir, 'equation_stability.csv'), index=False)

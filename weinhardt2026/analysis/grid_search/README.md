@@ -24,6 +24,10 @@ saved with their config and losses in `runs/<study>/`:
     benchmark_<study>_lr<lr>_sc<scheduler 0/1>_rs<seed>.pkl / .json
     gru_<study>_lr<lr>_sc<scheduler 0/1>_hs<hidden_size>_do<dropout>_rs<seed>.pkl / .json
 
+The two foucault2026 environments are separate studies (`foucault2026_changepoint`,
+`foucault2026_randomwalk`). The bruckner2025 and foucault2026 GRUs keep a participant embedding of size 8
+(`GRU_EMBEDDING_SIZE`); their benchmarks are fitted by maximum likelihood in the study runner, not here.
+
 Training (`training` in `weinhardt2026/utils/benchmarking_gru.py`, shared by GRU and benchmarks):
 Adam (PyTorch defaults besides lr) on the full training batch for 1000 epochs; lr ∈ {0.01, 0.001};
 scheduler `sc1` = `ReduceLROnPlateau(mode='min', factor=0.5, patience=50, min_lr=1e-5)` stepped every
@@ -39,4 +43,5 @@ the grid point with the lowest median per study and model kind. Output:
 
 The selected checkpoints of all seeds are copied to `weinhardt2026/studies/<study>/params/` under the
 same names (`spice_…`, `benchmark_…`, `gru_…`); `weinhardt2026/utils/final_models.py` reads them from
-there for every other analysis.
+there for every other analysis. The foucault2026 checkpoints of both environments go to
+`weinhardt2026/studies/foucault2026/params/` (`spice_foucault2026_<environment>_…`, `gru_foucault2026_<environment>_…`).

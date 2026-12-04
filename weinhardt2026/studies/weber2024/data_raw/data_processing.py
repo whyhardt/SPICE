@@ -2,7 +2,11 @@ import pandas as pd
 import numpy as np
 import os
 import re
+import sys
 from tqdm import tqdm
+
+sys.path.insert(0, os.getcwd())     # run from the SPICE root
+from weinhardt2026.studies.weber2024.benchmarking_weber2024 import ideal_location_column
 
 # Update this path to your local raw data directory
 path = 'weinhardt2026/studies/weber2024/data_raw'
@@ -124,7 +128,11 @@ if all_subject_events:
     # Bounding this shift by participant and global block prevents cross-block data leakage
     df_master['next_laserRotation'] = df_master.groupby(['participant', 'block'])['laserRotation'].shift(-1)
 
-    # 3. Crop every block to start at the participant's first catch: before it the shield travels from its
+    # 3. The normative change-point learner's ideal shield location after every beam (the benchmark's target;
+    # benchmarking_weber2024.py), learned from each block's first beam, so before the crop
+    df_master['ideal_location'] = ideal_location_column(df_master)
+
+    # 4. Crop every block to start at the participant's first catch: before it the shield travels from its
     # start position (360°) to the beams, at full speed and in an ambiguous direction when the beams are
     # opposite; that approach is not belief updating and dominated the models' errors.
     caught_so_far = df_master.groupby(['participant', 'block'])['laser_caught'].cummax().astype(bool)
@@ -137,7 +145,7 @@ if all_subject_events:
         'trial_duration_frames', 'shield_distance_initial', 'total_movement_degrees', 
         'frames_spent_moving', 'button_press_onsets', 'reaction_time_frames', 
         'laser_caught', 'hit_occurred', 'reward_change', 'total_reward',
-        'trueMean'
+        'trueMean', 'ideal_location'
     ]
     df_master = df_master[columns_ordered]
     

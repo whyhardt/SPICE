@@ -2,7 +2,10 @@
 Posterior predictive checks: simulate every fitted model in the study's task and compare the simulated
 behavior with the real participants' behavior on summary statistics.
 
-Discrete studies (dezfouli2019, ganesh2024a, eckstein2026, bustamante2023, braun2018, kolff2025):
+Discrete studies (dezfouli2019, ganesh2024a, eckstein2026, bustamante2023, braun2018, kolff2025) and the
+continuous studies, scored by their own likelihood (bruckner2025, weber2024, foucault2026_<environment>; the models
+sample their responses from it: learning rate and stay / move probability by condition x |prediction error|,
+bruckner2025's anchoring slope):
     Every model instance (final seed of GRU, Benchmark, SPICE-EQ, SPICE-RNN) runs the experiment N_RUNS
     times, run r with torch seed r. Every statistic is a ratio of sums over a participant's sessions
     (e.g. P(Switch | cell) = switches in the cell / decisions in the cell); a conditional probability
@@ -15,32 +18,18 @@ Discrete studies (dezfouli2019, ganesh2024a, eckstein2026, bustamante2023, braun
     kolff2025's models are group models (one fit for all apes; the benchmark a single closed-form fit), so
     their participant values differ only through the replayed partner acts.
 
-Continuous studies (bruckner2025, weber2024):
-    The models predict deterministically, so every instance makes one autonomous rollout of the
-    experiment (its own predictions are its responses). Score: per-trial MSE between the rollout and the
-    real responses (bruckner2025: bucket position in px², weber2024: shield angle in deg²).
-
 All blocks of the data are simulated (models: final seeds, weinhardt2026/utils/final_models.py; SPICE:
 the ensemble member with the highest training likelihood per seed). Study loading and simulation use the
 study's simulation_<study>.py (load_dataset, load_models, generate; utils/study_models.py).
 
-Per study, written to weinhardt2026/studies/<study>/results/posterior_predictive/:
-    ppc_<panel>.png/.pdf         discrete: one figure for the single statistics ('scalars') and one per
-                                 grid; violins over participants x runs (x instances) per model,
-                                 participants as dots (models: pooled over instances and runs) joined
-                                 Benchmark - Real - SPICE-EQ - SPICE-RNN.
-                                 continuous: 'rollout', per-participant rollout MSE per model and, beside it,
-                                 one example rollout (the participant with the median SPICE-EQ MSE, first
-                                 EXAMPLE_TRIALS trials; per model the instance with the median MSE): responses,
-                                 absolute error per trial, its running sum, and every SPICE-EQ / SPICE-RNN latent
-                                 state, one row each.
-    cache_rollout.csv            continuous: per (model, instance, participant) summed squared rollout error
-    cache_rollout_example.csv    continuous: the example rollout, long format (responses, outcomes, SPICE states)
+Per study, written to weinhardt2026/studies/<study>/results/posterior_predictive/ (foucault2026: .../<environment>/):
+    ppc_<panel>.png/.pdf         one figure for the single statistics ('scalars') and one per grid; violins over
+                                 participants x runs (x instances) per model, participants as dots (models: pooled
+                                 over instances and runs) joined Benchmark - Real - SPICE-EQ - SPICE-RNN.
     ppc_bins.json                the bins of the grids, from the real data (95% of the decisions captured)
     ppc_participants.csv         per (model, participant, statistic) value (models: pooled over instances and runs)
-    ppc_scores_instances.csv     discrete: per (model, instance, seed, panel, statistic) nRMSE; statistic 'all' = panel
-                                 score, panel 'all' = overall score. continuous: per (model, instance, seed) MSE
-                                 (panel = statistic = 'all').
+    ppc_scores_instances.csv     per (model, instance, seed, panel, statistic) nRMSE; statistic 'all' = panel score,
+                                 panel 'all' = overall score
     ppc_scores.csv               the same, mean and SD over instances
     cache_runs<N>_bins<hash>/    simulated counts per (model, instance) for these bins; re-used unless --recompute
 
@@ -78,7 +67,8 @@ from matplotlib.transforms import blended_transform_factory
 
 from spice import SpiceDataset
 from spice.utils.plotting import MODEL_COLORS
-from weinhardt2026.utils.study_models import load_study_module, study_dir, choices_and_rewards, valid_trials
+from weinhardt2026.utils.study_models import load_study_module, choices_and_rewards, valid_trials
+from weinhardt2026.utils.studies import results_path
 from weinhardt2026.utils.final_models import checkpoint_seed, final_checkpoints
 
 
@@ -458,6 +448,146 @@ def _kolff_panels(bins: dict) -> list[Panel]:
     ]
 
 
+# ── Predictive inference scored by a likelihood (bruckner2025, foucault2026) ───────────────
+# The models sample their responses from the likelihood they are fitted with, so their behavior is compared on the
+# statistics of the task's literature: the single-trial learning rate (update / prediction error) and how often the
+# response stays put, by the size of the prediction error, per condition.
+
+LEARNING_RATE_CLIP = (-0.5, 1.5)    # single-trial learning rates outside are clipped (tiny prediction errors)
+N_ERROR_BINS = 5
+
+
+def _learning_rate(update: np.ndarray, error: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    return np.where(mask, np.clip(update / np.where(mask, error, 1.), *LEARNING_RATE_CLIP), np.nan)
+
+
+def _error_labels(edges: list, unit: str) -> list[str]:
+    return [f'{low:.0f}–{high:.0f}{unit}' for low, high in zip(edges[:-1], edges[1:])]
+
+
+def _bruckner_signals(dataset: SpiceDataset) -> dict:
+    """Pixels: bucket b_t, update a_t = b_{t+1} - b_t, prediction error delta_t = x_t - b_t, push y_t = z_{t+1} - b_t
+    (0 on a block's first trial, as in the models); push condition per trial."""
+    from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import CONFIG, POSITION_SCALE
+    xs, ys = dataset.xs[:, :, 0].numpy(), dataset.ys[:, :, 0].numpy()
+    ai = 1 + dataset.n_reward_features
+    column = {name: ai + index for index, name in enumerate(CONFIG.additional_inputs)}
+    valid = valid_trials(dataset)
+    bucket = xs[..., 0] * POSITION_SCALE
+    push = (np.clip(xs[..., column['z_next']], 0., 1.) * POSITION_SCALE - bucket)
+    push[:, 0] = 0.
+    return dict(
+        valid=valid,
+        update=ys[..., 0] * POSITION_SCALE - bucket,
+        error=xs[..., 1] * POSITION_SCALE - bucket,
+        push=np.where(valid, push, 0.),
+        push_condition=np.nan_to_num(xs[..., column['push_condition']]) == 1,
+    )
+
+
+def _bruckner_bins(dataset: SpiceDataset) -> dict:
+    signals = _bruckner_signals(dataset)
+    return dict(error=_quantile_edges(np.abs(signals['error'][signals['valid']]), N_ERROR_BINS))
+
+
+def _bruckner_counts(dataset: SpiceDataset, bins: dict) -> dict:
+    """learning_rate: a_t / delta_t (|delta_t| >= 1 px) by condition x |delta_t|; stay: P(a_t = 0, within half a pixel)
+    without push x |delta_t|; anchoring: the push condition's slope of a_t on the push y_t, sum(a y) / sum(y^2)
+    (the push is drawn independently of the prediction error, so the slope is the anchoring bias, the benchmark's d)."""
+    signals = _bruckner_signals(dataset)
+    valid, update, error = signals['valid'], signals['update'], signals['error']
+    cols = _bin_index(np.abs(error), bins['error'], closed_last=True)
+    rows = signals['push_condition'].astype(int)
+    n_cols = len(bins['error']) - 1
+    counts = _grid_counts('learning_rate', _learning_rate(update, error, valid & (np.abs(error) >= 1.)),
+                          valid, rows, cols, 2, n_cols)
+    stay = np.where(valid, (np.abs(update) < 0.5).astype(float), np.nan)
+    counts.update(_grid_counts('stay', stay, valid & ~signals['push_condition'], np.zeros_like(cols), cols, 1, n_cols))
+    push_trials = valid & signals['push_condition']
+    push = signals['push'] / 300.
+    counts['anchoring'] = (np.where(push_trials, np.nan_to_num(update / 300.) * push, 0.).sum(axis=1),
+                           np.where(push_trials, push ** 2, 0.).sum(axis=1))
+    return counts
+
+
+def _bruckner_panels(bins: dict) -> list[Panel]:
+    labels = _error_labels(bins['error'], ' px')
+    return [
+        Panel('learning_rate', 'Learning Rate | Condition × |PE|', row_labels=['No push', 'Push'], col_labels=labels,
+              xlabel='|Prediction error|', min_count=MIN_COUNT),
+        Panel('stay', 'P(No Update | |PE|), No Push', col_labels=labels, xlabel='|Prediction error|', min_count=MIN_COUNT),
+        Panel('anchoring', 'Anchoring (Slope on Push)', min_count=0),
+    ]
+
+
+MOVE_THRESHOLD = 3.     # degrees: a paddle displacement above this is a move (a stay is von Mises with 1 degree s.d.)
+
+
+def _circular_signals(dataset: SpiceDataset) -> dict:
+    """Degrees: update u_t = wrap(s_{t+1} - s_t), observed error d_t = wrap(x_t - s_t) (foucault2026, weber2024)."""
+    from weinhardt2026.utils.circular_response import sincos_to_degrees, wrap_degrees
+    xs, ys = dataset.xs[:, :, 0], dataset.ys[:, :, 0]
+    response = sincos_to_degrees(xs[..., 0:2])
+    return dict(
+        valid=valid_trials(dataset),
+        update=wrap_degrees(sincos_to_degrees(ys[..., 0:2]) - response).numpy(),
+        error=wrap_degrees(sincos_to_degrees(xs[..., 2:4]) - response).numpy(),
+    )
+
+
+def _circular_bins(dataset: SpiceDataset) -> dict:
+    signals = _circular_signals(dataset)
+    return dict(error=_quantile_edges(np.abs(signals['error'][signals['valid']]), N_ERROR_BINS))
+
+
+def _circular_counts(dataset: SpiceDataset, bins: dict, rows: np.ndarray, n_rows: int) -> dict:
+    """move: P(move) by condition x |d_t|; learning_rate: u_t / d_t on moves (|d_t| >= MOVE_THRESHOLD) by condition
+    x |d_t| (the move probability and update curves of Foucault, Weber & Hunt, 2026)."""
+    signals = _circular_signals(dataset)
+    valid, update, error = signals['valid'], signals['update'], signals['error']
+    cols = _bin_index(np.abs(error), bins['error'], closed_last=True)
+    n_cols = len(bins['error']) - 1
+    moved = np.abs(update) > MOVE_THRESHOLD
+    counts = _grid_counts('move', np.where(valid, moved.astype(float), np.nan), valid, rows, cols, n_rows, n_cols)
+    learning_rate = _learning_rate(update, error, valid & moved & (np.abs(error) >= MOVE_THRESHOLD))
+    counts.update(_grid_counts('learning_rate', learning_rate, valid & moved, rows, cols, n_rows, n_cols))
+    return counts
+
+
+def _circular_panels(bins: dict, rows: list[str], condition: str, response: str) -> list[Panel]:
+    labels = _error_labels(bins['error'], '°')
+    return [
+        Panel('move', f'P(Move | {condition} × |Error|)', row_labels=rows, col_labels=labels,
+              xlabel=f'|{response} error|', min_count=MIN_COUNT),
+        Panel('learning_rate', f'Learning Rate of Moves | {condition} × |Error|', row_labels=rows, col_labels=labels,
+              xlabel=f'|{response} error|', min_count=MIN_COUNT),
+    ]
+
+
+def _foucault_counts(dataset: SpiceDataset, bins: dict) -> dict:
+    """Rows: beam s.d. 10 / 30 degrees."""
+    from weinhardt2026.studies.foucault2026.spice_foucault2026 import AI
+    rows = np.where(dataset.xs[:, :, 0, AI['hsd']].numpy() > 20, 1, 0)
+    return _circular_counts(dataset, bins, rows, 2)
+
+
+def _foucault_panels(bins: dict) -> list[Panel]:
+    return _circular_panels(bins, ['Beam s.d. 10°', 'Beam s.d. 30°'], 'Noise', 'Paddle')
+
+
+def _weber_counts(dataset: SpiceDataset, bins: dict) -> dict:
+    """Rows: volatility x stochasticity (change-point rate 1/30 or 1/11 per beam, beam s.d. 10 or 20 degrees)."""
+    from weinhardt2026.studies.weber2024.spice_weber2024 import AI
+    xs = dataset.xs[:, :, 0].nan_to_num(0.).numpy()
+    rows = (2 * xs[..., AI['volatility']] + xs[..., AI['stochasticity']]).astype(int)
+    return _circular_counts(dataset, bins, rows, 4)
+
+
+def _weber_panels(bins: dict) -> list[Panel]:
+    rows = ['Stable, s.d. 10°', 'Stable, s.d. 20°', 'Volatile, s.d. 10°', 'Volatile, s.d. 20°']
+    return _circular_panels(bins, rows, 'Condition', 'Shield')
+
+
 STUDY_SPECS = {
     'dezfouli2019': StudySpec(counts=_dezfouli_counts, panels=_bandit_panels),
     'ganesh2024a': StudySpec(counts=_ganesh_counts, panels=_ganesh_panels, bins=_ganesh_bins),
@@ -466,42 +596,13 @@ STUDY_SPECS = {
     'bustamante2023': StudySpec(counts=_bustamante_counts, panels=_bustamante_panels, bins=_bustamante_bins),
     'braun2018': StudySpec(counts=_braun_counts, panels=_braun_panels, bins=_braun_bins),
     'kolff2025': StudySpec(counts=_kolff_counts, panels=_kolff_panels),
+    'bruckner2025': StudySpec(counts=_bruckner_counts, panels=_bruckner_panels, bins=_bruckner_bins),
+    'weber2024': StudySpec(counts=_weber_counts, panels=_weber_panels, bins=_circular_bins),
+    'foucault2026_changepoint': StudySpec(counts=_foucault_counts, panels=_foucault_panels, bins=_circular_bins),
+    'foucault2026_randomwalk': StudySpec(counts=_foucault_counts, panels=_foucault_panels, bins=_circular_bins),
 }
 
-# continuous studies: rollout error in the response's units
-ROLLOUT_UNITS = {'bruckner2025': 'px²', 'weber2024': 'deg²'}
-# example rollout panel: response label, outcome label, angular variables (unwrapped around the real responses)
-ROLLOUT_EXAMPLE = {
-    'bruckner2025': dict(response='Bucket position (px)', outcome='Bag', unit='px', circular=()),
-    'weber2024': dict(response='Shield angle (deg)', outcome='Laser', unit='deg',
-                      circular=('response', 'outcome', 'belief_value')),
-}
-# how SPICE states are shown in the example rollout; states not listed are shown raw under their own name.
-#   label, transform (None: raw), positional (drawn against the real responses and outcomes),
-#   module_input: (legend label, f(wide, model) -> per-trial input of the module) drawn dashed on the same axis
-_SIGMOID = lambda values: 1 / (1 + np.exp(-values))
-
-
-def _weber_movement_input(wide: pd.DataFrame, model: str) -> pd.Series:
-    """movement_update's input |b_{t+1} - s_t| / DISTANCE_SCALE, clipped at 1 (both unwrapped around the same
-    reference, so their difference is the shortest arc)."""
-    from weinhardt2026.studies.weber2024.spice_weber2024 import DISTANCE_SCALE
-    return ((wide[(model, 'belief_value')] - wide[(model, 'response')]).abs() / DISTANCE_SCALE).clip(upper=1.)
-
-
-EXAMPLE_STATES = {
-    'bruckner2025': {
-        'learning_rate_value': dict(label='α = σ(learning_rate_value)', transform=_SIGMOID),
-    },
-    'weber2024': {
-        'belief_value': dict(label='belief vs. shield (deg)', positional=True),
-        'learning_rate_value': dict(label='α = σ(learning_rate_value)', transform=_SIGMOID),
-        'movement_value': dict(label='g = σ(movement_value)', transform=_SIGMOID,
-                               module_input=('|b − s| / 90 (input)', _weber_movement_input)),
-    },
-}
-EXAMPLE_TRIALS = 150    # first trials of the example session shown in the rollout figure
-STUDIES = tuple(STUDY_SPECS) + tuple(ROLLOUT_UNITS)
+STUDIES = tuple(STUDY_SPECS)
 
 
 # -------------------------------------------------------------------------------------------
@@ -564,7 +665,7 @@ def simulate_counts(study: str, spec: StudySpec, bins: dict, n_runs: int, recomp
     dataset = study_module.load_dataset()
     participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
     bins_hash = hashlib.sha1(json.dumps(bins, sort_keys=True).encode()).hexdigest()[:8]   # cell counts depend on the bins
-    cache_dir = study_dir(study, 'results', 'posterior_predictive', f'cache_runs{n_runs}_bins{bins_hash}')
+    cache_dir = results_path(study, 'posterior_predictive', f'cache_runs{n_runs}_bins{bins_hash}')
     os.makedirs(cache_dir, exist_ok=True)
 
     frames = [_participant_counts(spec.counts(dataset, bins), participants).assign(model='Real', instance=0, seed=0, run=0)]
@@ -592,7 +693,7 @@ def simulate_counts(study: str, spec: StudySpec, bins: dict, n_runs: int, recomp
 
 
 # -------------------------------------------------------------------------------------------
-# SCORES (discrete)
+# SCORES
 # -------------------------------------------------------------------------------------------
 
 def _values(df: pd.DataFrame, stat: str, min_count: int) -> pd.Series:
@@ -636,136 +737,6 @@ def score_discrete(df: pd.DataFrame, panels: list[Panel]) -> pd.DataFrame:
 
 def summarize(scores_instances: pd.DataFrame, value: str) -> pd.DataFrame:
     return scores_instances.groupby(['model', 'panel', 'statistic'], sort=False)[value].agg(['mean', 'std']).reset_index()
-
-
-# -------------------------------------------------------------------------------------------
-# ROLLOUTS (continuous)
-# -------------------------------------------------------------------------------------------
-
-def _responses(study: str, dataset: SpiceDataset) -> np.ndarray:
-    """Responses in their units: bruckner2025 bucket position (px), weber2024 shield angle (deg); NaN where padded."""
-    xs = dataset.xs[:, :, 0].numpy()
-    if study == 'bruckner2025':
-        from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import POSITION_SCALE
-        response = xs[..., 0] * POSITION_SCALE
-    else:
-        response = np.degrees(np.arctan2(xs[..., 0], xs[..., 1])) % 360
-    return np.where(valid_trials(dataset), response, np.nan)
-
-
-def _squared_error(study: str, real: np.ndarray, simulated: np.ndarray) -> np.ndarray:
-    if study == 'weber2024':
-        difference = (simulated - real) % 360
-        return np.minimum(difference, 360 - difference) ** 2
-    return (simulated - real) ** 2
-
-
-def simulate_rollouts(study: str, recompute: bool) -> pd.DataFrame:
-    """Per (model, instance, seed, participant): summed squared rollout error and number of trials."""
-    path = study_dir(study, 'results', 'posterior_predictive', 'cache_rollout.csv')
-    if os.path.isfile(path) and not recompute:
-        return pd.read_csv(path)
-    study_module = load_study_module(study)
-    dataset = study_module.load_dataset()
-    participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
-    real = _responses(study, dataset)
-    frames = []
-    for name, instance, seed, model in _model_instances(study, study_module.load_models(dataset)):
-        print(f'{study}: rollout of {name} instance {instance} (seed {seed})', flush=True)
-        _set_mode(name, model)
-        error = _squared_error(study, real, _responses(study, _generate(study_module, model, dataset, seed=0)))
-        sse, n_trials = _ratio(error)
-        df = pd.DataFrame(dict(participant_id=participants, sse=sse, n_trials=n_trials))
-        frames.append(df.groupby('participant_id', as_index=False).sum().assign(model=name, instance=instance, seed=seed))
-    df = pd.concat(frames, ignore_index=True)
-    df.to_csv(path, index=False)
-    return df
-
-
-def _outcomes(study: str, dataset: SpiceDataset) -> np.ndarray:
-    """Outcomes in the response units: bruckner2025 bag position (px), weber2024 laser angle (deg); NaN where padded."""
-    xs = dataset.xs[:, :, 0].numpy()
-    if study == 'bruckner2025':
-        from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import POSITION_SCALE
-        outcome = xs[..., 1] * POSITION_SCALE
-    else:
-        outcome = np.degrees(np.arctan2(xs[..., 2], xs[..., 3])) % 360
-    return np.where(valid_trials(dataset), outcome, np.nan)
-
-
-def _example_selection(df: pd.DataFrame, scores_instances: pd.DataFrame) -> tuple[int, dict]:
-    """A representative rollout: the participant with the median SPICE-EQ rollout MSE (pooled over instances) and,
-    per model, the instance whose MSE is closest to the model's median over instances."""
-    spice = df[df['model'] == 'SPICE-EQ'].groupby('participant_id')[['sse', 'n_trials']].sum()
-    mse = (spice['sse'] / spice['n_trials']).sort_values()
-    participant = int(mse.index[len(mse) // 2])
-    instances = {}
-    for model, rows in scores_instances.groupby('model'):
-        distance = (rows['mse'] - rows['mse'].median()).abs()
-        instances[model] = int(rows.loc[distance.idxmin(), 'instance'])
-    # SPICE-EQ and SPICE-RNN of one fit (the same member supplies both), so their latent states are comparable
-    instances['SPICE-RNN'] = instances['SPICE-EQ']
-    return participant, instances
-
-
-@torch.no_grad()
-def _replay_states(model, xs_session: torch.Tensor, n_trials: int) -> dict[str, np.ndarray]:
-    """Latent states of a SPICE ensemble member after every trial, replaying its own rollout (`xs_session`,
-    (1, T, W, F)) trial by trial as the generation did; {state (item suffix if n_items > 1): (n_trials,)}."""
-    state, trajectories = None, {}
-    xs_session = xs_session.to(model.device)
-    for trial in range(n_trials):
-        _, state = model(xs_session[:, trial:trial + 1], state)
-        for key, value in state.items():
-            items = value[-1, model.member, 0].detach().cpu().numpy()   # (W, E, B, n_items) -> (n_items,)
-            for item, item_value in enumerate(items):
-                name = key if len(items) == 1 else f'{key}_{item}'
-                trajectories.setdefault(name, np.full(n_trials, np.nan))[trial] = item_value
-    return trajectories
-
-
-def simulate_rollout_example(study: str, df: pd.DataFrame, scores_instances: pd.DataFrame,
-                             recompute: bool) -> pd.DataFrame:
-    """One rollout of the representative participant's first session, per model its representative instance;
-    long format (model, instance, seed, participant_id, session, trial, variable, value). Variables: 'response'
-    (all models and Real), 'outcome' (Real) and, for SPICE-EQ / SPICE-RNN, every latent memory state."""
-    path = study_dir(study, 'results', 'posterior_predictive', 'cache_rollout_example.csv')
-    if os.path.isfile(path) and not recompute:
-        return pd.read_csv(path)
-    participant, instances = _example_selection(df, scores_instances)
-    study_module = load_study_module(study)
-    dataset = study_module.load_dataset()
-    participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
-    session = int(np.flatnonzero(participants == participant)[0])
-    n_trials = min(EXAMPLE_TRIALS, int(valid_trials(dataset)[session].sum()))
-    trials = np.arange(n_trials)
-
-    def rows(model, instance, seed, variable, values):
-        return pd.DataFrame(dict(model=model, instance=instance, seed=seed, participant_id=participant,
-                                 session=session, trial=trials, variable=variable, value=values[:n_trials]))
-
-    frames = [rows('Real', 0, 0, 'response', _responses(study, dataset)[session]),
-              rows('Real', 0, 0, 'outcome', _outcomes(study, dataset)[session])]
-    for name, instance, seed, model in _model_instances(study, study_module.load_models(dataset)):
-        if instance != instances.get(name):
-            continue
-        print(f'{study}: example rollout of {name} instance {instance} (seed {seed}), session {session}', flush=True)
-        _set_mode(name, model)
-        generated = _generate(study_module, model, dataset, seed=0)
-        frames.append(rows(name, instance, seed, 'response', _responses(study, generated)[session]))
-        if name.startswith('SPICE'):
-            states = _replay_states(model, generated.xs[session:session + 1], n_trials)
-            frames += [rows(name, instance, seed, key, values) for key, values in states.items()]
-    example = pd.concat(frames, ignore_index=True)
-    example.to_csv(path, index=False)
-    return example
-
-
-def score_rollouts(df: pd.DataFrame) -> pd.DataFrame:
-    """Per-trial MSE per (model, instance), pooled over all trials."""
-    scores = df.groupby(['model', 'instance', 'seed'], as_index=False)[['sse', 'n_trials']].sum()
-    scores['mse'] = scores['sse'] / scores['n_trials']
-    return scores.drop(columns=['sse', 'n_trials']).assign(panel='all', statistic='all')
 
 
 # -------------------------------------------------------------------------------------------
@@ -914,187 +885,40 @@ def plot_discrete(df: pd.DataFrame, panels: list[Panel], scores: pd.DataFrame, s
             _save(fig, os.path.join(output_dir, f'ppc_{panel.name}{suffix}'))
 
 
-def _example_trajectories(example: pd.DataFrame, study: str) -> pd.DataFrame:
-    """Example rollout wide: one column per (model, variable), indexed by trial; circular variables unwrapped
-    around the real responses so that the lines do not jump at 0/360."""
-    wide = example.pivot_table(index='trial', columns=['model', 'variable'], values='value', dropna=False)
-    wide = wide.loc[:, wide.notna().any()]   # pivot_table creates every (model, variable) pair; keep the recorded ones
-    circular = ROLLOUT_EXAMPLE[study]['circular']
-    if 'response' in circular:
-        real = wide[('Real', 'response')]
-        reference = pd.Series(np.degrees(np.unwrap(np.radians(real.interpolate().bfill().to_numpy()))), index=wide.index)
-        reference -= 360 * np.floor(reference.median() / 360)   # centre the unwrapped trace on [0, 360)
-        for column in wide.columns:
-            if column[1] in circular:
-                wide[column] = reference + (wide[column] - real + 180) % 360 - 180
-    return wide
-
-
-def _example_states(example: pd.DataFrame, study: str) -> list[str]:
-    """The SPICE states shown in the example: those EXAMPLE_STATES lists (e.g. not weber2024's bookkeeping states of
-    the last shield position and interval), every recorded state for a study without an entry."""
-    recorded = dict.fromkeys(example.loc[example['model'].str.startswith('SPICE') & (example['variable'] != 'response'),
-                                         'variable'])
-    shown = EXAMPLE_STATES.get(study)
-    return [state for state in recorded if shown is None or state in shown]
-
-
-def _plot_example(axes: list, example: pd.DataFrame, study: str, models: list[str], annotated: bool):
-    """Row 0: real and simulated responses (outcomes as dots); row 1: absolute error to the real response per trial;
-    row 2: cumulative absolute error (running sum up to the trial); below, one row per SPICE latent state, as
-    EXAMPLE_STATES shows it (gates sigmoid-transformed, positional states against the real responses and outcomes)."""
-    spec = ROLLOUT_EXAMPLE[study]
-    wide = _example_trajectories(example, study)
-    trials = wide.index.to_numpy() + 1
-    states = _example_states(example, study)
-
-    ax = axes[0]
-    ax.scatter(trials, wide[('Real', 'outcome')], s=5, color='#b5b5b5', linewidths=0, zorder=1,
-               label=spec['outcome'])
-    ax.plot(trials, wide[('Real', 'response')], color=COLORS['Real'], linewidth=1.6, zorder=3, label='Real')
-    for model in models:
-        if (model, 'response') in wide.columns:
-            ax.plot(trials, wide[(model, 'response')], color=COLORS[model], linewidth=1.0, alpha=0.9, zorder=4,
-                    label=model)
-    for model in models:
-        if (model, 'response') in wide.columns:
-            # unwrapped responses: their difference is already the shortest arc on the circle
-            error = (wide[(model, 'response')] - wide[('Real', 'response')]).abs()
-            axes[1].plot(trials, error, color=COLORS[model], linewidth=0.9, alpha=0.9, label=model)
-            axes[2].plot(trials, error.cumsum(), color=COLORS[model], linewidth=1.2, label=model)
-    for ax, state in zip(axes[3:], states):
-        display = EXAMPLE_STATES.get(study, {}).get(state, {})
-        label, transform = display.get('label', state), display.get('transform')
-        if display.get('positional'):
-            # the state against the real responses and outcomes and the model's own simulated responses (dashed)
-            ax.scatter(trials, wide[('Real', 'outcome')], s=5, color='#b5b5b5', linewidths=0, zorder=1)
-            ax.plot(trials, wide[('Real', 'response')], color=COLORS['Real'], linewidth=1.6, zorder=2)
-            for model in models:
-                if (model, state) in wide.columns:
-                    ax.plot(trials, wide[(model, 'response')], color=COLORS[model], linewidth=0.9, linestyle='--',
-                            alpha=0.8, zorder=2)
-            if annotated:
-                ax.plot([], [], color=COLORS['Real'], linewidth=1.6, label='real response')
-                ax.plot([], [], color='#6b6b6b', linewidth=0.9, linestyle='--', label='simulated response')
-        for model in models:
-            if (model, state) in wide.columns:
-                values = wide[(model, state)]
-                values = transform(values) if transform is not None else values
-                ax.plot(trials, values, color=COLORS[model], linewidth=1.0, alpha=0.9, zorder=3, label=model)
-        if annotated and display.get('positional'):
-            ax.legend(fontsize=6, frameon=False, loc='lower right', ncol=4)
-        if 'module_input' in display:
-            input_label, module_input = display['module_input']
-            for model in models:
-                if (model, state) in wide.columns:
-                    ax.plot(trials, module_input(wide, model), color=COLORS[model], linewidth=0.9, linestyle='--',
-                            alpha=0.8, zorder=2)
-            if annotated:
-                ax.plot([], [], color='#6b6b6b', linewidth=0.9, linestyle='--', label=input_label)
-                ax.legend(fontsize=6, frameon=False, loc='upper right', ncol=3)
-        if transform is _SIGMOID:
-            ax.set_ylim(0, 1)
-        if annotated:
-            ax.set_ylabel(label, fontsize=7)
-
-    for ax in axes:
-        ax.tick_params(labelsize=7)
-        ax.grid(axis='y', color='#e6e6e6', linewidth=0.6)
-        ax.set_axisbelow(True)
-        for side in ('top', 'right'):
-            ax.spines[side].set_visible(False)
-    if annotated:
-        participant, session = example['participant_id'].iloc[0], example['session'].iloc[0]
-        axes[0].set_title(f'Example rollout: participant {participant}, session {session}, '
-                          f'first {len(trials)} trials', fontsize=8)
-        axes[0].set_ylabel(spec['response'], fontsize=7)
-        axes[1].set_ylabel(f"|error| per trial ({spec['unit']})", fontsize=7)
-        axes[2].set_ylabel(f"cumulative |error| ({spec['unit']})", fontsize=7)
-        axes[0].legend(fontsize=6, ncol=len(models) + 2, frameon=False, loc='upper left', bbox_to_anchor=(0, -0.08))
-        axes[-1].set_xlabel('Trial', fontsize=8)
-
-
-def plot_rollouts(df: pd.DataFrame, scores: pd.DataFrame, example: pd.DataFrame, study: str, output_dir: str,
-                  clean: bool = False):
-    """Left: per-participant rollout MSE (pooled over instances) per model; violins over (participant, instance).
-    Right: one example rollout: responses, absolute error per trial, its running sum and every SPICE latent state,
-    one row each. With
-    *clean*, also without titles, axis labels and legend (ppc_rollout_clean)."""
-    unit = ROLLOUT_UNITS[study]
-    models = [model for model in SIMULATED_MODELS if (df['model'] == model).any()]
-    df = df.assign(mse=df['sse'] / df['n_trials'].where(df['n_trials'] > 0))
-    sums = df.groupby(['model', 'participant_id'])[['sse', 'n_trials']].sum()
-    dots = (sums['sse'] / sums['n_trials']).unstack('model')
-    jitter = pd.Series(np.random.default_rng(0).uniform(-0.12, 0.12, len(dots)), index=dots.index)
-    n_states = len(_example_states(example, study))
-    n_rows = 3 + n_states
-
-    for annotated in ((True, False) if clean else (True,)):
-        fig = plt.figure(figsize=(12, max(3.4, 1.0 + 1.5 * n_rows)))
-        grid = fig.add_gridspec(n_rows, 2, width_ratios=[1, 2.8], height_ratios=[1.6, 1, 1] + [1] * n_states)
-        ax = fig.add_subplot(grid[:, 0])
-        _draw(ax, {model: df.loc[df['model'] == model, 'mse'].to_numpy() for model in models}, dots, models, jitter)
-        if annotated:
-            summary = _score_text(scores, 'all', 'all', models)
-            ax.set_title(f'{study}: autonomous rollout\nMSE — '
-                         + '   '.join(f'{model} {value:.1f}' for model, value in summary.items()), fontsize=8)
-            ax.set_ylabel(f'Per-trial MSE to the real responses ({unit})', fontsize=8)
-        _style(ax, models, show_xticks=True)
-
-        example_axes = [fig.add_subplot(grid[0, 1])]
-        example_axes += [fig.add_subplot(grid[row, 1], sharex=example_axes[0]) for row in range(1, n_rows)]
-        for example_ax in example_axes[:-1]:
-            example_ax.tick_params(labelbottom=False)
-        _plot_example(example_axes, example, study, models, annotated)
-        fig.tight_layout()
-        _save(fig, os.path.join(output_dir, 'ppc_rollout' if annotated else 'ppc_rollout_clean'))
-
-
 # -------------------------------------------------------------------------------------------
 # PIPELINE
 # -------------------------------------------------------------------------------------------
 
 def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recompute: bool = False) -> pd.DataFrame:
     """Simulate (or load the cache), score and plot one study; returns the scores per (model, panel, statistic)."""
-    output_dir = study_dir(study, 'results', 'posterior_predictive')
+    output_dir = results_path(study, 'posterior_predictive')
     os.makedirs(output_dir, exist_ok=True)
 
-    if study in ROLLOUT_UNITS:
-        df = simulate_rollouts(study, recompute)
-        scores_instances = score_rollouts(df)
-        value = 'mse'
-        sums = df.groupby(['model', 'participant_id'])[['sse', 'n_trials']].sum()
-        participants = (sums['sse'] / sums['n_trials']).rename('value').reset_index().assign(statistic='mse')
+    spec = STUDY_SPECS[study]
+    path_bins = os.path.join(output_dir, 'ppc_bins.json')
+    if os.path.isfile(path_bins) and not recompute:
+        with open(path_bins) as file:
+            bins = json.load(file)
     else:
-        spec = STUDY_SPECS[study]
-        path_bins = os.path.join(output_dir, 'ppc_bins.json')
-        if os.path.isfile(path_bins) and not recompute:
-            with open(path_bins) as file:
-                bins = json.load(file)
-        else:
-            bins = spec.bins(load_study_module(study).load_dataset())
-            with open(path_bins, 'w') as file:
-                json.dump(bins, file, indent=2)
-        panels = spec.panels(bins)
-        df = simulate_counts(study, spec, bins, n_runs, recompute)
-        scores_instances = score_discrete(df, panels)
-        value = 'nrmse'
-        participants = pd.concat([
-            _pooled(df[df['model'] == model], panels).rename_axis('participant_id').reset_index()
-            .melt(id_vars='participant_id', var_name='statistic', value_name='value').assign(model=model)
-            for model in MODEL_ORDER if (df['model'] == model).any()
-        ], ignore_index=True)
+        bins = spec.bins(load_study_module(study).load_dataset())
+        with open(path_bins, 'w') as file:
+            json.dump(bins, file, indent=2)
+    panels = spec.panels(bins)
+    df = simulate_counts(study, spec, bins, n_runs, recompute)
+    scores_instances = score_discrete(df, panels)
+    value = 'nrmse'
+    participants = pd.concat([
+        _pooled(df[df['model'] == model], panels).rename_axis('participant_id').reset_index()
+        .melt(id_vars='participant_id', var_name='statistic', value_name='value').assign(model=model)
+        for model in MODEL_ORDER if (df['model'] == model).any()
+    ], ignore_index=True)
 
     scores = summarize(scores_instances, value)
     scores_instances.to_csv(os.path.join(output_dir, 'ppc_scores_instances.csv'), index=False)
     scores.to_csv(os.path.join(output_dir, 'ppc_scores.csv'), index=False)
     participants[['model', 'participant_id', 'statistic', 'value']].to_csv(os.path.join(output_dir, 'ppc_participants.csv'), index=False)
 
-    if study in ROLLOUT_UNITS:
-        example = simulate_rollout_example(study, df, scores_instances, recompute)
-        plot_rollouts(df, scores, example, study, output_dir, clean=True)
-    else:
-        plot_discrete(df, panels, scores, study, output_dir, clean=True)
+    plot_discrete(df, panels, scores, study, output_dir, clean=True)
 
     overview = scores[scores['statistic'] == 'all'].pivot(index='panel', columns='model', values='mean')
     print(f'\n{study}: {value} (mean over instances, lower is better)')
@@ -1105,18 +929,18 @@ def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recompute: bool =
 
 def load_scores(study: str) -> pd.DataFrame:
     """Overall posterior predictive score per (model, seed): columns model, seed, ppc; empty if not computed."""
-    path = study_dir(study, 'results', 'posterior_predictive', 'ppc_scores_instances.csv')
+    path = results_path(study, 'posterior_predictive', 'ppc_scores_instances.csv')
     if not os.path.isfile(path):
         return pd.DataFrame(columns=['model', 'seed', 'ppc'])
     df = pd.read_csv(path)
     df = df[(df['panel'] == 'all') & (df['statistic'] == 'all')]
-    return df.rename(columns={'nrmse' if 'nrmse' in df.columns else 'mse': 'ppc'})[['model', 'seed', 'ppc']]
+    return df.rename(columns={'nrmse': 'ppc'})[['model', 'seed', 'ppc']]
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Posterior predictive checks of every fitted model.')
     parser.add_argument('studies', nargs='+', help=f"study names or 'all' ({', '.join(STUDIES)})")
-    parser.add_argument('--n_runs', type=int, default=N_RUNS, help='runs per model instance, seeds 0..n_runs-1 (discrete studies)')
+    parser.add_argument('--n_runs', type=int, default=N_RUNS, help='runs per model instance, seeds 0..n_runs-1')
     parser.add_argument('--recompute', action='store_true', help='ignore the cached simulations and bins')
     args = parser.parse_args()
 

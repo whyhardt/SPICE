@@ -97,7 +97,7 @@ Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. F
 - `sindy_coefficient_pruning(patience=1, n_terms_pruning=None)` / `sindy_coefficient_patience(threshold)` — Patience-gated hard thresholding fallback (used when ensemble pruning is unavailable)
 - `compute_weighted_coefficient_penalty(sindy_alpha)` — Degree-weighted L1/L2 penalty on coefficients
 - `print(participant_id=0, experiment_id=0)` / `get_spice_model_string(...)` — Human-readable equations per module, e.g. `"value[t+1] = 0.92 value[t] + 0.14 reward[t]"`
-- `get_modules()` / `get_candidate_terms(key_module=None)` / `get_sindy_coefficients(key_module=None, aggregate=False)` / `count_sindy_coefficients(aggregate=True)` (`(P, X)` of the ensemble-aggregated model, or `(E, P, X)` per member with `aggregate=False`) — Introspection (see [SpiceEstimator](#spiceestimator-spiceresourcesestimatorpy))
+- `get_modules()` / `get_candidate_terms(key_module=None)` / `get_sindy_coefficients(key_module=None, aggregate=False)` / `count_sindy_coefficients(aggregate=True)` (`(P, X)` of the ensemble-aggregated model, or `(E, P, X)` per member with `aggregate=False`) / `count_parameters(aggregate=True)` (active SINDy terms + one per constant, the count used for AIC/BIC everywhere) — Introspection (see [SpiceEstimator](#spiceestimator-spiceresourcesestimatorpy))
 - `eval(use_sindy=True)` / `train(mode=True, use_sindy=False)` — Override `nn.Module`'s eval/train to also set `self.use_sindy` (eval defaults to SINDy-mode-on, train defaults to SINDy-mode-off)
 - `to(device)` — Also moves the sindy loss tensors, presence/prior masks, degree weights, and patience counters, since these are plain dict/Tensor attributes rather than registered buffers
 
@@ -203,7 +203,7 @@ PyTorch Dataset with auto-promotion (2D→3D→4D: unsqueezes a session dim, the
 
 Main user-facing class implementing sklearn's estimator interface.
 
-**Methods:** `fit(data, targets, data_test, target_test)`, `predict(conditions)` → single prediction array (ensemble mean in RNN mode, member-0 in SINDy mode — **not** a `(rnn_pred, spice_pred)` tuple), `save_spice(path)`, `load_spice(path)`, `get_sindy_coefficients()`, `get_participant_embeddings()`, `print_spice_model()`, `count_sindy_coefficients(aggregate=True)`, `get_modules()`, `get_candidate_terms()`
+**Methods:** `fit(data, targets, data_test, target_test)`, `predict(conditions)` → single prediction array (ensemble mean in RNN mode, member-0 in SINDy mode — **not** a `(rnn_pred, spice_pred)` tuple), `save_spice(path)`, `load_spice(path)`, `get_sindy_coefficients()`, `get_participant_embeddings()`, `print_spice_model()`, `count_sindy_coefficients(aggregate=True)`, `count_parameters(aggregate=True)`, `get_modules()`, `get_candidate_terms()`
 
 **Constructor arguments:**
 
@@ -504,5 +504,10 @@ When designing `BaseModel` subclasses for SPICE, the architecture determines how
 - **SINDy convergence**: If coefficients don't converge, adjust `sindy_weight` or increase epochs
 - **Patience tuning**: Too low → premature elimination; too high → delayed sparsification
 - **`SpiceEstimator.predict()` returns a single array**, not `(rnn_pred, spice_pred)` — check `estimator.model.use_sindy` (or call `estimator.eval(use_sindy=...)` first) to control which mode it reflects
+- **Pruning compares raw coefficients with the threshold** (default 0.05), so module input and output scales decide what survives. Scale inputs into $[-1, 1]$; if a module's output is added in small units (e.g. an anchor of a few pixels in screen units), multiply it by a scale in the forward pass (bruckner2025's `ANCHOR_SCALE`), else all its terms are pruned
+- **A logit that runs into the state clip dominates the stage-2 trajectory loss** (stage 2 fits the RNN states by MSE): scale the module's input so the state stays bounded (bruckner2025's `PERSEVERATION_SCALE`)
+- **`n_experiments` adds one coefficient set per experiment slot.** When conditions are module inputs, pass `n_experiments=1` (`ESTIMATOR_KWARGS` of the SPICE module); otherwise unused slots inflate the parameter count and coefficients are fitted per condition
+- **Parameter counts include constants**: report `count_parameters()`, not `count_sindy_coefficients()`, for AIC/BIC
+- **Continuous likelihoods are densities**: their NLL level depends on the units (≈3 per trial for positions or angles vs ≈0.4 cross-entropy), so compare only differences between models. The penalties compete with the loss's gradients, not its level, so the defaults still apply
 - **`sindy_refit=False`** skips Stage 2 entirely — coefficients returned are whatever Stage 1's joint training converged to, not a dedicated refit
 - Some attributes exist but are currently inert (see [Known Inert Code](#known-inert-code)) — don't assume every constructor parameter or model attribute is on the active path; check before relying on it

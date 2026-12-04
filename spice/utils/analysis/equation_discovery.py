@@ -46,6 +46,7 @@ columns are passed on to ``csv_to_dataset`` (``--df-choice``, ``--additional-inp
 """
 
 import argparse
+import fnmatch
 import hashlib
 import importlib
 import os
@@ -205,13 +206,14 @@ def cluster_seeds(matrices_per_seed, cache_path=None, n_jobs=8, **settings):
 
 # ── Loading the seeds ───────────────────────────────────────────────
 
-def seed_matrices(models_dir, load, cache_path=None):
-    """Per seed (file of `models_dir` that `load` can load, in name order): each module's coefficient values,
-    presence and term names (``get_module_matrices``). Files that do not load are skipped and logged. With
-    `cache_path`, cached there and reused while the directory holds the same files. Stage-1 checkpoints
-    (``*_stage1.pkl``) are not fits."""
+def seed_matrices(models_dir, load, cache_path=None, pattern='*'):
+    """Per seed (file of `models_dir` matching `pattern` that `load` can load, in name order): each module's
+    coefficient values, presence and term names (``get_module_matrices``). Files that do not load are skipped and
+    logged. With `cache_path`, cached there and reused while the directory holds the same files. Stage-1
+    checkpoints (``*_stage1.pkl``) are not fits."""
     names = sorted(name for name in os.listdir(models_dir)
-                   if os.path.isfile(os.path.join(models_dir, name)) and not name.endswith('_stage1.pkl'))
+                   if os.path.isfile(os.path.join(models_dir, name)) and fnmatch.fnmatch(name, pattern)
+                   and not name.endswith('_stage1.pkl'))
     if cache_path and os.path.exists(cache_path):
         with open(cache_path, 'rb') as file:
             cached = pickle.load(file)
@@ -664,11 +666,16 @@ def plot_mechanism_dendrogram(modules, seed_sets, seed_results, cores, votes, ou
 
 def recurring_mechanisms(matrices_per_seed, votes=6, cache_path=None, n_jobs=8, **clustering):
     """Per-seed significant groups and the mechanisms recurring in >= `votes` seeds, in figure order (M1, M2, ...).
-    `clustering`: n_permutations, grouping_alpha, min_carriers of ``cluster_seed``."""
+    `clustering`: n_permutations, grouping_alpha, min_carriers of ``cluster_seed``. A mechanism is kept only when at
+    least `min_carriers` participants carry all of its terms by consensus (the clustering's own minimum, applied to the
+    whole mechanism; see docs/analyses.md)."""
     modules = list(matrices_per_seed[0])
     seed_results = cluster_seeds(matrices_per_seed, cache_path, n_jobs, **clustering)
     seed_sets = [{(m, g) for m in modules for g in result[m]['groups']} for result in seed_results]
     cores = sort_cores(core_mechanisms(seed_sets, votes), modules)
+    if cores:
+        carriers = mechanism_presence(cores, matrices_per_seed, votes).sum(axis=0)
+        cores = [c for c, n in zip(cores, carriers) if n >= clustering.get('min_carriers', 5)]
     return seed_results, seed_sets, cores
 
 

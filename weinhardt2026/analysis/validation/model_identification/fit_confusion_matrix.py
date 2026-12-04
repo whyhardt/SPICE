@@ -6,7 +6,9 @@ configuration stored for the dataset in <data_dir>/generators.csv (split, final 
     --fitter benchmark  benchmark_grid_search.fit_one on the study's setup loaded from the simulated CSV:
                         random start around the default parameters (N(0, init_std)), lr scheduler
                         stepping on the test loss; kolff2025: the closed-form logistic regression on the
-                        training fold (identical for every seed, so one seed suffices)
+                        training fold (identical for every seed, so one seed suffices); bruckner2025, weber2024,
+                        foucault2026_<environment>: maximum likelihood as by the authors (the setup's
+                        fit_benchmark; the seed draws the random starts)
 
 SPICE is fit on the cluster (slurm_jobs/confusion_matrix.sh); the benchmarks are fast enough to fit
 locally, all of them with fit_benchmarks.py.
@@ -84,6 +86,11 @@ def fit_benchmark(config: pd.Series, model: Path, seed: int) -> dict:
         return dict(n_parameters=fitted.count_parameters(), duration_sec=time.time() - start)
 
     setup = SETUPS[config['study']](path_data=str(ROOT / config['data']))
+    if setup.fit_benchmark is not None:
+        start = time.time()
+        fitted = setup.fit_benchmark(seed)
+        torch.save(fitted.state_dict(), model)
+        return dict(n_parameters=fitted.count_parameters(), duration_sec=time.time() - start)
     args = argparse.Namespace(
         kind='benchmark', lr=float(config['benchmark_lr']), scheduler=int(config['benchmark_scheduler']),
         epochs=int(config['benchmark_epochs']), init_std=float(config['benchmark_init_std']), hidden_size=None, dropout=None,

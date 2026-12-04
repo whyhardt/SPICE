@@ -18,10 +18,10 @@ The task battery of the paper. Full architectures, benchmark equations and datas
 Each study only adds its task-specific deviations.
 
 ### `braun2018` — Cognitive-control / task-switching effort
-Reward-based voluntary task switching. On each trial, participants choose which of two tasks to perform, and each task carries a point value (0–10). The selected task's value tends to fall and the other task's value tends to rise, so switching earns more points but costs cognitive control. A block ends when the points reach 500 (the CSV holds no points; the reconstructed totals of the gap-free blocks are 495–508), so block lengths vary in trials and time; the response-stimulus interval (200 or 1100 ms) alternates by block, 6 blocks each. Choices are modeled as repeat vs. switch (`df_choice='transcode'`). The model has three states with repeat/switch modules each:
-- stateless reward modules on the signed value difference;
-- a stateful control-cost state;
-- stateless fatigue modules driven by the normalized block number (control becomes more costly the longer it is exerted).
+Reward-based voluntary task switching. On each trial, participants choose which of two tasks to perform, and each task carries a point value (0–10). The selected task's value tends to fall and the other task's value tends to rise, so switching earns more points but costs cognitive control. A block ends when the points reach 500 (the CSV holds no points; the reconstructed totals of the gap-free blocks are 495–508), so block lengths vary in trials and time; the response-stimulus interval (200 or 1100 ms) alternates by block, 6 blocks each. Choices are modeled as repeat vs. switch (`df_choice='transcode'`). Only the switch item carries values; the repeat item stays at 0 as the anchor, since under a softmax only the difference switch − repeat is identifiable (as in the benchmark, EVC(switch) − EVC(repeat)). The model has three states with one switch module each:
+- a stateless reward module on the value difference other − current task;
+- a stateful control-cost module driven by whether the last trial was a switch;
+- a stateless fatigue module driven by the normalized block number (control becomes more costly the longer it is exerted).
 
 Benchmarked against an `ExpectedValueControl` model.
 

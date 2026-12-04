@@ -7,10 +7,8 @@ For SPICE, the seeds are scored by their best ensemble member (highest training 
 dataset is simulated from that member's SPICE-EQ.
 
 The simulation replays the real experiment (all blocks and participants) with the study's generator
-(studies/<study>/simulation_<study>.py: load_dataset, generate). Continuous studies (bruckner2025,
-weber2024) simulate from the Gaussian likelihood their models are scored with: the response is the
-model's prediction plus N(0, sigma^2), sigma the generator's MLE residual s.d. on the training data
-per (participant, experiment) group, as in the AIC/BIC of analysis/evaluation/run_model_evaluation.py.
+(studies/<study>/simulation_<study>.py: load_dataset, generate). The continuous studies (bruckner2025, weber2024,
+foucault2026_<environment>) sample the responses from the likelihood their models are scored with.
 
 Every dataset is a copy of the study's CSV with the simulated columns overwritten in raw units
 (SIMULATED_COLUMNS), so it is fit exactly like the real data (run.py with the study's data_kwargs and
@@ -21,12 +19,13 @@ real values. Each CSV is checked by loading it through that pipeline and compari
 Written to <out_dir>/ (default weinhardt2026/analysis/validation/model_identification/data/):
     <study>_sim<generator>.csv   the simulated dataset
     generators.csv               one row per (study, generator): the generator (checkpoint, member,
-                                 training likelihood, response noise) and the configuration every model
+                                 training likelihood) and the configuration every model
                                  is refit with (split, final hyperparameters); read by fit_confusion_matrix.py
     selection.csv                training likelihood of every seed of both generators
 
 kolff2025's benchmark is a logistic regression fit in closed form: there is one fit (on the training fold)
-instead of seeds, and it is the generator.
+instead of seeds, and it is the generator. The benchmarks of bruckner2025, weber2024 and foucault2026 are fitted by
+maximum likelihood (no grid-search hyperparameters: benchmark_fit = 'mle').
 
 Usage (from the repository root):
     python weinhardt2026/analysis/validation/model_identification/generate_datasets.py --studies dezfouli2019 weber2024
@@ -36,7 +35,6 @@ import sys
 import argparse
 import importlib
 import json
-import math
 import os
 import re
 from pathlib import Path
@@ -52,7 +50,8 @@ import torch
 from spice import SpiceDataset, csv_to_dataset
 
 
-STUDIES = ('dezfouli2019', 'ganesh2024a', 'eckstein2026', 'bustamante2023', 'braun2018', 'bruckner2025', 'weber2024', 'kolff2025')
+STUDIES = ('dezfouli2019', 'ganesh2024a', 'eckstein2026', 'bustamante2023', 'braun2018', 'bruckner2025', 'weber2024',
+           'foucault2026_changepoint', 'foucault2026_randomwalk', 'kolff2025')
 GENERATORS = ('spice', 'benchmark')
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/validation/model_identification/data'
 BENCHMARK_RUNS_DIR = ROOT / 'weinhardt2026' / 'analysis' / 'grid_search' / 'runs'
@@ -68,7 +67,13 @@ BENCHMARK_TAGS = re.compile(r'_lr(?P<lr>[^_]+)_sc(?P<scheduler>[01])_rs\d+\.pkl$
 
 
 def study_csv(study: str) -> Path:
-    return ROOT / 'weinhardt2026' / 'studies' / study / 'data' / f'{study}.csv'
+    from weinhardt2026.utils.studies import study_path
+    return Path(study_path(study, 'data', f'{study}.csv'))
+
+
+def load_spice_module(study: str):
+    from weinhardt2026.utils.studies import spice_module_name
+    return importlib.import_module(spice_module_name(study))
 
 
 def dataset_path(out_dir: str, study: str, generator: str) -> Path:
@@ -86,7 +91,7 @@ def study_data(study: str) -> tuple[dict, list[int]]:
 
 def load_csv(study: str, path: Path) -> SpiceDataset:
     """A CSV in the study's format, loaded as run.py loads it (study hooks, data kwargs, reward normalization)."""
-    spice_module = importlib.import_module(f'studies.{study}.spice_{study}')
+    spice_module = load_spice_module(study)
     data = pd.read_csv(path)
     if hasattr(spice_module, 'prepare_dataframe'):
         data = spice_module.prepare_dataframe(data)
@@ -179,25 +184,6 @@ def predict(model, dataset: SpiceDataset) -> torch.Tensor:
     return outputs[0].detach().cpu()
 
 
-def response_noise_std(study: str, generator: str, model, dataset: SpiceDataset) -> torch.Tensor:
-    """(n_sessions,) noise s.d. of every session of `dataset`: sqrt(SSE / (n * dim)) of the generator on the
-    training data of the session's (participant, experiment) group."""
-    from weinhardt2026.utils.studies import continuous_session_sse
-    from weinhardt2026.utils.final_models import model_setup
-
-    _, dataset_train = model_setup(study, generator)
-    sse, n_trials, dim = continuous_session_sse(predict(model, dataset_train), dataset_train, study)
-    groups = pd.DataFrame({
-        'participant': dataset_train.xs[:, 0, 0, -1].long().numpy(),
-        'experiment': dataset_train.xs[:, 0, 0, -2].long().numpy(),
-        'sse': sse.numpy(), 'n': n_trials.numpy(),
-    }).groupby(['participant', 'experiment'])[['sse', 'n']].sum()
-    std = np.sqrt(groups['sse'] / (groups['n'] * dim))
-
-    keys = zip(dataset.xs[:, 0, 0, -1].long().tolist(), dataset.xs[:, 0, 0, -2].long().tolist())
-    return torch.tensor([std[key] for key in keys], dtype=torch.float32)
-
-
 # -------------------------------------------------------------------------------------------
 # SIMULATED DATASET -> CSV IN THE STUDY'S RAW FORMAT
 # -------------------------------------------------------------------------------------------
@@ -208,7 +194,7 @@ def trial_rows(study: str, df: pd.DataFrame) -> np.ndarray:
     Sessions and positions are those of the study's SpiceDataset: positions 0 .. n-2 are its trial slots,
     position n-1 is the last trial (only its choice enters the dataset, as the target of slot n-2).
     """
-    spice_module = importlib.import_module(f'studies.{study}.spice_{study}')
+    spice_module = load_spice_module(study)
     kwargs = study_data(study)[0]
 
     prepared = df.copy()
@@ -256,7 +242,7 @@ def trial_rows(study: str, df: pd.DataFrame) -> np.ndarray:
 
 def n_actions_of(study: str, dataset: SpiceDataset) -> int:
     """Action columns of xs; studies whose ys carry loss metadata declare them (ESTIMATOR_KWARGS, as in run.py)."""
-    spice_module = importlib.import_module(f'studies.{study}.spice_{study}')
+    spice_module = load_spice_module(study)
     return getattr(spice_module, 'ESTIMATOR_KWARGS', {}).get('n_actions', dataset.ys.shape[-1])
 
 
@@ -305,7 +291,7 @@ def denormalize(values: np.ndarray, raw: np.ndarray) -> np.ndarray:
 def discrete_columns(study: str, df: pd.DataFrame, rows: np.ndarray, actions: np.ndarray, features: np.ndarray,
                      inputs: tuple[str, ...] = ()) -> dict[str, np.ndarray]:
     """Choice, feedback (single column, partial feedback) and the given additional inputs, in raw units."""
-    spice_module = importlib.import_module(f'studies.{study}.spice_{study}')
+    spice_module = load_spice_module(study)
     kwargs = study_data(study)[0]
     choice_column, feedback_column = kwargs.get('df_choice', 'choice'), kwargs.get('df_feedback', 'reward')
     n_actions = actions.shape[-1]
@@ -344,11 +330,17 @@ def bruckner2025_columns(study, df, rows, actions, features) -> dict[str, np.nda
 
 def weber2024_columns(study, df, rows, actions, features) -> dict[str, np.ndarray]:
     """Shield angle (degrees, from sin/cos) and whether the laser was caught."""
-    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import _AI_CAUGHT, _AI_START
+    from weinhardt2026.studies.weber2024.spice_weber2024 import AI
     return {
         'shieldRotation': np.degrees(np.arctan2(actions[..., 0], actions[..., 1])) % 360,
-        'laser_caught': features[..., _AI_START + _AI_CAUGHT],
+        'laser_caught': features[..., AI['laser_caught']],
     }
+
+
+def foucault2026_columns(study, df, rows, actions, features) -> dict[str, np.ndarray]:
+    """Paddle location (degrees, from sin/cos); the width is not simulated (location-only models keep the
+    participant's widths)."""
+    return {'betloc': np.degrees(np.arctan2(actions[..., 0], actions[..., 1])) % 360}
 
 
 # raw columns a simulation changes (all others are task settings the generators replay)
@@ -360,6 +352,8 @@ SIMULATED_COLUMNS = {
     'braun2018': lambda *args: discrete_columns(*args, inputs=('difference', 'current', 'other')),
     'bruckner2025': bruckner2025_columns,
     'weber2024': weber2024_columns,
+    'foucault2026_changepoint': foucault2026_columns,
+    'foucault2026_randomwalk': foucault2026_columns,
     'kolff2025': lambda *args: discrete_columns(*args, inputs=kolff2025_self_columns()),
 }
 
@@ -371,7 +365,8 @@ def kolff2025_self_columns() -> tuple[str, ...]:
 
 
 # raw action column, where it is not the df_choice of the data kwargs
-ACTION_COLUMNS = {'bruckner2025': 'b_t', 'weber2024': 'shieldRotation'}
+ACTION_COLUMNS = {'bruckner2025': 'b_t', 'weber2024': 'shieldRotation', 'foucault2026_changepoint': 'betloc',
+                  'foucault2026_randomwalk': 'betloc'}
 
 
 def simulated_dataframe(study: str, df: pd.DataFrame, rows: np.ndarray, dataset_sim: SpiceDataset) -> pd.DataFrame:
@@ -428,7 +423,8 @@ def fit_config(study: str) -> dict:
     from weinhardt2026.utils.final_models import final_checkpoints
 
     data_kwargs, test_blocks = study_data(study)
-    config = dict(module=f'studies.{study}.spice_{study}', data_kwargs=json.dumps(data_kwargs),
+    from weinhardt2026.utils.studies import spice_module_name
+    config = dict(module=spice_module_name(study), data_kwargs=json.dumps(data_kwargs),
                   test_blocks=','.join(str(block) for block in test_blocks))
 
     path_spice = final_checkpoints(study, 'spice')[0]
@@ -438,7 +434,10 @@ def fit_config(study: str) -> dict:
     if study == 'kolff2025':   # closed-form benchmark: no training hyperparameters
         return config
     path_benchmark = final_checkpoints(study, 'benchmark')[0]
-    tags = BENCHMARK_TAGS.search(os.path.basename(path_benchmark)).groupdict()
+    tags = BENCHMARK_TAGS.search(os.path.basename(path_benchmark))
+    if tags is None:           # fitted by maximum likelihood (bruckner2025, weber2024, foucault2026): no training hyperparameters
+        return config | dict(benchmark_fit='mle')
+    tags = tags.groupdict()
     benchmark = dict(benchmark_lr=float(tags['lr']), benchmark_scheduler=int(tags['scheduler']), benchmark_epochs=1000, benchmark_init_std=0.5)
     run = BENCHMARK_RUNS_DIR / study / Path(path_benchmark).with_suffix('.json').name
     if run.exists():
@@ -475,14 +474,8 @@ def generate_study(study: str, out_dir: str, simulation_seed: int) -> None:
               + f" (training log-lik. / trial {selected['loglik_train']:.4f})")
 
         model = load_generator(study, generator, selected)
-        kwargs, noise = {}, np.nan
-        if dataset.continuous_action:
-            kwargs['noise_std'] = response_noise_std(study, generator, model, dataset)
-            noise = float(kwargs['noise_std'].mean())
-            print(f'{study} {generator}: response noise s.d. {noise:.4f} (mean over sessions)')
-
         torch.manual_seed(simulation_seed)
-        dataset_sim = study_module.generate(model, dataset, **kwargs)
+        dataset_sim = study_module.generate(model, dataset)
         path = dataset_path(out_dir, study, generator)
         simulated_dataframe(study, df, rows, dataset_sim).to_csv(path, index=False)
         check_roundtrip(study, path, dataset_sim)
@@ -491,7 +484,7 @@ def generate_study(study: str, out_dir: str, simulation_seed: int) -> None:
             study=study, generator=generator, data=os.path.relpath(path.resolve(), ROOT),
             checkpoint=selected['checkpoint'], seed=None if pd.isna(selected['seed']) else int(selected['seed']),
             member=None if generator == 'benchmark' else int(selected['member']),
-            loglik_train=float(selected['loglik_train']), noise_std_mean=noise,
+            loglik_train=float(selected['loglik_train']),
             simulation_seed=simulation_seed, **config,
         ))
         del model

@@ -58,7 +58,7 @@ from spice.utils.plotting import EMPTY_COLOR, rate_cmap, text_color
 from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR as DEFAULT_RUNS_DIR
 from weinhardt2026.analysis.validation.model_identification.run_model_identification import fit_paths, simulated_splits
 from weinhardt2026.utils.final_models import model_setup
-from weinhardt2026.utils.studies import ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, study_path
+from weinhardt2026.utils.studies import ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, results_path
 
 VOTES = 6
 N_EFFECT_BINS = 10
@@ -183,7 +183,7 @@ def ensemble_effects(effects, matrices_presence):
 
 def load_models(study, recompute=False):
     """The generator (truth, effect size per participant x term) and per refit seed its ensemble matrices and effects."""
-    output_dir = study_path(study, 'results', 'parameter_recovery')
+    output_dir = results_path(study, 'parameter_recovery')
     os.makedirs(output_dir, exist_ok=True)
     cache = os.path.join(output_dir, 'models.pkl')
     if os.path.exists(cache) and not recompute:
@@ -582,7 +582,7 @@ def main():
     all_cells = []
     for study in studies:
         cells = term_cells(study, load_models(study, args.recompute))
-        write_results(cells, [study], study_path(study, 'results', 'parameter_recovery'))
+        write_results(cells, [study], results_path(study, 'parameter_recovery'))
         all_cells.append(cells)
         print(f'{study}: done', flush=True)
 

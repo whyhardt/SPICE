@@ -862,7 +862,8 @@ class BaseModel(nn.Module):
         if not sindy_specs['include_state']:
             terms_remove = []
             for index_term, term in enumerate(self.sindy_candidate_terms[key_module]):
-                if key_module in term:
+                # match whole factors: an input named e.g. '<key_module>_distance' is not the state
+                if key_module in [factor.split('^')[0] for factor in term.split('*')]:
                     terms_remove.append(term)
                     n_removed += 1
             for index_term, term in enumerate(terms_remove):
@@ -1291,6 +1292,12 @@ class BaseModel(nn.Module):
                 coefficient_state = sindy_coefs[module][..., index_state]
                 coefficients -= torch.logical_and(coefficient_state < -0.95, coefficient_state > -1.05).float()
         return coefficients
+
+    def count_parameters(self, aggregate: bool = True) -> torch.Tensor:
+        """Free parameters of the SPICE-EQ model per (participant, experiment): the active SINDy coefficients
+        (count_sindy_coefficients) plus one value per constant (SpiceConfig.constants). Shape as
+        count_sindy_coefficients."""
+        return self.count_sindy_coefficients(aggregate=aggregate) + len(self.constants)
 
     def compute_weighted_coefficient_penalty(self, sindy_alpha: float) -> torch.Tensor:
         """

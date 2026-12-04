@@ -92,7 +92,7 @@ def _print_training_status(
     # Add SPICE model equations if SINDy is active
     if sindy_weight > 0:
         status_lines.append("-" * terminal_width)
-        status_lines.append(f"SPICE Model (Coefficients: {model.count_sindy_coefficients()[0, 0]:.0f}):")
+        status_lines.append(f"SPICE Model (Parameters: {model.count_parameters()[0, 0]:.0f}):")
         status_lines.append(model.get_spice_model_string(participant_id=0))
         
         # Add patience summary
@@ -1057,7 +1057,7 @@ def _run_sindy_training(
                     pbar.set_postfix(
                         loss=f"{loss_epoch:.7f}",
                         lr=f"{optimizer_21.param_groups[0]['lr']:.1e}",
-                        n_params=f"{model.count_sindy_coefficients().mean():.2f}+/-{model.count_sindy_coefficients().std():.2f}",
+                        n_params=f"{model.count_parameters().mean():.2f}+/-{model.count_parameters().std():.2f}",
                     )
 
                     # Pruning
@@ -1254,7 +1254,7 @@ def _run_sindy_training(
                 pbar.set_postfix(
                     loss=f"{loss_epoch:.7f}",
                     lr=f"{optimizer_22.param_groups[0]['lr']:.1e}",
-                    n_params=f"{model.count_sindy_coefficients().mean():.2f}+/-{model.count_sindy_coefficients().std():.2f}",
+                    n_params=f"{model.count_parameters().mean():.2f}+/-{model.count_parameters().std():.2f}",
                     K=K,
                 )
             break

@@ -2,13 +2,19 @@
 
 ``STUDIES`` holds per study its label, test blocks, ``csv_to_dataset`` arguments and the
 loaders of its benchmark and GRU checkpoints (path, n_participants, n_actions -> model);
-``GROUP_STUDIES`` the studies fitted with one group model (kolff2025). Data and SPICE
+``GROUP_STUDIES`` the studies fitted with one group model (kolff2025).
+
+A study is usually its own directory ``weinhardt2026/studies/<study>/`` with ``data/<study>.csv``, the modules
+``spice_<study>.py`` / ``simulation_<study>.py`` and the checkpoints ``params/<kind>_<study>_*.pkl``. A study can
+instead be one dataset of a shared directory (``directory``: foucault2026's two environments, ``foucault2026_<environment>``):
+its data and checkpoints keep the study's name, the modules are the directory's, and its results go to
+``results/<analysis>/<environment>/``. ``checkpoints`` narrows a kind's checkpoints to one pattern where params/
+holds several models of that kind (``study_path``, ``results_path``, ``spice_module_name``, ``checkpoint_pattern``). Data and SPICE
 estimators are rebuilt exactly as ``slurm_jobs/grid_search.sh`` -> ``weinhardt2026/run.py``
 built them, so every analysis scores the models on the split they were trained on.
 """
 
 import importlib
-import math
 import os
 import sys
 
@@ -39,16 +45,72 @@ def _benchmark(module_name, class_name, **kwargs):
     return build
 
 
-def _gru(**kwargs):
+def _gru(module_name=None, class_name=None, embedding_size=None, **kwargs):
+    """GRUModel, or a study's own GRU class (`module_name.class_name`, e.g. with the benchmark's output structure);
+    with `embedding_size`, a participant embedding of that size."""
     def build(path, n_participants, n_actions):
+        if module_name is not None:
+            kwargs['gru_class'] = getattr(importlib.import_module(module_name), class_name)
+        if embedding_size is not None:
+            kwargs.update(n_participants=n_participants, embedding_size=embedding_size)
         return load_gru(path, **kwargs)
     return build
 
 
-def study_path(study, *parts):
-    """weinhardt2026/studies/<study>/<parts>."""
-    return os.path.join(ROOT, 'weinhardt2026', 'studies', study, *parts)
+def study_directory(study):
+    """The study's directory under weinhardt2026/studies/ (its own name unless it shares one)."""
+    return STUDIES.get(study, {}).get('directory', study)
 
+
+def study_variant(study):
+    """The dataset within a shared directory (foucault2026_changepoint -> 'changepoint'), else None."""
+    directory = study_directory(study)
+    return None if directory == study else study[len(directory) + 1:]
+
+
+def study_path(study, *parts):
+    """weinhardt2026/studies/<directory>/<parts>."""
+    return os.path.join(ROOT, 'weinhardt2026', 'studies', study_directory(study), *parts)
+
+
+def results_path(study, analysis, *parts):
+    """weinhardt2026/studies/<directory>/results/<analysis>/[<environment>/]<parts>."""
+    variant = study_variant(study)
+    return study_path(study, 'results', analysis, *([variant] if variant else []), *parts)
+
+
+def spice_module_name(study, package='studies'):
+    """The SPICE module of the study ('studies.<directory>.spice_<directory>', as run.py imports it)."""
+    directory = study_directory(study)
+    return f'{package}.{directory}.spice_{directory}'
+
+
+def checkpoint_pattern(study, kind):
+    """Glob of the study's final `kind` checkpoints: params/<kind>_<study>_<pattern>.pkl (pattern '*' by default)."""
+    pattern = STUDIES.get(study, {}).get('checkpoints', {}).get(kind, '*')
+    return study_path(study, 'params', f'{kind}_{study}_{pattern}.pkl')
+
+
+
+def _foucault2026(environment, learner, label):
+    """One environment of foucault2026 (location only: the learning rule). The benchmark is the environment-matched
+    learner scored on the location (`*_location` checkpoints of foucault2026.py)."""
+    return dict(
+        label=label,
+        directory='foucault2026',
+        test_blocks=(3, 6, 9, 12),
+        data_kwargs={"df_participant_id": "participant", "df_experiment_id": "experiment",
+                     "df_choice": ["paddle_sin", "paddle_cos"], "df_feedback": ["beam_sin", "beam_cos"],
+                     "df_block": "block",
+                     "additional_inputs": ["wide", "wide_next", "ideal_wide_change_point", "ideal_wide_random_walk",
+                                           "hmean", "hsd", "ideal_loc_change_point", "ideal_loc_random_walk"],
+                     "continuous_action": True},
+        # outputs [sin, cos (target), P(move), kappa_move] (spice_foucault2026.location_log_likelihood)
+        benchmark=_benchmark('weinhardt2026.studies.foucault2026.benchmarking_foucault2026', 'BayesianObserverModel',
+                             learner=learner, width=False),
+        gru=_gru('weinhardt2026.studies.foucault2026.benchmarking_foucault2026', 'ResponseGRU', embedding_size=8),
+        checkpoints={'benchmark': f'{learner}_location_rs*'},
+    )
 
 STUDIES = {
     'dezfouli2019': dict(
@@ -96,10 +158,11 @@ STUDIES = {
         label='Predictive Inference\n(Bruckner 2025)',
         test_blocks=(2, 4),
         data_kwargs={"df_choice": "b_t", "df_feedback": "x_t",
-                     "additional_inputs": ["z_next", "catch", "v_t", "sigma", "r_t", "mu_t", "c_t", "v_next", "mu_next"],
-                     "continuous_action": True, "timeshift_additional_inputs": [0, 0, 0, 0, 0, 0, 0, 0, 0]},
+                     "additional_inputs": ["z_next", "catch", "v_t", "sigma", "r_t", "mu_t", "c_t", "v_next", "mu_next", "push_condition"],
+                     "continuous_action": True, "timeshift_additional_inputs": [0] * 10},
+        # outputs [b_t + a_hat_t, epsilon_t, lambda_t] (spice_bruckner2025.update_log_likelihood)
         benchmark=_benchmark('weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025', 'RationalResourceModel'),
-        gru=_gru(n_actions=1, additional_inputs=6, n_reward_features=1),
+        gru=_gru('weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025', 'UpdateGRU', embedding_size=8, n_reward_features=1),
     ),
     'weber2024': dict(
         label='Circular Predictive\nInference (Weber 2024)',
@@ -107,12 +170,17 @@ STUDIES = {
         data_kwargs={"df_participant_id": "participant", "df_experiment_id": "experiment",
                      "df_choice": ["shield_sin", "shield_cos"], "df_feedback": ["laser_sin", "laser_cos"],
                      "df_block": "block",
-                     "additional_inputs": ["laser_caught", "volatility", "stochasticity", "trial_duration_frames", "trueMean"],
+                     "additional_inputs": ["laser_caught", "volatility", "stochasticity", "trial_duration_frames",
+                                           "trueMean", "ideal_location"],
                      "continuous_action": True},
-        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointModel', h_step=2),
-        gru=_gru(n_actions=2, additional_inputs=4, n_reward_features=2,
-                 additional_inputs_scale=(1., 1., 1., 90.)),
+        # outputs [sin, cos (aim), P(move), kappa_move] (spice_weber2024.log_likelihood, speed limit included)
+        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointObserver',
+                             duration=True),
+        gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'WeberGRU', embedding_size=8),
+        checkpoints={'benchmark': 'change_point_duration_rs*'},
     ),
+    'foucault2026_changepoint': _foucault2026('changepoint', 'change_point', 'Circular Predictive Inference,\nchange point (Foucault 2026)'),
+    'foucault2026_randomwalk': _foucault2026('randomwalk', 'random_walk', 'Circular Predictive Inference,\nrandom walk (Foucault 2026)'),
 }
 
 
@@ -124,7 +192,7 @@ LABELS = {study: config['label'] for study, config in {**STUDIES, **GROUP_STUDIE
 DOMAINS = {
     'Reinforcement learning': ['dezfouli2019', 'ganesh2024a', 'eckstein2026'],
     'Switching behavior': ['braun2018', 'bustamante2023'],
-    'Predictive inference': ['bruckner2025', 'weber2024'],
+    'Predictive inference': ['bruckner2025', 'weber2024', 'foucault2026_changepoint', 'foucault2026_randomwalk'],
     'Communication': ['kolff2025'],
 }
 STUDY_DOMAINS = {study: domain for domain, studies in DOMAINS.items() for study in studies}
@@ -134,7 +202,7 @@ STUDY_DOMAINS = {study: domain for domain, studies in DOMAINS.items() for study 
 
 def load_dataset(study):
     """Rebuild the full (unsplit) data as run.py does, and the study's SPICE module."""
-    spice_module = importlib.import_module(f'studies.{study}.spice_{study}')
+    spice_module = importlib.import_module(spice_module_name(study))
 
     data = study_path(study, 'data', f'{study}.csv')
     if hasattr(spice_module, 'prepare_dataframe'):
@@ -218,6 +286,24 @@ def valid_trials(dataset):
 
 # ── Per-session statistics ──────────────────────────────────────────
 
+def study_log_likelihood(study):
+    """The study's per-trial log likelihood (outputs, targets) -> (B, T, W), if its SPICE module defines one
+    (`LOG_LIKELIHOOD_FN`: the continuous studies), else None (softmax for discrete studies)."""
+    return getattr(importlib.import_module(spice_module_name(study)), 'LOG_LIKELIHOOD_FN', None)
+
+
+def session_nll(outputs, dataset, study):
+    """Per-session NLL and trial count: the study's own likelihood if it has one, else the softmax of the logits."""
+    log_likelihood_fn = study_log_likelihood(study)
+    if log_likelihood_fn is None:
+        return discrete_session_nll(outputs, dataset)
+    valid = valid_trials(dataset)
+    targets = dataset.ys.clone()
+    targets[~valid] = float('nan')
+    nll = -log_likelihood_fn(outputs, targets)                   # (B, T, W), NaN where masked
+    return nll.nansum(dim=1)[..., 0], valid.sum(dim=1).float()
+
+
 def discrete_session_nll(logits, dataset):
     """Per-session NLL and trial count."""
     valid = valid_trials(dataset)
@@ -228,40 +314,3 @@ def discrete_session_nll(logits, dataset):
     return nll.sum(dim=-1).nansum(dim=1)[..., 0], valid.sum(dim=1).float()
 
 
-def continuous_prediction_and_target(outputs, dataset, study):
-    """The models' predicted and the actual next response, (B, T, W, D) each."""
-    targets = dataset.ys
-    if study == 'weber2024':
-        # same clamping as spice_weber2024.clamped_angular_mse: prediction moves at most speed*dt from shield_t
-        from weinhardt2026.studies.weber2024.spice_weber2024 import MOVEMENT_SPEED
-        shield_t, dt = targets[..., 2:4], targets[..., 4:5]
-        delta = outputs[..., :2] - shield_t
-        max_move = MOVEMENT_SPEED * dt * (math.pi / 180.0)
-        fraction = torch.clamp_max(max_move / (delta.norm(dim=-1, keepdim=True) + 1e-8), 1.0)
-        return shield_t + fraction * delta, targets[..., :2]
-    return outputs, targets[..., :outputs.shape[-1]]
-
-
-def continuous_session_sse(outputs, dataset, study):
-    """Per-session sum of squared errors, trial count, and target dimensionality."""
-    valid = valid_trials(dataset)
-    prediction, actual = continuous_prediction_and_target(outputs, dataset, study)
-    squared_error = ((prediction - actual) ** 2).sum(dim=-1)[..., 0]  # (B, T)
-    squared_error[~valid] = 0.
-    return squared_error.sum(dim=1), valid.sum(dim=1).float(), actual.shape[-1]
-
-
-def response_session_sse(outputs, dataset, study):
-    """Per-session sum of squared errors in the response's units (RESPONSE_UNITS: bruckner2025 bucket
-    position in px, weber2024 angular error of the shield in degrees) and trial count."""
-    valid = valid_trials(dataset)
-    prediction, actual = continuous_prediction_and_target(outputs, dataset, study)
-    if study == 'weber2024':
-        angle = lambda vector: torch.rad2deg(torch.atan2(vector[..., 0], vector[..., 1]))
-        difference = (angle(prediction) - angle(actual)) % 360
-        squared_error = torch.minimum(difference, 360 - difference)[..., 0] ** 2
-    else:
-        from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import POSITION_SCALE
-        squared_error = (((prediction - actual) * POSITION_SCALE) ** 2).sum(dim=-1)[..., 0]
-    squared_error[~valid] = 0.
-    return squared_error.sum(dim=1), valid.sum(dim=1).float()

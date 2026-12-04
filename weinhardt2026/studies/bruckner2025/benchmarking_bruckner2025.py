@@ -8,12 +8,13 @@ from tqdm import tqdm
 
 from spice import SpiceEstimator, SpiceDataset, BaseModel, split_data_along_blockdim, dataset_to_csv, csv_to_dataset
 
-from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import CONFIG, POSITION_SCALE, mse_loss, prepare_dataframe
+from weinhardt2026.utils.benchmarking_gru import GRUModel
+from weinhardt2026.utils.mle import BoundedParameter
+from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import CONFIG, POSITION_SCALE, prepare_dataframe, prepare_dataset
 
 
 # --- Constants ---
 
-SIGMA = 15.0 / POSITION_SCALE          # normalized outcome noise std
 N_BLOCKS = 4
 N_TRIALS_PER_BLOCK = 100
 
@@ -36,7 +37,7 @@ def get_dataset(
 ) -> tuple[SpiceDataset, SpiceDataset]:
     """Load bruckner2025 data and build a SpiceDataset for continuous prediction.
 
-    Feature layout of xs (n_features = 1 + 1 + 9 + 5 = 16):
+    Feature layout of xs (n_features = 1 + 1 + 10 + 5 = 17):
         [0]  b_t / 300       — "action" (bucket position, normalized)
         [1]  x_t / 300       — "reward" (outcome position, normalized)
         --- observable additional inputs (indices 0–5) ---
@@ -51,13 +52,14 @@ def get_dataset(
         --- upcoming trial (indices 7-8; read by SPICE only) ---
         [9]  v_{t+1}          — additional input 7: helicopter visible on the next trial
         [10] mu_{t+1} / 300   — additional input 8: next trial's helicopter position (NaN unless visible)
+        [11] push_condition   — additional input 9: 1 in the shifting-bucket condition, else 0
         [-5] time_trial      — always 0
         [-4] trial index     — 0-based
         [-3] block           — raw block id from CSV
         [-2] experiment      — 0-indexed condition id
         [-1] participant     — 0-indexed participant id
 
-    Target ys: [b_{t+1} / 300]  (next bucket position, normalized)
+    Target ys: [b_{t+1}, b_t] / 300  (next and current bucket position, normalized; `prepare_dataset`)
     """
     if path_data is None:
         path_data = 'weinhardt2026/studies/bruckner2025/data/bruckner2025.csv'
@@ -72,6 +74,7 @@ def get_dataset(
         continuous_action=True,
         timeshift_additional_inputs=(0,) * len(CONFIG.additional_inputs),
     )
+    dataset = prepare_dataset(dataset)
 
     if test_blocks is not None:
         return split_data_along_blockdim(dataset, test_blocks)
@@ -80,160 +83,181 @@ def get_dataset(
 
 # --- Benchmark Model: Reduced Bayesian ---
 
+# Parameters of the reduced Bayesian model as fitted to the follow-up experiment (al_estimation.py, section 4;
+# Estimation/AlEstVars.py): bounds, the fixed starting point and the range of random starting points. Positions in
+# pixels. The reward bias q is fixed at 0 for this experiment.
+PARAMETERS = {
+    #             bounds          initial  random starts
+    'omikron_0': ((0.1, 10.),     5.,      (1., 10.)),          # motor noise (pixels)
+    'omikron_1': ((0.001, 1.),    0.001,   (0.001, 1.)),        # learning-rate noise (per pixel of |a_hat|)
+    'b_0':       ((-30., 30.),    0.5,     (-30., 30.)),        # perseveration: logistic intercept (pixels)
+    'b_1':       ((-1.5, 1.),     0.,      (-1.5, 1.)),         # perseveration: logistic slope
+    'h':         ((0.001, 0.99),  0.1,     (0.001, 0.99)),      # hazard rate
+    's':         ((0.001, 1.),    0.999,   (0.001, 0.99)),      # surprise sensitivity
+    'u':         ((-2., 15.),     0.,      (1., 10.)),          # uncertainty underestimation (log scale)
+    'sigma_H':   ((0., 32.),      10.,     (1., 32.)),          # s.d. of the helicopter cue on catch trials (pixels)
+    'd':         ((-1., 1.),      0.,      (-1., 1.)),          # anchoring bias on the bucket push
+}
+U_PRIOR_SD = 5.             # weakly informative prior u ~ N(0, 5) (AlEstimation.llh)
+SIGMA_0 = 100.              # initial estimation uncertainty (variance, pixels^2; AgentVars)
+TAU_0 = 0.5                 # initial relative uncertainty (AgentVars)
+PUSH_EXPERIMENT = 1         # experiment id of the shifting-bucket (push) condition; 0 = no push
+
+
 class RationalResourceModel(nn.Module):
-    """Reduced Bayesian model for the helicopter task (Bruckner et al. 2025, Eqs. 4–14).
+    """Reduced Bayesian model with perseveration and anchoring, as fitted by Bruckner et al. (2025) to the follow-up
+    experiment (original code: AlAgentRbm.py, al_task_agent_int_rbm.py, Estimation/AlEstimation.py).
 
-    Faithful reimplementation of AlAgentRbm.py from the original codebase.
-    Key design: belief is reset to the participant's actual prediction (b_t) at each
-    trial (subjective prediction errors), while uncertainty dynamics carry forward.
+    Belief update (eqs. 4-14), on the participant's own prediction b_t (subjective prediction errors):
+        omega_t = h U^s / (h U^s + (1 - h) N(delta_t; 0, sigma^2 + sigma_t^2)^s)     change-point probability
+        alpha_t = omega_t + tau_t - tau_t omega_t                                     learning rate
+        mu_t    = b_t + alpha_t delta_t;  on catch trials mixed with the helicopter (weight sigma_t^2 / (sigma_t^2 + sigma_H^2))
+        sigma_{t+1}^2, tau_{t+1}: uncertainty update, divided by exp(u)
+    Response (eqs. 16-20):
+        a_hat_t    = mu_t - b_t + d y_t,   y_t = z_{t+1} - b_t (push; 0 without push and on a block's first trial)
+        epsilon_t  = omikron_0 + omikron_1 |a_hat_t|
+        lambda_t   = logistic(b_1 (|a_hat_t| - b_0)) without push, 0 with push
 
-    Per-participant learnable parameters: hazard rate (h), surprise sensitivity (s),
-    uncertainty underestimation (u), reward bias (q), and bucket bias (d) -- the anchoring
-    on the pushed bucket in the shifting-bucket condition (al_task_agent_int_rbm.py:
-    hat{a}_t += d * y_t with push y_t = z_{t+1} - b_t, zero on the first trial of a block).
+    9 free parameters per participant (PARAMETERS), prior u ~ N(0, 5). The outcome noise sigma comes from the data
+    (17.5 pixels). The bucket start z_{t+1} is clipped to the screen, as in the authors' preprocessing.
+
+    forward(xs, state) -> (prediction (B, T, 1, 3) = [b_t + a_hat_t, epsilon_t, lambda_t] (normalized by
+    POSITION_SCALE), state); scored by `update_log_likelihood`.
     """
 
-    # Fixed initial conditions (matching AgentVars defaults)
-    SIGMA_0 = 100.0            # initial estimation uncertainty (original scale)
-    TAU_0 = 0.5                # initial relative uncertainty
-    MU_0 = 150.0               # initial belief (center of screen)
-
-    def __init__(self, n_participants: int = 1, sigma: float = SIGMA, sigma_H: float = SIGMA):
+    def __init__(self, n_participants: int = 1):
         super().__init__()
-        self.sigma = sigma
-        self.sigma_H = sigma_H
         self.n_participants = n_participants
         self.n_actions = 1
+        self.parameters_ = nn.ModuleDict({
+            name: BoundedParameter(n_participants, *bounds, initial=initial, start_range=start_range)
+            for name, (bounds, initial, start_range) in PARAMETERS.items()
+        })
 
-        # Per-participant parameters (raw → transformed in forward)
-        self.h_raw = nn.Parameter(torch.zeros(n_participants))         # → sigmoid → hazard rate [0, 1]
-        self.s_raw = nn.Parameter(torch.zeros(n_participants))         # → sigmoid → surprise sensitivity [0, 1]
-        self.u_raw = nn.Parameter(torch.zeros(n_participants))         # raw u; used as exp(u) for uncertainty scaling
-        self.q_raw = nn.Parameter(torch.zeros(n_participants))         # → unconstrained → reward bias
-        self.d_raw = nn.Parameter(torch.zeros(n_participants))         # → unconstrained → bucket bias (anchoring)
+    def parameter(self, name: str, participant_ids: torch.Tensor) -> torch.Tensor:
+        return self.parameters_[name](participant_ids)
+
+    def log_prior(self, participant_ids: torch.Tensor) -> torch.Tensor:
+        return torch.distributions.Normal(0., U_PRIOR_SD).log_prob(self.parameter('u', participant_ids))
+
+    def count_parameters(self) -> int:
+        return len(self.parameters_)
 
     def forward(self, xs: torch.Tensor, state: dict = None):
-        """Forward pass: trial-by-trial Bayesian belief updating.
+        """xs: (B, T, 1, F). state: None at the start of a block, else the state of the previous call (trial-by-trial
+        generation). Works in pixels internally."""
+        B, T, _, _ = xs.shape
+        ai = 2  # start of the additional inputs: [b_t, x_t, *additional inputs, metadata]
+        participant_ids = xs[:, 0, 0, -1].nan_to_num(0.).long()
+        push_condition = xs[:, 0, 0, -2].nan_to_num(0.) == PUSH_EXPERIMENT
 
-        Matches the original code in AlAgentRbm.py:
-        - Belief is reset to b_t each trial (subjective PE)
-        - Uncertainty (sigma_est_sq, tau) carries forward across trials
-        - u parameter: raw u is exponentiated → divides uncertainty (Eq. 9)
-        - On catch trials (v_t=1), belief is updated with helicopter position (Eqs. 11-14)
-        - Reward bias q * high_val is added to learning rate
-        - Bucket bias d * (z_{t+1} - b_t) is added to the prediction (0 without push)
-
-        Args:
-            xs: (B, T, 1, F) input tensor.
-            state: None (start of a block) or the state returned by the previous call, so that a
-                block can be processed trial by trial (generation) as in one call.
-
-        Returns:
-            logits: (B, T, 1, 1) predicted next bucket position (normalized).
-            state: dict with the uncertainty carried to the next trial ('sigma_est_sq', 'tau').
-        """
-        B, T, _, F = xs.shape
-        device = xs.device
-
-        n_actions = 1
-        n_rewards = 1
-        ai = n_actions + n_rewards  # start of additional inputs block
-
-        # push between prediction t and t+1; NaN z_{t+1} (end of block, padding) → no push
-        push = (xs[:, :, 0, ai + _AI_Z_NEXT] - xs[:, :, 0, 0]).nan_to_num(0.)
+        # push y_t = z_{t+1} - b_t; no push at the end of a block (no z_{t+1}) and on a block's first trial
+        z_next = xs[:, :, 0, ai + _AI_Z_NEXT].clamp(0., 1.)
+        push = ((z_next - xs[:, :, 0, 0]) * POSITION_SCALE).nan_to_num(0.)
         if state is None:
-            push[:, 0] = 0.  # first trial of a block: no bucket bias (as in the original)
+            push[:, 0] = 0.
+
+        # outcome noise; padded trials (end of a short block) keep the block's value, so that no 0 / 0 arises there
+        # (unscored, but its NaN would still reach the gradients)
+        sigma = xs[:, :, 0, ai + _AI_SIGMA]
+        sigma = torch.where(torch.isnan(sigma), sigma[:, :1], sigma)
+        sigma_sq = (sigma * POSITION_SCALE) ** 2
 
         xs = xs.nan_to_num(0.)
-        b_t = xs[:, :, 0, 0]     # bucket position (normalized)
-        x_t = xs[:, :, 0, 1]     # outcome (normalized)
-        mu_H = xs[:, :, 0, ai + _AI_MU_T]   # true helicopter position (normalized)
-        r_t = xs[:, :, 0, ai + _AI_R_T]     # coin value (0.25, 1.0, or 4.0)
-        participant_ids = xs[:, 0, 0, -1].long()
+        b_t = xs[:, :, 0, 0] * POSITION_SCALE
+        x_t = xs[:, :, 0, 1] * POSITION_SCALE
+        mu_H = xs[:, :, 0, ai + _AI_MU_T] * POSITION_SCALE
+        visible = xs[:, :, 0, ai + _AI_V_T] > 0.5
 
-        v_t = xs[:, :, 0, ai + _AI_V_T]          # helicopter visible on current trial
+        p = {name: self.parameter(name, participant_ids) for name in self.parameters_}
+        u_exp = torch.exp(p['u'])
+        sigma_H_sq = p['sigma_H'] ** 2
 
-        # high_val: binary indicator for high-value trials (r_t >= 1.0)
-        high_val = (r_t >= 1.0).float()
-
-        # Transform per-participant parameters
-        h = torch.sigmoid(self.h_raw[participant_ids])               # (B,) hazard rate [0, 1]
-        s = torch.sigmoid(self.s_raw[participant_ids])               # (B,) surprise sensitivity [0, 1]
-        u_exp = torch.exp(torch.clamp_max(self.u_raw[participant_ids], 10))  # (B,) exp(u) for uncertainty scaling
-        q = self.q_raw[participant_ids]                              # (B,) reward bias
-        d = self.d_raw[participant_ids]                              # (B,) bucket bias
-
-        # Uncertainty state: initial values at the start of a block (fixed, matching original AgentVars)
         if state is None:
-            sigma_est_sq = torch.full((B,), self.SIGMA_0 / POSITION_SCALE ** 2, device=device)
-            tau = torch.full((B,), self.TAU_0, device=device)
+            sigma_est_sq = torch.full((B,), SIGMA_0, dtype=xs.dtype, device=xs.device)
+            tau = torch.full((B,), TAU_0, dtype=xs.dtype, device=xs.device)
         else:
-            sigma_est_sq, tau = state['sigma_est_sq'].to(device), state['tau'].to(device)
+            sigma_est_sq, tau = state['sigma_est_sq'].to(xs.device), state['tau'].to(xs.device)
 
-        logits = torch.zeros(B, T, 1, 1, device=device)
-
+        predicted_updates = []
         for t in range(T):
-            # Prediction error using participant's actual prediction (Eq. 6)
-            # Original: self.mu_t = b_t; delta = x_t - b_t (subjective PE)
             delta = x_t[:, t] - b_t[:, t]
+            total_var = sigma_sq[:, t] + sigma_est_sq
 
-            # Total variance (part of Eq. 8)
-            total_var = sigma_est_sq + self.sigma ** 2
+            # change-point probability (eq. 8), in log space: U = 1 / POSITION_SCALE
+            log_changepoint = torch.log(p['h']) - p['s'] * math.log(POSITION_SCALE)
+            log_normal = -0.5 * delta ** 2 / total_var - 0.5 * torch.log(2 * math.pi * total_var)
+            log_no_changepoint = torch.log1p(-p['h']) + p['s'] * log_normal
+            omega = torch.sigmoid(log_changepoint - log_no_changepoint)
 
-            # Change-point probability (Eq. 8)
-            # In normalized space [0,1]: uniform density = 1, so (1/300)^s → 1^s = 1
-            # Compute likelihood^s in log space to avoid gradient singularity
-            # at likelihood=0 (grad of x^s diverges when 0 < s < 1, x → 0)
-            log_lik = -0.5 * delta ** 2 / total_var - 0.5 * torch.log(2 * math.pi * total_var)
-            likelihood_pow_s = torch.exp(s * log_lik)
-            numerator = h                                                    # 1^s * h
-            denominator = likelihood_pow_s * (1 - h) + h + 1e-10
-            omega = (numerator / denominator).clamp(0, 1)
-
-            # Learning rate (Eq. 7)
             alpha = omega + tau - tau * omega
+            mu = b_t[:, t] + alpha * delta
 
-            # Reward bias: alpha += q * high_val, clamped to [0, 1]
-            alpha = (alpha + q * high_val[:, t]).clamp(0, 1)
+            # catch trials (eqs. 11-14): the helicopter cue
+            w = sigma_est_sq / (sigma_est_sq + sigma_H_sq)
+            mu = torch.where(visible[:, t], (1 - w) * mu + w * mu_H[:, t], mu)
+            C = 1. / (1. / sigma_est_sq + 1. / sigma_H_sq)
+            tau = torch.where(visible[:, t], C / (C + sigma_sq[:, t]), tau)
 
-            # Belief update (Eqs. 4-5): mu_t = b_t + alpha * delta
-            mu_t = b_t[:, t] + alpha * delta
+            predicted_updates.append(mu - b_t[:, t] + p['d'] * push[:, t])
 
-            # Catch trial handling (Eqs. 11-14): when helicopter is visible
-            # Helicopter weight (Eq. 12): w_t = sigma_t^2 / (sigma_t^2 + sigma_H^2)
-            w_t = sigma_est_sq / (sigma_est_sq + self.sigma_H ** 2 + 1e-10)
+            # uncertainty update (eqs. 9-10)
+            sigma_est_sq = (omega * sigma_sq[:, t] + (1 - omega) * tau * sigma_sq[:, t]
+                            + omega * (1 - omega) * (delta * (1 - tau)) ** 2) / u_exp
+            tau = sigma_est_sq / (sigma_est_sq + sigma_sq[:, t])
 
-            # Update belief with helicopter position (Eq. 11)
-            mu_t_catch = (1 - w_t) * mu_t + w_t * mu_H[:, t]
+        predicted_update = torch.stack(predicted_updates, dim=1)                         # (B, T), pixels
+        epsilon = p['omikron_0'][:, None] + p['omikron_1'][:, None] * predicted_update.abs()
+        perseveration = torch.sigmoid(p['b_1'][:, None] * (predicted_update.abs() - p['b_0'][:, None]))
+        perseveration = torch.where(push_condition[:, None], torch.zeros_like(perseveration), perseveration)
 
-            # Mixture variance (Eq. 14): C = 1 / (1/sigma_t^2 + 1/sigma_H^2)
-            C = 1.0 / (1.0 / (sigma_est_sq + 1e-10) + 1.0 / (self.sigma_H ** 2 + 1e-10))
+        prediction = torch.stack([
+            (b_t + predicted_update) / POSITION_SCALE, epsilon / POSITION_SCALE, perseveration,
+        ], dim=-1)[:, :, None]
+        return prediction, {'sigma_est_sq': sigma_est_sq.detach(), 'tau': tau.detach()}
 
-            # Update tau on catch trials (Eq. 13): tau = C / (C + sigma^2)
-            tau_catch = C / (C + self.sigma ** 2 + 1e-10)
 
-            # Apply catch trial updates where v_t = 1
-            is_catch = v_t[:, t]
-            mu_t = torch.where(is_catch > 0.5, mu_t_catch, mu_t)
-            tau = torch.where(is_catch > 0.5, tau_catch, tau)
+# --- GRU baseline ---
 
-            # Predicted next position (Eq. 4) with bucket bias on the update
-            logits[:, t, 0, 0] = (mu_t + d * push[:, t]).clamp(0, 1)
+_AI_PUSH_CONDITION = 9      # 1 in the shifting-bucket (push) condition
+GRU_ADDITIONAL_INPUTS = 6   # the observable inputs z_{t+1}, catch, v_t, sigma, r_t, mu_t
+MIN_EPSILON = 0.1           # pixels: the benchmark's lower bound of the update s.d. (omikron_0)
+EPSILON_SCALE = 10.         # pixels per unit of the GRU's s.d. output: starts at ~7 px (softplus(0) = 0.69)
 
-            # Update uncertainty for next trial (Eq. 9)
-            # sigma_{t+1}^2 = (omega*sigma^2 + (1-omega)*tau*sigma^2
-            #                  + omega*(1-omega)*(delta*(1-tau))^2) / exp(u)
-            sigma_est_sq = (
-                omega * self.sigma ** 2
-                + (1 - omega) * tau * self.sigma ** 2
-                + omega * (1 - omega) * (delta * (1 - tau)) ** 2
-            ) / u_exp
-            sigma_est_sq = sigma_est_sq.clamp(min=1e-8)
 
-            # Update relative uncertainty (Eq. 10)
-            tau = sigma_est_sq / (sigma_est_sq + self.sigma ** 2 + 1e-10)
+def fit_benchmark(dataset_train: SpiceDataset, n_participants: int = None, seed: int = 0,
+                  verbose: bool = False) -> RationalResourceModel:
+    """The benchmark fitted as by the authors (Estimation/AlEstimation.py of the original code): maximum likelihood
+    with the prior u ~ N(0, 5), 10 starting points per participant; all participants at once by L-BFGS
+    (weinhardt2026/utils/mle.py). Fitted in double precision, returned in single."""
+    from weinhardt2026.utils.mle import fit
+    from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import update_log_likelihood
+    dataset = SpiceDataset(dataset_train.xs.double(), dataset_train.ys.double(),
+                           n_reward_features=dataset_train.n_reward_features, continuous_action=True)
+    model = RationalResourceModel(n_participants or dataset_train.n_participants).double()
+    return fit(model, dataset, update_log_likelihood, n_starts=10, seed=seed, verbose=verbose).float()
 
-        return logits, {'sigma_est_sq': sigma_est_sq.detach(), 'tau': tau.detach()}
+
+class UpdateGRU(GRUModel):
+    """GRU baseline with the benchmark's output structure: [b_t + a_hat_t, epsilon_t, lambda_t] per trial.
+
+    The GRU's three outputs are the predicted update a_hat_t (normalized), the update s.d. epsilon_t
+    (softplus, at least MIN_EPSILON pixels) and P(perseveration) lambda_t (sigmoid; 0 in the push condition, as in
+    the benchmark and SPICE). Scored by `update_log_likelihood`.
+    """
+
+    def __init__(self, n_reward_features: int = 1, hidden_size: int = 32, dropout: float = 0., **kwargs):
+        super().__init__(n_actions=1, additional_inputs=GRU_ADDITIONAL_INPUTS, n_reward_features=n_reward_features,
+                         hidden_size=hidden_size, dropout=dropout, **kwargs)
+        self.linear_out = nn.Linear(in_features=hidden_size, out_features=3)
+
+    def forward(self, inputs: torch.Tensor, state: torch.Tensor = None):
+        raw, state = super().forward(inputs, state)                                      # (B, T, 1, 3)
+        bucket = inputs[..., :1].nan_to_num(0.)
+        no_push = 1. - inputs[..., 2 + _AI_PUSH_CONDITION:3 + _AI_PUSH_CONDITION].nan_to_num(0.)
+        epsilon = (MIN_EPSILON + EPSILON_SCALE * torch.nn.functional.softplus(raw[..., 1:2])) / POSITION_SCALE
+        perseveration = torch.sigmoid(raw[..., 2:3]) * no_push
+        return torch.cat([bucket + raw[..., 0:1], epsilon, perseveration], dim=-1), state
 
 
 # --- Environment ---
@@ -301,7 +325,6 @@ def generate_behavior(
     model: Union[SpiceEstimator, torch.nn.Module],
     dataset: SpiceDataset,
     save_dataset: str = None,
-    noise_std: torch.Tensor = None,
 ) -> SpiceDataset:
     """Generate synthetic behavioral data for the helicopter task.
 
@@ -314,9 +337,9 @@ def generate_behavior(
         model: Fitted model (SpiceEstimator or nn.Module).
         dataset: Original dataset (for structure and environment data).
         save_dataset: Optional path to save generated dataset as CSV.
-        noise_std: Optional (n_sessions,) response noise s.d. (normalized positions): the bucket
-            position is the prediction plus Gaussian noise (the Gaussian likelihood the models are
-            scored with), before rounding and clamping. None: the prediction itself.
+
+    Every model outputs [position, epsilon, P(perseveration)] and is sampled from its own update mixture
+    (`update_log_likelihood`).
 
     Returns:
         SpiceDataset with model-generated behavior.
@@ -381,24 +404,24 @@ def generate_behavior(
         obs = xs_gen[:, t:t + 1]   # (B, 1, 1, F)
         logits, state = inner_model(obs, state)
 
-        # Extract predicted position → scalar per session
+        # Extract the prediction of this trial per session
         if logits.dim() == 5:                          # BaseModel: (E, B, T, W, A)
             logits = logits.mean(dim=0)
-        if logits.dim() == 4:                          # (B, T, W, A)
-            predicted = logits[:, -1, 0, 0]
-        else:                                          # (B, T, A)
-            predicted = logits[:, -1, 0]
+        prediction = logits[:, -1, 0] if logits.dim() == 4 else logits[:, -1]   # (B, A)
 
-        if noise_std is not None:
-            predicted = predicted + torch.randn_like(predicted) * noise_std.to(device)
+        # update mixture (`update_log_likelihood`): stay at b_t with P(perseveration), else a normal draw
+        # around the predicted position with s.d. epsilon
+        moved = prediction[:, 0] + torch.randn_like(prediction[:, 0]) * prediction[:, 1]
+        stay = torch.rand_like(prediction[:, 2]) < prediction[:, 2]
+        predicted = torch.where(stay, bucket_position, moved)
 
         # Round to pixel resolution and clamp to valid range
         pixel_step = 1.0 / POSITION_SCALE
         next_position = (predicted / pixel_step).round() * pixel_step
         next_position = next_position.clamp(0, 1)
 
+        ys_gen[:, t, 0] = torch.stack([next_position, bucket_position], dim=-1)   # [b_{t+1}, b_t] (`prepare_dataset`)
         bucket_position = next_position
-        ys_gen[:, t, 0, 0] = bucket_position
 
     # Restore NaN padding for inactive trials
     for t in range(n_trials):

@@ -1,6 +1,7 @@
 """Loading a study's data and final models for simulation, and per-member likelihoods of SPICE ensembles.
 
-Every study has ``weinhardt2026/studies/<study>/simulation_<study>.py`` with
+Every study has ``weinhardt2026/studies/<study>/simulation_<study>.py`` (a study sharing a directory: the
+directory's, e.g. simulation_foucault2026.py, whose functions take the study's name) with
     load_dataset()             full dataset (all blocks), built as the models were trained on it
     load_models(dataset)       {'GRU': [...], 'Benchmark': [...], 'SPICE': [EnsembleMember, ...]}: one model per
                                final seed (utils/final_models.py); for SPICE the ensemble member with the
@@ -23,13 +24,17 @@ import torch
 from spice import SpiceDataset
 
 
-def study_dir(study: str, *parts) -> str:
-    return os.path.join(ROOT, 'weinhardt2026', 'studies', study, *parts)
-
-
 def load_study_module(study: str):
-    """The study's simulation module (studies/<study>/simulation_<study>.py)."""
-    return importlib.import_module(f'weinhardt2026.studies.{study}.simulation_{study}')
+    """The study's simulation module (studies/<directory>/simulation_<directory>.py), bound to the study: a shared
+    directory's module takes the study's name as first argument."""
+    from functools import partial
+    from types import SimpleNamespace
+    from weinhardt2026.utils.studies import study_directory
+    directory = study_directory(study)
+    module = importlib.import_module(f'weinhardt2026.studies.{directory}.simulation_{directory}')
+    if directory == study:
+        return module
+    return SimpleNamespace(**{name: partial(getattr(module, name), study) for name in ('load_dataset', 'load_models', 'generate')})
 
 
 def load_registered_dataset(study: str) -> SpiceDataset:
@@ -77,6 +82,10 @@ class EnsembleMember:
         """Active coefficients of this member, (n_participants, n_experiments)."""
         return self.estimator.count_sindy_coefficients(aggregate=False)[self.member]
 
+    def count_parameters(self) -> torch.Tensor:
+        """Active coefficients plus constants of this member, (n_participants, n_experiments)."""
+        return self.estimator.count_parameters(aggregate=False)[self.member]
+
     def eval(self, use_sindy: bool = None) -> 'EnsembleMember':
         """Without `use_sindy` the current mode is kept (generation wrappers call eval() on their model)."""
         if use_sindy is not None:
@@ -91,15 +100,11 @@ class EnsembleMember:
 def trial_loglik(study: str, outputs: torch.Tensor, dataset: SpiceDataset) -> float:
     """Log-likelihood per trial of one model's outputs (B, T, W, A) on `dataset`.
 
-    Discrete: mean log-probability of the chosen actions. Continuous: Gaussian log-likelihood with the
-    model's MLE noise variance (likelihood definitions as in analysis/evaluation/run_model_evaluation.py).
+    Discrete: mean log-probability of the chosen actions. Continuous studies: their own likelihood
+    (`LOG_LIKELIHOOD_FN` of the study's SPICE module).
     """
-    from weinhardt2026.utils.studies import discrete_session_nll, continuous_session_sse
-    if dataset.continuous_action:
-        sse, n_trials, dim = continuous_session_sse(outputs, dataset, study)
-        variance = sse.sum().item() / (n_trials.sum().item() * dim)
-        return -0.5 * dim * (np.log(2 * np.pi * variance) + 1)
-    nll, n_trials = discrete_session_nll(outputs, dataset)
+    from weinhardt2026.utils.studies import session_nll
+    nll, n_trials = session_nll(outputs, dataset, study)
     return -nll.sum().item() / n_trials.sum().item()
 
 

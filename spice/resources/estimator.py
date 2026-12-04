@@ -339,6 +339,10 @@ class SpiceEstimator(BaseEstimator):
     def count_sindy_coefficients(self, aggregate: bool = True):
         return self.model.count_sindy_coefficients(aggregate=aggregate)
 
+    def count_parameters(self, aggregate: bool = True):
+        """Active SINDy coefficients plus constants per (participant, experiment)."""
+        return self.model.count_parameters(aggregate=aggregate)
+
     def get_modules(self):
         return self.model.get_modules()
     

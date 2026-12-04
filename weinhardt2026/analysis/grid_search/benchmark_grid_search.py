@@ -5,7 +5,9 @@ One call fits one grid point of one study for all requested seeds, either
 - of the study's benchmark model (--kind benchmark: lr x scheduler).
 
 Each study is set up like its run script (weinhardt2026/studies/<study>/<study>.py): same data loading,
-test split, loss, benchmark constructor and GRU inputs (no embeddings); everything trains on the GPU
+test split, loss, benchmark constructor and GRU inputs (no embeddings, except the likelihood-scored continuous
+studies bruckner2025 and foucault2026, whose GRUs keep a participant embedding of size GRU_EMBEDDING_SIZE: without it
+the GRU loses to the benchmark there); everything trains on the GPU
 with the test set passed to training() (the lr scheduler steps on the test loss). Model selection
 happens on the test loss (see run_benchmark_grid_search.py).
 
@@ -43,6 +45,7 @@ from weinhardt2026.utils.benchmarking_gru import GRUModel, training
 
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/grid_search/runs'
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+GRU_EMBEDDING_SIZE = 8      # bruckner2025 and foucault2026 only (see the docstring)
 
 
 @dataclass
@@ -51,11 +54,14 @@ class StudySetup:
 
     make_benchmark: () -> model, or None if the study's benchmark is not fitted by gradient descent.
     make_gru: (hidden_size, dropout) -> model.
+    fit_benchmark: seed -> benchmark fitted on dataset_train by maximum likelihood, as by the study's authors (no grid;
+        used by the model identification refits), or None.
     """
     dataset_train: SpiceDataset
     dataset_test: SpiceDataset
     make_gru: Callable[[int, float], torch.nn.Module]
     make_benchmark: Optional[Callable[[], torch.nn.Module]] = None
+    fit_benchmark: Optional[Callable[[int], torch.nn.Module]] = None
     loss_fn: Callable = cross_entropy_loss
     loss_kwargs: dict = field(default_factory=dict)
 
@@ -85,8 +91,9 @@ def setup_braun2018(path_data: str = 'weinhardt2026/studies/braun2018/data/braun
 
 
 def setup_bruckner2025(path_data: str = 'weinhardt2026/studies/bruckner2025/data/bruckner2025.csv') -> StudySetup:
-    from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import mse_loss
-    from weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025 import RationalResourceModel, get_dataset
+    """The benchmark is fitted as by the authors (maximum likelihood, bruckner2025.py --train_benchmark): no grid."""
+    from weinhardt2026.studies.bruckner2025.spice_bruckner2025 import update_mixture_nll
+    from weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025 import UpdateGRU, fit_benchmark, get_dataset
 
     dataset, _ = get_dataset(path_data=path_data)
     dataset_train, dataset_test = split_data_along_blockdim(dataset, (2, 4))
@@ -94,9 +101,38 @@ def setup_bruckner2025(path_data: str = 'weinhardt2026/studies/bruckner2025/data
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_benchmark=lambda: RationalResourceModel(n_participants=dataset_train.n_participants),
-        make_gru=lambda hidden_size, dropout: GRUModel(n_actions=1, additional_inputs=6, n_reward_features=dataset_train.n_reward_features, hidden_size=hidden_size, dropout=dropout),
-        loss_fn=mse_loss,
+        make_gru=lambda hidden_size, dropout: UpdateGRU(
+            n_reward_features=dataset_train.n_reward_features, hidden_size=hidden_size, dropout=dropout,
+            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
+        ),
+        loss_fn=update_mixture_nll,
+        fit_benchmark=lambda seed: fit_benchmark(dataset_train, seed=seed),
+    )
+
+
+def setup_foucault2026(environment: str, path_data: str = None) -> StudySetup:
+    """One environment ('changepoint' or 'randomwalk'). Location only (stage 1 of the SPICE model); the benchmarks
+    are fitted as in the paper (maximum likelihood, foucault2026.py --train): no grid."""
+    from weinhardt2026.studies.foucault2026.spice_foucault2026 import location_log_likelihood, location_mixture_nll
+    from weinhardt2026.studies.foucault2026.benchmarking_foucault2026 import (
+        PROFILE_GRIDS, BayesianObserverModel, ResponseGRU, TEST_BLOCKS, get_dataset,
+    )
+    from weinhardt2026.utils.mle import fit
+    learner = {'changepoint': 'change_point', 'randomwalk': 'random_walk'}[environment]
+
+    dataset_train, dataset_test = get_dataset(environment, path_data=path_data, test_blocks=TEST_BLOCKS)
+
+    return StudySetup(
+        dataset_train=dataset_train,
+        dataset_test=dataset_test,
+        make_gru=lambda hidden_size, dropout: ResponseGRU(
+            hidden_size=hidden_size, dropout=dropout,
+            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
+        ),
+        loss_fn=location_mixture_nll,
+        # the environment-matched learner on the location (foucault2026.py, `<learner>_location`)
+        fit_benchmark=lambda seed: fit(BayesianObserverModel(dataset_train.n_participants, learner, width=False),
+                                       dataset_train, location_log_likelihood, profile_grids=PROFILE_GRIDS, seed=seed),
     )
 
 
@@ -169,26 +205,23 @@ def setup_kolff2025() -> StudySetup:
     )
 
 
-def setup_weber2024(path_data: str = 'weinhardt2026/studies/weber2024/data/weber2024.csv') -> StudySetup:
-    from weinhardt2026.studies.weber2024.spice_weber2024 import clamped_angular_mse
-    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import ChangePointModel, get_dataset
+def setup_weber2024(path_data: str = None) -> StudySetup:
+    """The change-point observer with the response time (weber2024.py, `change_point_duration`), fitted by maximum
+    likelihood: no grid. Scored by the speed-limited move/stay mixture."""
+    from weinhardt2026.studies.weber2024.spice_weber2024 import mixture_nll
+    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, WeberGRU, fit_benchmark, get_dataset
 
-    dataset, _ = get_dataset(path_data=path_data)
-    dataset_train, dataset_test = split_data_along_blockdim(dataset, (3, 5, 9, 12))
+    dataset_train, dataset_test = get_dataset(path_data=path_data, test_blocks=TEST_BLOCKS)
 
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_benchmark=lambda: ChangePointModel(n_participants=dataset_train.n_participants, h_step=2, variance_inference=True),
-        make_gru=lambda hidden_size, dropout: GRUModel(
-            n_actions=2,
-            additional_inputs=4,
-            additional_inputs_scale=(1., 1., 1., 90.),
-            n_reward_features=dataset_train.n_reward_features,
-            hidden_size=hidden_size,
-            dropout=dropout,
+        make_gru=lambda hidden_size, dropout: WeberGRU(
+            hidden_size=hidden_size, dropout=dropout,
+            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
         ),
-        loss_fn=clamped_angular_mse,
+        loss_fn=mixture_nll,
+        fit_benchmark=lambda seed: fit_benchmark(dataset_train, duration=True, seed=seed),
     )
 
 
@@ -199,6 +232,8 @@ STUDIES: dict[str, Callable[..., StudySetup]] = {
     'bustamante2023': setup_bustamante2023,
     'dezfouli2019': setup_dezfouli2019,
     'eckstein2026': setup_eckstein2026,
+    'foucault2026_changepoint': lambda path_data=None: setup_foucault2026('changepoint', path_data),
+    'foucault2026_randomwalk': lambda path_data=None: setup_foucault2026('randomwalk', path_data),
     'ganesh2024a': setup_ganesh2024a,
     'kolff2025': setup_kolff2025,
     'weber2024': setup_weber2024,

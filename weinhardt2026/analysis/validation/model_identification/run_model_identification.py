@@ -2,10 +2,9 @@
 
 Every fitted model is scored on the simulated dataset it was fit to, by three criteria:
     loglik  held-out log-likelihood per trial on the test blocks, per participant (discrete: of the chosen
-            actions; continuous: Gaussian with the participant's MLE variance on the fit's training residuals)
+            actions; continuous: the study's own likelihood)
     aic     AIC on the training blocks, per participant with the participant's own parameter count
-    bic     (continuous: Gaussian with the participant's MLE variance); only for the interpretable models,
-            the benchmark and SPICE-EQ
+    bic     only for the interpretable models, the benchmark and SPICE-EQ
 kolff2025 is scored on its targets only, and its AIC/BIC on the pooled training data: both models are group
 models, their parameters are shared by all apes. For SPICE, each seed is represented by its ensemble member
 with the highest SPICE-EQ training likelihood on that dataset (AIC/BIC: that member's active coefficients);
@@ -98,13 +97,13 @@ def load_spice_member(study: str, path: Path, train: SpiceDataset):
     """The fit's member with the highest SPICE-EQ training likelihood, and its active coefficients per participant:
     summed over the experiments the participant has training data in. SPICE allocates a coefficient set per
     experiment; a model that passes no experiment index (all studies here) only uses the first, and the unused
-    ones stay zero (e.g. bruckner2025's second set), so this is the count of the set the model uses."""
+    ones stay zero, so this is the count of the set the model uses."""
     from weinhardt2026.utils.study_models import EnsembleMember, member_train_loglik
     from weinhardt2026.utils.final_models import model_setup
     load, _ = model_setup(study, 'spice')
     estimator = load(str(path))
     member = int(np.argmax(member_train_loglik(study, estimator, train)))
-    n_coefficients = estimator.count_sindy_coefficients(aggregate=False)[member].cpu()   # (n_participants, n_experiments)
+    n_coefficients = estimator.count_parameters(aggregate=False)[member].cpu()   # (n_participants, n_experiments)
     observed = torch.zeros_like(n_coefficients, dtype=torch.bool)
     participant, experiment = train.xs[:, 0, 0, -1].long().cpu(), train.xs[:, 0, 0, -2].long().cpu()
     if n_coefficients.shape[0] == 1:   # group model
@@ -132,18 +131,10 @@ def per_participant(values: torch.Tensor, dataset: SpiceDataset) -> pd.Series:
 def participant_loglik(study: str, outputs_train: torch.Tensor, outputs_test: torch.Tensor,
                        train: SpiceDataset, test: SpiceDataset) -> pd.DataFrame:
     """Per participant (index): n_trials (test) and the held-out log-likelihood per trial (score)."""
-    from weinhardt2026.utils.studies import continuous_session_sse, discrete_session_nll
-    if test.continuous_action:
-        sse_train, n_train, dim = continuous_session_sse(outputs_train, train, study)
-        sse_test, n_test, _ = continuous_session_sse(outputs_test, test, study)
-        variance = per_participant(sse_train, train) / (per_participant(n_train, train) * dim)
-        sse, n = per_participant(sse_test, test), per_participant(n_test, test)
-        variance = variance.reindex(sse.index)
-        loglik = -0.5 * dim * np.log(2 * np.pi * variance) - sse / (2 * variance * n)
-    else:
-        nll, n_test = discrete_session_nll(outputs_test, test)
-        nll, n = per_participant(nll, test), per_participant(n_test, test)
-        loglik = -nll / n
+    from weinhardt2026.utils.studies import session_nll
+    nll, n_test = session_nll(outputs_test, test, study)
+    nll, n = per_participant(nll, test), per_participant(n_test, test)
+    loglik = -nll / n
     table = pd.DataFrame({'n_trials': n, 'score': loglik})
     table = table[table['n_trials'] > 0]
     table.index = table.index.map(lambda participant: f'participant {participant}')
@@ -155,7 +146,7 @@ def participant_information_criteria(study: str, outputs_train: torch.Tensor, tr
 
     k_per_participant: participant ids -> parameter counts of those participants.
     """
-    from weinhardt2026.utils.studies import continuous_session_sse
+    from weinhardt2026.utils.studies import session_nll
     pooled = study in GROUP_MODEL_STUDIES
     participant = train.xs[:, 0, 0, -1].long()
     if pooled:
@@ -164,14 +155,8 @@ def participant_information_criteria(study: str, outputs_train: torch.Tensor, tr
     def by_participant(values):
         return pd.Series(values.numpy(), index=participant.numpy()).groupby(level=0).sum()
 
-    if train.continuous_action:
-        sse, n, dim = continuous_session_sse(outputs_train, train, study)
-        sse, n = by_participant(sse), by_participant(n)
-        two_nll = n * dim * (1 + np.log(2 * np.pi * sse / (n * dim)))   # Gaussian with the participant's MLE variance
-    else:
-        from weinhardt2026.utils.studies import discrete_session_nll
-        nll, n = discrete_session_nll(outputs_train, train)
-        two_nll, n = 2 * by_participant(nll), by_participant(n)
+    nll, n = session_nll(outputs_train, train, study)
+    two_nll, n = 2 * by_participant(nll), by_participant(n)
     keep = n > 0
     two_nll, n = two_nll[keep], n[keep]
     k = pd.Series(np.asarray(k_per_participant(n.index.to_numpy()), dtype=float), index=n.index)

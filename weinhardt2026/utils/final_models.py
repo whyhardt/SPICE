@@ -1,6 +1,7 @@
 """The final fitted models of every study.
 
-``weinhardt2026/studies/<study>/params/`` holds, per model kind, all seeds of the study's final configuration:
+``weinhardt2026/studies/<study>/params/`` holds, per model kind, all seeds of the study's final configuration
+(a study sharing a directory, e.g. foucault2026_<environment>: its directory's params/, `utils.studies.checkpoint_pattern`):
 
     spice_<study>_<grid tags>_rs<seed>.pkl       SPICE (slurm_jobs/grid_search.sh)
     benchmark_<study>_<grid point>_rs<seed>.pkl  benchmark model (state dict)  } winning grid point of
@@ -35,8 +36,8 @@ def final_checkpoints(study: str, kind: str) -> list[str]:
     """All seeds of a study's final `kind` model ('spice', 'benchmark' or 'gru'), ordered by seed."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, got '{kind}'")
-    paths = [path for path in glob(os.path.join(ROOT, 'weinhardt2026', 'studies', study, 'params', f'{kind}_{study}_*.pkl'))
-             if not path.endswith('_stage1.pkl')]
+    from weinhardt2026.utils.studies import checkpoint_pattern
+    paths = [path for path in glob(checkpoint_pattern(study, kind)) if not path.endswith('_stage1.pkl')]
     if not paths:
         raise FileNotFoundError(f'{study}: no final {kind} checkpoints in params/')
     return sorted(paths, key=checkpoint_seed)
@@ -115,7 +116,8 @@ def seed_matrices(study: str) -> dict:
     term names (spice.utils.analysis.coefficient_dendrogram.get_module_matrices). Cached in
     studies/<study>/results/equation_stability/matrices.pkl."""
     from spice.utils.analysis.coefficient_dendrogram import get_module_matrices
-    cache = os.path.join(ROOT, 'weinhardt2026', 'studies', study, 'results', 'equation_stability', 'matrices.pkl')
+    from weinhardt2026.utils.studies import results_path
+    cache = results_path(study, 'equation_stability', 'matrices.pkl')
     checkpoints = final_checkpoints(study, 'spice')
     if os.path.exists(cache):
         with open(cache, 'rb') as file:

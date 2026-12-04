@@ -137,7 +137,7 @@ def evaluate_checkpoint(
     member = int(np.nanargmax(member_lik)) if not np.isnan(member_lik).all() else 0
 
     # Coefficient count of that member per (participant, experiment) group actually in each split
-    n_params = estimator.count_sindy_coefficients(aggregate=False)[member]  # (P, X)
+    n_params = estimator.count_parameters(aggregate=False)[member]  # (P, X)
     def params_per_group(split):
         return n_params[split['unique_pairs'][:, 0], split['unique_pairs'][:, 1]].float()
     n_params_per_group = params_per_group(split_test)

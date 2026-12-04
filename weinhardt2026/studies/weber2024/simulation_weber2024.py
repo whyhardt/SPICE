@@ -24,5 +24,6 @@ def load_models(dataset: SpiceDataset) -> dict:
     return load_registered_models(STUDY, dataset)
 
 
-def generate(model, dataset: SpiceDataset, noise_std=None) -> SpiceDataset:
-    return generate_behavior(model=model, dataset=dataset, noise_std=noise_std)
+def generate(model, dataset: SpiceDataset) -> SpiceDataset:
+    """Every model samples its own speed-limited move/stay mixture."""
+    return generate_behavior(model=model, dataset=dataset)

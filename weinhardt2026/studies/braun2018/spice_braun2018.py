@@ -3,7 +3,7 @@ import torch
 from spice import SpiceConfig, BaseModel
 
 
-# Switch-only variant of spice_braun2018, analogous to bustamante2023: only the switch item (index 1)
+# As in bustamante2023, only the switch item (index 1)
 # carries a value; the repeat item stays at 0 as the anchor. Since only the logit difference
 # switch - repeat is identifiable under a softmax, the switch value alone describes the dynamics of
 # switching (as EVC(switch) - EVC(repeat) in the benchmark).
