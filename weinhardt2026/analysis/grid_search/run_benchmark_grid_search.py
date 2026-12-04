@@ -28,7 +28,7 @@ from spice.utils.plotting import HIGHLIGHT_COLOR, MODEL_COLORS
 
 DEFAULT_RUNS_DIR = 'weinhardt2026/analysis/grid_search/runs'
 DEFAULT_OUT_DIR = 'weinhardt2026/results/benchmark_grid_search'
-CONFIG_COLUMNS = ['study', 'kind', 'lr', 'epochs', 'scheduler', 'hidden_size', 'dropout']
+CONFIG_COLUMNS = ['study', 'kind', 'lr', 'epochs', 'scheduler', 'embedding_size', 'hidden_size', 'dropout']
 
 
 def load_runs(runs_dir: Path) -> pd.DataFrame:

@@ -1,13 +1,12 @@
 """Grid search over the training hyperparameters of the benchmark models and the GRU baselines.
 
 One call fits one grid point of one study for all requested seeds, either
-- of the GRU baseline (--kind gru: lr x scheduler x hidden_size x dropout), or
+- of the GRU baseline (--kind gru: lr x scheduler x embedding_size x hidden_size x dropout), or
 - of the study's benchmark model (--kind benchmark: lr x scheduler).
 
 Each study is set up like its run script (weinhardt2026/studies/<study>/<study>.py): same data loading,
-test split, loss, benchmark constructor and GRU inputs (no embeddings, except the likelihood-scored continuous
-studies bruckner2025 and foucault2026, whose GRUs keep a participant embedding of size GRU_EMBEDDING_SIZE: without it
-the GRU loses to the benchmark there); everything trains on the GPU
+test split, loss, benchmark constructor and GRU inputs; every GRU gets a participant embedding of size
+--embedding_size (a grid dimension); everything trains on the GPU
 with the test set passed to training() (the lr scheduler steps on the test loss). Model selection
 happens on the test loss (see run_benchmark_grid_search.py).
 
@@ -20,7 +19,7 @@ train/test loss. Seeds with an existing json are skipped, so a timed-out array t
 
 Usage (from the repository root):
     python weinhardt2026/analysis/grid_search/benchmark_grid_search.py --study dezfouli2019 --kind gru \
-        --lr 0.01 --scheduler 1 --hidden_size 8 --dropout 0.1 --seeds 0 1 2
+        --lr 0.01 --scheduler 0 --embedding_size 8 --hidden_size 8 --dropout 0.1 --seeds 0 1 2
 """
 
 import sys
@@ -45,7 +44,6 @@ from weinhardt2026.utils.benchmarking_gru import GRUModel, training
 
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/grid_search/runs'
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-GRU_EMBEDDING_SIZE = 8      # bruckner2025 and foucault2026 only (see the docstring)
 
 
 @dataclass
@@ -53,13 +51,13 @@ class StudySetup:
     """Everything needed to fit the benchmark and the GRU of one study.
 
     make_benchmark: () -> model, or None if the study's benchmark is not fitted by gradient descent.
-    make_gru: (hidden_size, dropout) -> model.
+    make_gru: (hidden_size, dropout, embedding_size) -> model with a participant embedding.
     fit_benchmark: seed -> benchmark fitted on dataset_train by maximum likelihood, as by the study's authors (no grid;
         used by the model identification refits), or None.
     """
     dataset_train: SpiceDataset
     dataset_test: SpiceDataset
-    make_gru: Callable[[int, float], torch.nn.Module]
+    make_gru: Callable[[int, float, int], torch.nn.Module]
     make_benchmark: Optional[Callable[[], torch.nn.Module]] = None
     fit_benchmark: Optional[Callable[[int], torch.nn.Module]] = None
     loss_fn: Callable = cross_entropy_loss
@@ -86,7 +84,7 @@ def setup_braun2018(path_data: str = 'weinhardt2026/studies/braun2018/data/braun
         dataset_train=dataset_train,
         dataset_test=dataset_test,
         make_benchmark=lambda: ExpectedValueControl(n_participants=dataset_train.n_participants),
-        make_gru=lambda hidden_size, dropout: GRUModel(dataset_train.n_actions, additional_inputs=4, n_reward_features=0, hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: GRUModel(dataset_train.n_actions, additional_inputs=4, n_reward_features=0, hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
     )
 
 
@@ -101,9 +99,9 @@ def setup_bruckner2025(path_data: str = 'weinhardt2026/studies/bruckner2025/data
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout: UpdateGRU(
+        make_gru=lambda hidden_size, dropout, embedding_size: UpdateGRU(
             n_reward_features=dataset_train.n_reward_features, hidden_size=hidden_size, dropout=dropout,
-            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
+            n_participants=dataset_train.n_participants, embedding_size=embedding_size,
         ),
         loss_fn=update_mixture_nll,
         fit_benchmark=lambda seed: fit_benchmark(dataset_train, seed=seed),
@@ -125,9 +123,9 @@ def setup_foucault2026(environment: str, path_data: str = None) -> StudySetup:
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout: ResponseGRU(
+        make_gru=lambda hidden_size, dropout, embedding_size: ResponseGRU(
             hidden_size=hidden_size, dropout=dropout,
-            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
+            n_participants=dataset_train.n_participants, embedding_size=embedding_size,
         ),
         loss_fn=location_mixture_nll,
         # the environment-matched learner on the location (foucault2026.py, `<learner>_location`)
@@ -146,7 +144,7 @@ def setup_bustamante2023(path_data: str = 'weinhardt2026/studies/bustamante2023/
         dataset_test=dataset_test,
         make_benchmark=lambda: EffortCostMVTModel(n_participants=dataset_train.n_participants, path_data=path_data, batch_first=True),
         # harvest_duration, travel_duration (constant, scaled to [0, 1]), is_msit, is_high
-        make_gru=lambda hidden_size, dropout: GRUModel(dataset_train.n_actions, additional_inputs=4, additional_inputs_scale=(10., 10., 1., 1.), hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: GRUModel(dataset_train.n_actions, additional_inputs=4, additional_inputs_scale=(10., 10., 1., 1.), hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
     )
 
 
@@ -159,7 +157,7 @@ def setup_dezfouli2019(path_data: str = 'weinhardt2026/studies/dezfouli2019/data
         dataset_train=dataset_train,
         dataset_test=dataset_test,
         make_benchmark=lambda: GQLModel(n_participants=info_dataset['n_participants'], batch_first=True),
-        make_gru=lambda hidden_size, dropout: GRUModel(n_actions=info_dataset['n_actions'], additional_inputs=2, hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: GRUModel(n_actions=info_dataset['n_actions'], additional_inputs=2, hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
     )
 
 
@@ -172,7 +170,7 @@ def setup_eckstein2026(path_data: str = 'weinhardt2026/studies/eckstein2026/data
         dataset_train=dataset_train,
         dataset_test=dataset_test,
         make_benchmark=lambda: BestRLModel(n_participants=dataset_train.n_participants, n_actions=dataset_train.n_actions, batch_first=True),
-        make_gru=lambda hidden_size, dropout: GRUModel(n_actions=dataset_train.n_actions, additional_inputs=2, hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: GRUModel(n_actions=dataset_train.n_actions, additional_inputs=2, hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
         loss_kwargs={'label_smoothing': 0.0},
     )
 
@@ -186,7 +184,7 @@ def setup_ganesh2024a(path_data: str = 'weinhardt2026/studies/ganesh2024a/data/g
         dataset_train=dataset_train,
         dataset_test=dataset_test,
         make_benchmark=lambda: BayesianModel(n_participants=info_dataset['n_participants'], batch_first=True),
-        make_gru=lambda hidden_size, dropout: GRUModel(n_actions=info_dataset['n_actions'], additional_inputs=2, hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: GRUModel(n_actions=info_dataset['n_actions'], additional_inputs=2, hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
     )
 
 
@@ -200,7 +198,7 @@ def setup_kolff2025() -> StudySetup:
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout: ModelInputGRU(hidden_size=hidden_size, dropout=dropout),
+        make_gru=lambda hidden_size, dropout, embedding_size: ModelInputGRU(hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
         loss_fn=LOSS_FN,
     )
 
@@ -216,9 +214,9 @@ def setup_weber2024(path_data: str = None) -> StudySetup:
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout: WeberGRU(
+        make_gru=lambda hidden_size, dropout, embedding_size: WeberGRU(
             hidden_size=hidden_size, dropout=dropout,
-            n_participants=dataset_train.n_participants, embedding_size=GRU_EMBEDDING_SIZE,
+            n_participants=dataset_train.n_participants, embedding_size=embedding_size,
         ),
         loss_fn=mixture_nll,
         fit_benchmark=lambda seed: fit_benchmark(dataset_train, duration=True, seed=seed),
@@ -269,17 +267,18 @@ def compute_loss(model: torch.nn.Module, dataset: SpiceDataset, loss_fn: Callabl
     return float(loss_fn(logits[nan_mask], ys[nan_mask], **loss_kwargs).item())
 
 
-def run_name(kind: str, study: str, lr: float, scheduler: bool, seed: int, hidden_size: int = None, dropout: float = None) -> str:
+def run_name(kind: str, study: str, lr: float, scheduler: bool, seed: int, embedding_size: int = None, hidden_size: int = None,
+             dropout: float = None) -> str:
     name = f"{kind}_{study}_lr{lr}_sc{int(scheduler)}"
     if kind == 'gru':
-        name += f"_hs{hidden_size}_do{dropout}"
+        name += f"_es{embedding_size}_hs{hidden_size}_do{dropout}"
     return name + f"_rs{seed}"
 
 
 def fit_one(setup: StudySetup, args: argparse.Namespace, seed: int) -> tuple[torch.nn.Module, dict]:
     set_seeds(seed)
     if args.kind == 'gru':
-        model = setup.make_gru(args.hidden_size, args.dropout)
+        model = setup.make_gru(args.hidden_size, args.dropout, args.embedding_size)
     else:
         model = randomize_parameters(setup.make_benchmark(), args.init_std)
 
@@ -311,7 +310,7 @@ def main() -> None:
     out_dir = Path(args.out_dir) / args.study
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    names = {seed: run_name(args.kind, args.study, args.lr, args.scheduler, seed, args.hidden_size, args.dropout) for seed in args.seeds}
+    names = {seed: run_name(args.kind, args.study, args.lr, args.scheduler, seed, args.embedding_size, args.hidden_size, args.dropout) for seed in args.seeds}
     seeds = [seed for seed in args.seeds if not (out_dir / f"{names[seed]}.json").exists()]
     if not seeds:
         print(f"[{args.study}] all seeds exist, nothing to do")
@@ -339,6 +338,7 @@ def main() -> None:
             'lr': args.lr,
             'epochs': args.epochs,
             'scheduler': bool(args.scheduler),
+            'embedding_size': args.embedding_size,
             'hidden_size': args.hidden_size,
             'dropout': args.dropout,
             'init_std': args.init_std,
@@ -360,16 +360,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--lr', type=float, required=True)
     parser.add_argument('--epochs', type=int, default=1000)
     parser.add_argument('--scheduler', type=int, choices=(0, 1), required=True)
+    parser.add_argument('--embedding_size', type=int, default=None, help='GRU only: size of the participant embedding')
     parser.add_argument('--hidden_size', type=int, default=None, help='GRU only')
     parser.add_argument('--dropout', type=float, default=None, help='GRU only')
     parser.add_argument('--init_std', type=float, default=0.5, help='benchmark only: std of the random start around the default init')
     parser.add_argument('--seeds', type=int, nargs='+', required=True)
     parser.add_argument('--out_dir', default=DEFAULT_OUT_DIR)
     args = parser.parse_args()
-    if args.kind == 'gru' and (args.hidden_size is None or args.dropout is None):
-        parser.error('--kind gru requires --hidden_size and --dropout')
+    if args.kind == 'gru' and None in (args.embedding_size, args.hidden_size, args.dropout):
+        parser.error('--kind gru requires --embedding_size, --hidden_size and --dropout')
     if args.kind == 'benchmark':
-        args.hidden_size = args.dropout = None
+        args.embedding_size = args.hidden_size = args.dropout = None
     else:
         args.init_std = None
     return args
