@@ -207,6 +207,19 @@ class ResponseGRU(CircularResponseGRU):
         super().__init__(additional_inputs=1, hidden_size=hidden_size, dropout=dropout, **kwargs)
 
 
+class CaughtResponseGRU(ResponseGRU):
+    """ResponseGRU with the information of the SPICE model: paddle and beam (sin, cos) and whether the beam was caught
+    (as spice_foucault2026: d_t <= width_t / 2) in place of the width itself."""
+
+    def forward(self, inputs, state=None):
+        paddle, beam = sincos_to_degrees(inputs[..., 0:2]), sincos_to_degrees(inputs[..., 2:4])
+        width = 60. + 60. * inputs[..., AI['wide']]
+        caught = (wrap_degrees(beam - paddle).abs() <= width / 2).to(inputs.dtype)
+        inputs = inputs.clone()
+        inputs[..., AI['wide']] = torch.where(inputs[..., AI['wide']].isnan(), inputs[..., AI['wide']], caught)
+        return super().forward(inputs, state)
+
+
 # -------------------------------------------------------------------------------------------
 # BEHAVIOR GENERATION
 # -------------------------------------------------------------------------------------------

@@ -16,7 +16,7 @@ from spice.resources.spice_training import cross_entropy_loss
 from spice.resources.spice_training import _get_terminal_width
 
 from studies.synthetic.benchmarking_qlearning import QLearning
-from analysis.evaluation.model_evaluation import analysis_model_evaluation
+from analysis.evaluation.model_evaluation import analysis_model_evaluation, categorical_log_likelihood
 
 
 if __name__=='__main__':
@@ -121,6 +121,7 @@ if __name__=='__main__':
     #   prepare_dataset(dataset) -> dataset applied to the SpiceDataset before splitting
     #   NORMALIZE_REWARDS: bool            skip reward normalization (continuous tasks)
     #   LOSS_FN / LOSS_FN_KWARGS           behavioral loss (defaults to cross-entropy)
+    #   LOG_LIKELIHOOD_FN                  log likelihood per trial for the evaluation (defaults to categorical)
     #   ESTIMATOR_KWARGS: dict             overrides for auto-detected estimator kwargs
     spice_module = importlib.import_module(args.module)
     spice_model = spice_module.SpiceModel
@@ -266,6 +267,7 @@ if __name__=='__main__':
             dataset_test=dataset_test,
             spice_model=estimator,
             verbose=True,
+            log_likelihood_fn=getattr(spice_module, 'LOG_LIKELIHOOD_FN', categorical_log_likelihood),
         )
 
         # agents={

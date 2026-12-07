@@ -49,9 +49,12 @@ def gru_hidden_size(state_dict: dict) -> int:
 
 
 def load_gru(path: str, gru_class: type = GRUModel, **kwargs) -> GRUModel:
-    """GRU with the hidden size of its checkpoint; kwargs set the inputs (dropout does not matter for a fit model)."""
+    """GRU with the hidden size and participant embedding of its checkpoint (a (1, size) table = no embedding); kwargs
+    set the inputs (dropout does not matter for a fit model)."""
     state_dict = torch.load(path, map_location='cpu')
-    model = gru_class(hidden_size=gru_hidden_size(state_dict), **kwargs)
+    n_participants, embedding_size = state_dict['participant_embedding.weight'].shape
+    model = gru_class(hidden_size=gru_hidden_size(state_dict), n_participants=n_participants,
+                      embedding_size=embedding_size, **kwargs)
     model.load_state_dict(state_dict)
     return model
 

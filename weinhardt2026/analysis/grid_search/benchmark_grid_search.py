@@ -113,7 +113,7 @@ def setup_foucault2026(environment: str, path_data: str = None) -> StudySetup:
     are fitted as in the paper (maximum likelihood, foucault2026.py --train): no grid."""
     from weinhardt2026.studies.foucault2026.spice_foucault2026 import location_log_likelihood, location_mixture_nll
     from weinhardt2026.studies.foucault2026.benchmarking_foucault2026 import (
-        PROFILE_GRIDS, BayesianObserverModel, ResponseGRU, TEST_BLOCKS, get_dataset,
+        PROFILE_GRIDS, BayesianObserverModel, CaughtResponseGRU, TEST_BLOCKS, get_dataset,
     )
     from weinhardt2026.utils.mle import fit
     learner = {'changepoint': 'change_point', 'randomwalk': 'random_walk'}[environment]
@@ -123,7 +123,7 @@ def setup_foucault2026(environment: str, path_data: str = None) -> StudySetup:
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout, embedding_size: ResponseGRU(
+        make_gru=lambda hidden_size, dropout, embedding_size: CaughtResponseGRU(
             hidden_size=hidden_size, dropout=dropout,
             n_participants=dataset_train.n_participants, embedding_size=embedding_size,
         ),
@@ -198,7 +198,8 @@ def setup_kolff2025() -> StudySetup:
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout, embedding_size: ModelInputGRU(hidden_size=hidden_size, dropout=dropout, n_participants=dataset_train.n_participants, embedding_size=embedding_size),
+        # group model like the SPICE model (--n_participants 1): one participant, so the embedding is not used
+        make_gru=lambda hidden_size, dropout, embedding_size: ModelInputGRU(hidden_size=hidden_size, dropout=dropout, n_participants=1, embedding_size=embedding_size),
         loss_fn=LOSS_FN,
     )
 

@@ -45,14 +45,12 @@ def _benchmark(module_name, class_name, **kwargs):
     return build
 
 
-def _gru(module_name=None, class_name=None, embedding_size=None, **kwargs):
+def _gru(module_name=None, class_name=None, **kwargs):
     """GRUModel, or a study's own GRU class (`module_name.class_name`, e.g. with the benchmark's output structure);
-    with `embedding_size`, a participant embedding of that size."""
+    hidden size and participant embedding are read from the checkpoint (final_models.load_gru)."""
     def build(path, n_participants, n_actions):
         if module_name is not None:
             kwargs['gru_class'] = getattr(importlib.import_module(module_name), class_name)
-        if embedding_size is not None:
-            kwargs.update(n_participants=n_participants, embedding_size=embedding_size)
         return load_gru(path, **kwargs)
     return build
 
@@ -108,7 +106,7 @@ def _foucault2026(environment, learner, label):
         # outputs [sin, cos (target), P(move), kappa_move] (spice_foucault2026.location_log_likelihood)
         benchmark=_benchmark('weinhardt2026.studies.foucault2026.benchmarking_foucault2026', 'BayesianObserverModel',
                              learner=learner, width=False),
-        gru=_gru('weinhardt2026.studies.foucault2026.benchmarking_foucault2026', 'ResponseGRU', embedding_size=8),
+        gru=_gru('weinhardt2026.studies.foucault2026.benchmarking_foucault2026', 'CaughtResponseGRU'),
         checkpoints={'benchmark': f'{learner}_location_rs*'},
     )
 
@@ -162,7 +160,7 @@ STUDIES = {
                      "continuous_action": True, "timeshift_additional_inputs": [0] * 10},
         # outputs [b_t + a_hat_t, epsilon_t, lambda_t] (spice_bruckner2025.update_log_likelihood)
         benchmark=_benchmark('weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025', 'RationalResourceModel'),
-        gru=_gru('weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025', 'UpdateGRU', embedding_size=8, n_reward_features=1),
+        gru=_gru('weinhardt2026.studies.bruckner2025.benchmarking_bruckner2025', 'UpdateGRU', n_reward_features=1),
     ),
     'weber2024': dict(
         label='Circular Predictive\nInference (Weber 2024)',
@@ -176,7 +174,7 @@ STUDIES = {
         # outputs [sin, cos (aim), P(move), kappa_move] (spice_weber2024.log_likelihood, speed limit included)
         benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointObserver',
                              duration=True),
-        gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'WeberGRU', embedding_size=8),
+        gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'WeberGRU'),
         checkpoints={'benchmark': 'change_point_duration_rs*'},
     ),
     'foucault2026_changepoint': _foucault2026('changepoint', 'change_point', 'Circular Predictive Inference,\nchange point (Foucault 2026)'),
