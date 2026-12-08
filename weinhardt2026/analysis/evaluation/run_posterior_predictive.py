@@ -25,7 +25,7 @@ study's simulation_<study>.py (load_dataset, load_models, generate; utils/study_
 Per study, written to weinhardt2026/studies/<study>/results/posterior_predictive/ (foucault2026: .../<environment>/):
     ppc_<panel>.png/.pdf         one figure for the single statistics ('scalars') and one per grid; violins over
                                  participants x runs (x instances) per model, participants as dots (models: pooled
-                                 over instances and runs) joined Benchmark - Real - SPICE-EQ - SPICE-RNN.
+                                 over instances and runs) joined to Real (SPICE-RNN: to SPICE-EQ).
     ppc_bins.json                the bins of the grids, from the real data (95% of the decisions captured)
     ppc_participants.csv         per (model, participant, statistic) value (models: pooled over instances and runs)
     ppc_scores_instances.csv     per (model, instance, seed, panel, statistic) nRMSE; statistic 'all' = panel score,
@@ -75,13 +75,16 @@ from weinhardt2026.utils.final_models import checkpoint_seed, final_checkpoints
 N_RUNS = 100            # runs per model instance, run r with torch seed r
 
 MODEL_ORDER = ['GRU', 'Benchmark', 'Real', 'SPICE-EQ', 'SPICE-RNN']
+DOT_LINKS = {'GRU': 'Real', 'Benchmark': 'Real', 'SPICE-EQ': 'Real', 'SPICE-RNN': 'SPICE-EQ'}   # participant lines
+# the GRU - Real lines pass behind the Benchmark violins (lines default 2, violins default 1)
+LINK_ZORDER = {'GRU': 1.2}
+VIOLIN_ZORDER = {'Benchmark': 1.5}
 SIMULATED_MODELS = [model for model in MODEL_ORDER if model != 'Real']
 # model colors of spice.utils.plotting (as in run_model_evaluation.py); Real is neutral ink
 COLORS = {**MODEL_COLORS, 'Real': '#6b6b6b'}
 MIN_COUNT = 5           # decisions of a participant for a conditional probability
 MIN_PARTICIPANTS = 10   # participants for an nRMSE
 COVERAGE = 0.95         # share of the real decisions captured by the grids
-DOT_MODELS = ['Benchmark', 'Real', 'SPICE-EQ', 'SPICE-RNN']   # participants as dots, joined in this order
 KIND_TO_MODELS = {'GRU': ['GRU'], 'Benchmark': ['Benchmark'], 'SPICE': ['SPICE-EQ', 'SPICE-RNN']}
 
 
@@ -754,7 +757,7 @@ def _style(ax, models: list[str], show_xticks: bool):
 
 
 def _draw(ax, violins: dict, dots: pd.DataFrame, models: list[str], jitter: pd.Series, dot_size: float = 6):
-    """Violins (values per model), participant dots (columns of `dots`) joined in DOT_MODELS order."""
+    """Violins (values per model), participant dots (columns of `dots`) joined as in DOT_LINKS."""
     positions = {model: index for index, model in enumerate(models)}
     for model, values in violins.items():
         values = values[~np.isnan(values)]
@@ -764,20 +767,24 @@ def _draw(ax, violins: dict, dots: pd.DataFrame, models: list[str], jitter: pd.S
         if np.ptp(values) > 0:
             body = ax.violinplot(values, positions=[x], widths=0.8, showextrema=False)['bodies'][0]
             body.set_facecolor(COLORS[model])
+            body.set_zorder(VIOLIN_ZORDER.get(model, 1))
             body.set_edgecolor('none')
             body.set_alpha(0.3)
         ax.hlines(np.median(values), x - 0.3, x + 0.3, color=COLORS[model], linewidth=1.6, zorder=4)
 
-    columns = [model for model in DOT_MODELS if model in dots.columns and model in positions]
-    paired = dots[columns].dropna()
-    if paired.empty:
-        return
-    x_paired = np.array([positions[model] for model in columns])
-    offsets = jitter.reindex(paired.index).fillna(0.).to_numpy()[:, None]
-    ax.plot((x_paired[None, :] + offsets).T, paired.to_numpy().T, color='#9a9a9a', linewidth=0.35, alpha=0.3, zorder=2)
-    for column, model in enumerate(columns):
-        ax.scatter(x_paired[column] + offsets[:, 0], paired[model], s=dot_size, color=COLORS[model],
-                   alpha=0.75, linewidths=0, zorder=3)
+    columns = [model for model in MODEL_ORDER if model in dots.columns and model in positions]
+    offsets = jitter.reindex(dots.index).fillna(0.)
+    for model, partner in DOT_LINKS.items():
+        if model not in columns or partner not in columns:
+            continue
+        paired = dots[[model, partner]].dropna()
+        x = np.array([positions[model], positions[partner]])[None, :] + offsets.reindex(paired.index).to_numpy()[:, None]
+        ax.plot(x.T, paired.to_numpy().T, color='#9a9a9a', linewidth=0.35, alpha=0.3,
+                zorder=LINK_ZORDER.get(model, 2))
+    for model in columns:
+        values = dots[model].dropna()
+        ax.scatter(positions[model] + offsets.reindex(values.index).to_numpy(), values, s=dot_size,
+                   color=COLORS[model], alpha=0.75, linewidths=0, zorder=3)
 
 
 def _score_text(scores: pd.DataFrame, panel: str, statistic: str, models: list[str]) -> dict:
@@ -809,7 +816,7 @@ def _save(fig, path: str):
 
 
 CAPTION = ('Violins: participants × runs × instances (Real: participants). Dots: participants (models: pooled over '
-           'instances and runs), joined Benchmark – Real – SPICE-EQ – SPICE-RNN. nRMSE: RMSE to Real across participants '
+           'instances and runs), each model joined to Real, SPICE-RNN to SPICE-EQ. nRMSE: RMSE to Real across participants '
            '/ SD(Real), mean over instances, lower is better.')
 
 
@@ -823,7 +830,7 @@ def plot_discrete(df: pd.DataFrame, panels: list[Panel], scores: pd.DataFrame, s
         rows = df[df['model'] == model]
         run_values[model] = pd.DataFrame({stat: _values(rows, stat, panel.min_count).to_numpy()
                                           for panel in panels for stat in panel.stats})
-    dots = {model: _pooled(df[df['model'] == model], panels) for model in DOT_MODELS if model in models}
+    dots = {model: _pooled(df[df['model'] == model], panels) for model in models}
     participants = dots['Real'].index
     jitter = pd.Series(np.random.default_rng(0).uniform(-0.12, 0.12, len(participants)), index=participants)
 

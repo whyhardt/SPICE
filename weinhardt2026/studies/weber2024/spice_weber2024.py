@@ -11,15 +11,26 @@ Variables (angles in degrees; wrap maps a difference to [-180, 180)):
     d_t         observed error of the shield, |wrap(x_t - s_t)|
     caught_t    the beam fell on the shield: d_t <= 10 (additional input 'laser_caught', scored at the beam's onset)
     tau_t       time until the next beam: trial_duration_frames_t frames, tau_t / FRAME_RATE seconds
+    moving_t    the shield is still moving at beam t's onset (the key is held from the previous beam; additional input
+                'moving_at_onset', used by the likelihood only)
 
-Likelihood (Foucault, Weber & Hunt, eLife 2026; weinhardt2026/utils/circular_response.py) with the speed limit: every
-model outputs [sin(aim), cos(aim), P(move), kappa_move]; the target of a move is the aim, reached along the shortest
-arc as far as the speed limit allows within tau_t (`speed_limited_target`), and the next shield is
+Likelihood (the move/stay mixture of Foucault, Weber & Hunt, eLife 2026, weinhardt2026/utils/circular_response.py,
+with the shield's timing): every model outputs [sin(aim), cos(aim), P(move), kappa_move, mean start time (frames),
+P(continue)]. A beam starts either
+    - with the shield still moving (moving_t = 1: the key is held from the previous beam): the move continues with
+      P(continue) from t = 0, or
+    - at rest: the participant decides to move with P(move) and starts after a waiting time RT ~ Exponential(mean start
+      time); the move happens only if RT < tau_t.
+A move goes along the shortest arc toward the aim at MOVEMENT_SPEED until the aim is reached or the next beam comes
+(reach_t(RT) = min(|wrap(aim - s_t)|, (tau_t - RT) MOVEMENT_SPEED)) and lands von Mises around the reached position:
 
-    p(s_t+1) = P(move) vM(s_t+1; reached_t, kappa_move) + (1 - P(move)) vM(s_t+1; s_t, KAPPA_STAY)
+    p(s_t+1) = P(start) E_RT[vM(s_t+1; reached_t(RT), kappa_move) | started] + (1 - P(start)) vM(s_t+1; s_t, KAPPA_STAY)
 
-The limit is applied in the likelihood (`log_likelihood`) and in the simulation (`benchmarking_weber2024.generate_behavior`),
-so it is the same for the benchmark, the GRU and SPICE.
+with P(start) = P(continue) if moving_t, else P(move) P(RT < tau_t); the expectation over RT is exact where the whole
+gap is reached and a midpoint quadrature (N_RT_NODES) where the move is cut by the next beam (`log_likelihood`).
+Simulation (`sample_shield`) draws from the same model; a move cut by the next beam is still moving at its onset.
+The same for the benchmark, the GRU and SPICE. A mean start time -> 0 and P(continue) = P(move) recover the paper's
+model with the speed limit.
 
 SPICE model (the benchmark's components, benchmarking_weber2024.ChangePointObserver, with the beam duration as an
 input). Variables as above, and mu_t the model's belief about the hidden mean (set to the first shield of a block:
@@ -30,10 +41,11 @@ longest beam), in [0, 1]. Modules, in the order of a beam:
        and duration_t; alpha_t = sigmoid(state).
     2. belief_update (hard-coded delta rule on the circle): mu_t+1 = mu_t + alpha_t wrap(x_t - mu_t); the aim of a move
        (as the benchmark's aim is its learner's ideal location).
-    3. move_probability (discovered, reset every beam): inputs d_t, |wrap(mu_t+1 - s_t)| and duration_t (in the
-       benchmark: the response time factor 1 - exp(-tau_t / tau_resp)); P(move) = sigmoid(state).
-Response constant (per participant): kappa_move (the benchmark's bounds). Output per beam:
-[sin(mu_t+1), cos(mu_t+1), P(move), kappa_move], scored by `log_likelihood`.
+    3. move_probability (discovered, reset every beam): inputs d_t, |wrap(mu_t+1 - s_t)| and duration_t; P(move) =
+       sigmoid(state), the decision to move of a shield at rest (whether it starts before the next beam: tau_resp).
+Response constants (per participant, as the benchmark's parameters): kappa_move, the mean start time tau_resp and
+P(continue). Output per beam: [sin(mu_t+1), cos(mu_t+1), P(move), kappa_move, tau_resp (frames), P(continue)], scored
+by `log_likelihood`.
 """
 
 import math
@@ -43,7 +55,8 @@ import torch
 
 from spice import BaseModel, SpiceConfig, SpiceDataset
 from weinhardt2026.utils.circular_response import (
-    KAPPA_MOVE_BOUNDS, KAPPA_MOVE_INITIAL, degrees_to_sincos, location_log_likelihood, sincos_to_degrees, wrap_degrees,
+    KAPPA_MOVE_BOUNDS, KAPPA_MOVE_INITIAL, KAPPA_STAY, degrees_to_sincos, sincos_to_degrees, vonmises_log_density,
+    wrap_degrees,
 )
 from weinhardt2026.utils.mle import masked_nll
 
@@ -61,6 +74,7 @@ ADDITIONAL_INPUTS = (
     'trial_duration_frames',    # frames until the next beam
     'trueMean',                 # generative mean (hidden from participants): diagnostics only
     'ideal_location',           # the normative change-point learner's ideal shield after this beam: benchmark only
+    'moving_at_onset',          # the shield is still moving at the beam's onset (likelihood and simulation only)
 )
 AI_START = N_ACTIONS + N_REWARDS    # column of the first additional input in xs
 AI = {name: AI_START + index for index, name in enumerate(ADDITIONAL_INPUTS)}
@@ -70,27 +84,75 @@ AI = {name: AI_START + index for index, name in enumerate(ADDITIONAL_INPUTS)}
 # SPEED-LIMITED RESPONSE LIKELIHOOD
 # -------------------------------------------------------------------------------------------
 
-def speed_limited_target(aim: torch.Tensor, shield: torch.Tensor, frames: torch.Tensor) -> torch.Tensor:
-    """The position (degrees) reached from `shield` toward `aim` along the shortest arc within `frames` frames."""
-    distance = wrap_degrees(aim - shield)
-    return (shield + torch.sign(distance) * torch.minimum(distance.abs(), MOVEMENT_SPEED * frames)) % 360.
+# Mean start time (seconds, log scale): bounds and initial value of every model's per-participant constant
+TAU_RESP_BOUNDS = (0.01, 20.)
+TAU_RESP_INITIAL = 1.
+
+# Quadrature nodes for the start times at which a move is cut by the next beam
+N_RT_NODES = 16
 
 
-def speed_limited(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """The prediction with its aim replaced by the reachable target (target: `prepare_dataset`'s ys)."""
-    reached = speed_limited_target(sincos_to_degrees(prediction[..., 0:2]), sincos_to_degrees(target[..., 2:4]),
-                                   target[..., 4])
-    return torch.cat([degrees_to_sincos(reached), prediction[..., 2:4]], dim=-1)
+def _start_cdf(time: torch.Tensor, rate: torch.Tensor) -> torch.Tensor:
+    """P(RT <= time) for RT ~ Exponential(rate)."""
+    return -torch.expm1(-time.clamp(min=0.) * rate)
 
 
 def log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Per-beam log likelihood of the next shield position.
 
     Args:
-        prediction: (..., 4) [sin(aim), cos(aim), P(move), kappa_move]
-        target: (..., 5) [sin(s_t+1), cos(s_t+1), sin(s_t), cos(s_t), trial_duration_frames_t] (`prepare_dataset`)
+        prediction: (..., 6) [sin(aim), cos(aim), P(move), kappa_move, mean start time (frames), P(continue)]
+        target: (..., 6) [sin(s_t+1), cos(s_t+1), sin(s_t), cos(s_t), trial_duration_frames_t, moving_t]
+            (`prepare_dataset`)
     """
-    return location_log_likelihood(speed_limited(prediction, target), target)
+    next_shield, shield = sincos_to_degrees(target[..., 0:2]), sincos_to_degrees(target[..., 2:4])
+    frames, moving = target[..., 4], target[..., 5] > 0.5
+    aim = sincos_to_degrees(prediction[..., 0:2])
+    p_move = prediction[..., 2].clamp(1e-12, 1 - 1e-12)
+    kappa, mean_start, p_continue = prediction[..., 3], prediction[..., 4], prediction[..., 5].clamp(1e-12, 1 - 1e-12)
+    gap = wrap_degrees(aim - shield)
+    distance, direction = gap.abs(), torch.sign(gap)
+    reach_time = distance / MOVEMENT_SPEED                                  # frames to cover the whole gap
+    log_stay = vonmises_log_density(next_shield, shield, KAPPA_STAY)
+
+    # continuing move: starts at once
+    full_reach = shield + direction * torch.minimum(distance, MOVEMENT_SPEED * frames)
+    log_continue = torch.logaddexp(torch.log(p_continue) + vonmises_log_density(next_shield, full_reach, kappa),
+                                   torch.log1p(-p_continue) + log_stay)
+
+    # new move: starts after RT; RT <= frames - reach_time reaches the aim, later starts are cut by the next beam
+    rate = 1. / mean_start
+    last_full = (frames - reach_time).clamp(min=0.)
+    log_full = torch.log(_start_cdf(last_full, rate).clamp(min=1e-30)) + vonmises_log_density(next_shield, aim, kappa)
+    edges = last_full[..., None] + (frames - last_full)[..., None] * torch.linspace(
+        0., 1., N_RT_NODES + 1, dtype=frames.dtype, device=frames.device)
+    weights = (_start_cdf(edges[..., 1:], rate[..., None]) - _start_cdf(edges[..., :-1], rate[..., None])).clamp(min=1e-30)
+    cut_reach = shield[..., None] + direction[..., None] * MOVEMENT_SPEED * (
+        frames[..., None] - 0.5 * (edges[..., 1:] + edges[..., :-1]))
+    log_cut = torch.logsumexp(torch.log(weights) + vonmises_log_density(next_shield[..., None], cut_reach,
+                                                                        kappa[..., None]), dim=-1)
+    p_start = (p_move * _start_cdf(frames, rate)).clamp(max=1 - 1e-7)
+    log_new = torch.logaddexp(torch.log(p_move) + torch.logaddexp(log_full, log_cut), torch.log1p(-p_start) + log_stay)
+
+    return torch.where(moving, log_continue, log_new)
+
+
+@torch.no_grad()
+def sample_shield(prediction: torch.Tensor, shield: torch.Tensor, frames: torch.Tensor, moving: torch.Tensor):
+    """One draw of the next shield from the likelihood's model, and whether it is still moving at the next beam.
+
+    prediction: (B, 6) as in `log_likelihood`; shield, frames: (B,) degrees and frames; moving: (B,) bool.
+    """
+    aim, p_move, kappa = sincos_to_degrees(prediction[:, 0:2]), prediction[:, 2], prediction[:, 3]
+    mean_start, p_continue = prediction[:, 4], prediction[:, 5]
+    start = torch.where(moving, torch.zeros_like(frames), torch.distributions.Exponential(1. / mean_start).sample())
+    decided = torch.rand(shield.shape) < torch.where(moving, p_continue, p_move)
+    started = decided & (start < frames)
+    gap = wrap_degrees(aim - shield)
+    available = MOVEMENT_SPEED * (frames - start).clamp(min=0.)
+    reached = shield + torch.sign(gap) * torch.minimum(gap.abs(), available)
+    landed = torch.rad2deg(torch.distributions.VonMises(torch.deg2rad(reached), kappa).sample()) % 360.
+    return torch.where(started, landed, shield), started & (gap.abs() > available)
 
 
 mixture_nll = masked_nll(log_likelihood)
@@ -101,8 +163,10 @@ mixture_nll = masked_nll(log_likelihood)
 # -------------------------------------------------------------------------------------------
 
 def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Shield (action) and laser (outcome) positions as (sin, cos)."""
+    """Shield (action) and laser (outcome) positions as (sin, cos); moving_at_onset: the shield moved on the beam's
+    first frame (data_raw/data_processing.py: reaction time 0 frames on a beam with a move)."""
     df = df.copy()
+    df['moving_at_onset'] = ((df['reaction_time_frames'] == 0) & (df['action'] == 1)).astype(float)
     for column, name in (('shieldRotation', 'shield'), ('laserRotation', 'laser')):
         radians = df[column] * (math.pi / 180.)
         df[f'{name}_sin'] = radians.apply(math.sin)
@@ -111,10 +175,12 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
-    """Pack the current shield (the stay component's center and the start of a move) and the time until the next beam
-    (the speed limit) into ys: [sin(s_t+1), cos(s_t+1), sin(s_t), cos(s_t), trial_duration_frames_t]."""
-    frames = AI['trial_duration_frames']
-    ys = torch.cat([dataset.ys, dataset.xs[..., :N_ACTIONS], dataset.xs[..., frames:frames + 1]], dim=-1)
+    """Pack the current shield (the stay component's center and the start of a move), the time until the next beam
+    and whether the shield is moving at the beam's onset into ys:
+    [sin(s_t+1), cos(s_t+1), sin(s_t), cos(s_t), trial_duration_frames_t, moving_t]."""
+    frames, moving = AI['trial_duration_frames'], AI['moving_at_onset']
+    ys = torch.cat([dataset.ys, dataset.xs[..., :N_ACTIONS], dataset.xs[..., frames:frames + 1],
+                    dataset.xs[..., moving:moving + 1]], dim=-1)
     return SpiceDataset(dataset.xs, ys, n_reward_features=N_REWARDS, continuous_action=True)
 
 
@@ -155,6 +221,8 @@ CONFIG = SpiceConfig(
     },
     constants={
         'kappa_move': _bounded_log_scale(KAPPA_MOVE_BOUNDS, KAPPA_MOVE_INITIAL),
+        'tau_resp': _bounded_log_scale(TAU_RESP_BOUNDS, TAU_RESP_INITIAL),     # mean start time (seconds)
+        'p_continue': torch.sigmoid,                                            # P(continue) of a moving shield
     },
     memory_state={
         'learning_rate_value': 0,   # alpha = sigmoid(value), initially 0.5
@@ -210,6 +278,8 @@ class SpiceModel(BaseModel):
 
         # response model: per-participant constant
         kappa = self.call_module(key_module='kappa_move', participant_embedding=participant_embedding)
+        mean_start = self.call_module(key_module='tau_resp', participant_embedding=participant_embedding) * FRAME_RATE
+        p_continue = self.call_module(key_module='p_continue', participant_embedding=participant_embedding)
 
         for trial in spice_signals.trials:
             # a block's belief starts at its first shield (blocks start at a catch)
@@ -252,7 +322,8 @@ class SpiceModel(BaseModel):
             p_move = torch.sigmoid(self.state['move_value'])
 
             spice_signals.logits[trial] = torch.cat(
-                [degrees_to_sincos(aim[..., 0]), p_move, kappa.expand_as(p_move)], dim=-1)
+                [degrees_to_sincos(aim[..., 0]), p_move, kappa.expand_as(p_move), mean_start.expand_as(p_move),
+                 p_continue.expand_as(p_move)], dim=-1)
 
         spice_signals = self.post_forward_pass(spice_signals)
         return spice_signals.logits, self.get_state()
@@ -265,4 +336,4 @@ LOG_LIKELIHOOD_FN = log_likelihood      # per-beam scoring in the paper analyses
 LOSS_FN_KWARGS = {}
 # ys carries 3 extra columns, so the action count cannot be inferred from it; the conditions are module inputs
 ESTIMATOR_KWARGS = {'n_actions': N_ACTIONS, 'n_items': 1, 'n_experiments': 1}
-N_OUTPUTS = 4                   # [sin(aim), cos(aim), P(move), kappa_move]
+N_OUTPUTS = 6                   # [sin(aim), cos(aim), P(move), kappa_move, mean start time (frames), P(continue)]

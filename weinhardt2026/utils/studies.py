@@ -169,13 +169,12 @@ STUDIES = {
                      "df_choice": ["shield_sin", "shield_cos"], "df_feedback": ["laser_sin", "laser_cos"],
                      "df_block": "block",
                      "additional_inputs": ["laser_caught", "volatility", "stochasticity", "trial_duration_frames",
-                                           "trueMean", "ideal_location"],
+                                           "trueMean", "ideal_location", "moving_at_onset"],
                      "continuous_action": True},
-        # outputs [sin, cos (aim), P(move), kappa_move] (spice_weber2024.log_likelihood, speed limit included)
-        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointObserver',
-                             duration=True),
+        # outputs [sin, cos (aim), P(move), kappa_move, mean start time, P(continue)] (spice_weber2024.log_likelihood)
+        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointObserver'),
         gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'WeberGRU'),
-        checkpoints={'benchmark': 'change_point_duration_rs*'},
+        checkpoints={'benchmark': 'change_point_timing_rs*'},
     ),
     'foucault2026_changepoint': _foucault2026('changepoint', 'change_point', 'Circular Predictive Inference,\nchange point (Foucault 2026)'),
     'foucault2026_randomwalk': _foucault2026('randomwalk', 'random_walk', 'Circular Predictive Inference,\nrandom walk (Foucault 2026)'),

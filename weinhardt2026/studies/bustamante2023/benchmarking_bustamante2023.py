@@ -146,7 +146,12 @@ class EffortCostMVTModel(torch.nn.Module):
     def count_parameters(self) -> int:
         return 1 + len(EFFORT_CONDITIONS)
 
-    def forward(self, inputs, prev_state=None):
+    def decision_inputs(self, inputs, prev_state=None):
+        """The parameter-free part of the harvest decisions.
+
+        Returns R_e (T, B), the expected reward of the next harvest after each trial; the effort condition (B,)
+        and participant (B,) of every session; and the state after the last trial.
+        """
         if self.batch_first:
             inputs = inputs.permute(1, 2, 0, 3)                      # (B, T, W, F) -> (T, W, B, F)
         inputs = inputs[:, 0].nan_to_num(0.)
@@ -157,19 +162,24 @@ class EffortCostMVTModel(torch.nn.Module):
 
         # -1: no such session -- only rows zeroed for inactive sessions (generate_behavior); their outputs are unused
         condition = self.conditions[participant_ids, block_ids].clamp(min=0)
+
+        last_reward = prev_state['last_reward'] if prev_state is not None else torch.zeros_like(rewards[0])
+        expected = torch.zeros_like(rewards)
+        for t in range(rewards.shape[0]):
+            reward = rewards[t]
+            expected_t = self.DEPLETION * torch.where(last_reward > 0, (reward + last_reward) / 2, reward)
+            travelled = actions[t][:, 1] > 0.5                       # the next decision is at a fresh tree
+            expected[t] = torch.where(travelled, torch.full_like(expected_t, self.fresh_tree_value), expected_t)
+            last_reward = reward
+        return expected, condition, participant_ids, {'last_reward': last_reward}
+
+    def forward(self, inputs, prev_state=None):
+        expected, condition, participant_ids, self.state = self.decision_inputs(inputs, prev_state)
         threshold = self.threshold[participant_ids, condition]       # (B,)
         beta = self.beta[participant_ids]
 
-        last_reward = prev_state['last_reward'] if prev_state is not None else torch.zeros_like(threshold)
-        logits = torch.zeros_like(actions)
-        for t in range(actions.shape[0]):
-            reward = rewards[t]
-            expected = self.DEPLETION * torch.where(last_reward > 0, (reward + last_reward) / 2, reward)
-            travelled = actions[t][:, 1] > 0.5                       # the next decision is at a fresh tree
-            expected = torch.where(travelled, torch.full_like(expected, self.fresh_tree_value), expected)
-            logits[t, :, 0] = beta * (expected - threshold)          # action 0 = harvest; the exit value is 0
-            last_reward = reward
-        self.state = {'last_reward': last_reward}
+        logits = torch.zeros(*expected.shape, self.n_actions, device=expected.device)
+        logits[..., 0] = beta * (expected - threshold)               # action 0 = harvest; the exit value is 0
 
         logits = logits.unsqueeze(1)
         if self.batch_first:

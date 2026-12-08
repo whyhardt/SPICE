@@ -205,8 +205,8 @@ def setup_kolff2025() -> StudySetup:
 
 
 def setup_weber2024(path_data: str = None) -> StudySetup:
-    """The change-point observer with the response time (weber2024.py, `change_point_duration`), fitted by maximum
-    likelihood: no grid. Scored by the speed-limited move/stay mixture."""
+    """The change-point observer with the shield's timing (weber2024.py, `change_point_timing`), fitted by maximum
+    likelihood: no grid. Scored by spice_weber2024.log_likelihood."""
     from weinhardt2026.studies.weber2024.spice_weber2024 import mixture_nll
     from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, WeberGRU, fit_benchmark, get_dataset
 
@@ -220,7 +220,7 @@ def setup_weber2024(path_data: str = None) -> StudySetup:
             n_participants=dataset_train.n_participants, embedding_size=embedding_size,
         ),
         loss_fn=mixture_nll,
-        fit_benchmark=lambda seed: fit_benchmark(dataset_train, duration=True, seed=seed),
+        fit_benchmark=lambda seed: fit_benchmark(dataset_train, seed=seed),
     )
 
 

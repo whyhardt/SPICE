@@ -124,15 +124,15 @@ location_mixture_nll = masked_nll(location_log_likelihood)
 # -------------------------------------------------------------------------------------------
 
 def sample_location(prediction: torch.Tensor, response: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """One draw of the next response (degrees) from the mixture, and whether it moved.
+    """One draw of the next response (degrees): a move with probability P(move), von Mises around the target; otherwise
+    the response stays exactly where it is (KAPPA_STAY only gives a stay a density in the likelihood).
 
     prediction: (B, 4) [sin, cos (target), P(move), kappa_move]; response: (B,) the current response in degrees.
     """
     aim, p_move, kappa_move = sincos_to_degrees(prediction[:, 0:2]), prediction[:, 2], prediction[:, 3]
     move = torch.rand(p_move.shape) < p_move
-    moved = torch.distributions.VonMises(torch.deg2rad(aim), kappa_move).sample()
-    stayed = torch.distributions.VonMises(torch.deg2rad(response), torch.full_like(response, KAPPA_STAY)).sample()
-    return torch.where(move, torch.rad2deg(moved), torch.rad2deg(stayed)) % 360., move
+    moved = torch.rad2deg(torch.distributions.VonMises(torch.deg2rad(aim), kappa_move).sample()) % 360.
+    return torch.where(move, moved, response), move
 
 
 # -------------------------------------------------------------------------------------------
@@ -144,7 +144,8 @@ class ResponseGRU(GRUModel):
 
     Inputs: response and outcome (sin, cos) and the first `additional_inputs` additional inputs. The target is the
     current response plus a learned offset (as a vector), P(move) a sigmoid, and kappa_move within the paper's bounds
-    (movement s.d. 0.5 to 40 degrees), starting at 8 degrees.
+    (movement s.d. 0.5 to 40 degrees), starting at 8 degrees. A subclass with more output units gets their raw values
+    appended.
     """
 
     def __init__(self, additional_inputs: int, hidden_size: int = 32, dropout: float = 0., **kwargs):
@@ -163,4 +164,4 @@ class ResponseGRU(GRUModel):
         p_move = torch.sigmoid(raw[..., 2:3])
         low, high = self.log_kappa_bounds
         kappa_move = torch.exp(low + (high - low) * torch.sigmoid(raw[..., 3:4] + self.kappa_offset))
-        return torch.cat([target, p_move, kappa_move], dim=-1), state
+        return torch.cat([target, p_move, kappa_move, raw[..., 4:]], dim=-1), state    # raw columns beyond 4: subclasses

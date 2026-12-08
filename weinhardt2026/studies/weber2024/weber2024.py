@@ -1,9 +1,8 @@
 """weber2024: fit (or load) the benchmark and GRU and print a quick evaluation.
 
-Benchmarks (benchmarking_weber2024.py): the normative change-point learner with the response model of Foucault, Weber
-& Hunt (2026; lapse, sigma_resp, kappa_move per participant), scored by the speed-limited mixture likelihood
-(spice_weber2024.log_likelihood); `change_point_duration` adds one parameter, the response time constant tau_resp
-(P(move) scaled by 1 - exp(-tau_t / tau_resp), tau_t the time until the next beam).
+Benchmark (benchmarking_weber2024.py, `change_point_timing`): the normative change-point learner with the response model
+of Foucault, Weber & Hunt (2026; lapse, sigma_resp, kappa_move per participant) and the shield's timing (mean start
+time tau_resp, P(continue) of a moving shield), scored by spice_weber2024.log_likelihood.
 
 GRU: WeberGRU (participant embedding 8, hidden size 32, dropout 0.1, Adam lr 0.01, 1000 epochs, no scheduler).
 
@@ -42,7 +41,7 @@ PARAMS_DIR = 'weinhardt2026/studies/weber2024/params'
 GRU_EMBEDDING_SIZE = 8
 GRU_HIDDEN_SIZE = 32
 
-BENCHMARKS = {'change_point': False, 'change_point_duration': True}     # name: duration
+BENCHMARK = 'change_point_timing'
 
 
 def information_criteria(model, dataset, n_parameters: float) -> tuple[float, float]:
@@ -72,18 +71,17 @@ def main(train: bool, train_gru: bool, seed: int):
 
     print(f'weber2024: {n_participants} participants; test blocks {TEST_BLOCKS}')
     print(f'{"model":24s} {"params":>6s} {"LL/beam train":>14s} {"LL/beam test":>13s} {"AIC":>10s} {"BIC":>10s}')
-    for name, duration in BENCHMARKS.items():
-        path = os.path.join(PARAMS_DIR, f'benchmark_weber2024_{name}_rs{seed}.pkl')
-        if train:
-            model = fit_benchmark(dataset_train, duration=duration, n_participants=n_participants, seed=seed)
-            torch.save(model.state_dict(), path)
-        else:
-            model = ChangePointObserver(n_participants, duration=duration)
-            model.load_state_dict(torch.load(path, map_location='cpu'))
-        aic, bic = information_criteria(model, dataset_train, model.count_parameters())
-        print(f'{name:24s} {model.count_parameters():6d} '
-              f'{log_likelihood_per_trial(model, dataset_train, log_likelihood):14.4f} '
-              f'{log_likelihood_per_trial(model, dataset_test, log_likelihood):13.4f} {aic:10.1f} {bic:10.1f}')
+    path = os.path.join(PARAMS_DIR, f'benchmark_weber2024_{BENCHMARK}_rs{seed}.pkl')
+    if train:
+        model = fit_benchmark(dataset_train, n_participants=n_participants, seed=seed)
+        torch.save(model.state_dict(), path)
+    else:
+        model = ChangePointObserver(n_participants)
+        model.load_state_dict(torch.load(path, map_location='cpu'))
+    aic, bic = information_criteria(model, dataset_train, model.count_parameters())
+    print(f'{BENCHMARK:24s} {model.count_parameters():6d} '
+          f'{log_likelihood_per_trial(model, dataset_train, log_likelihood):14.4f} '
+          f'{log_likelihood_per_trial(model, dataset_test, log_likelihood):13.4f} {aic:10.1f} {bic:10.1f}')
 
     # GRU
     path_gru = os.path.join(PARAMS_DIR, f'gru_weber2024_rs{seed}.pkl')
@@ -115,7 +113,7 @@ def main(train: bool, train_gru: bool, seed: int):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--train', action='store_true', help='fit the benchmarks (otherwise load them from params/)')
+    parser.add_argument('--train', action='store_true', help='fit the benchmark (otherwise load it from params/)')
     parser.add_argument('--train_gru', action='store_true', help='fit the GRU (otherwise load it from params/)')
     parser.add_argument('--seed', type=int, default=0)
     args = parser.parse_args()
