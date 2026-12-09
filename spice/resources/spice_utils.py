@@ -231,3 +231,4 @@ class SpiceSignals:
         self.trials = None
         self.sindy_loss_timesteps = None
         self.mask_valid_trials = None
+        self.mask_valid_steps = None    # [outer_ts, within_ts, ensemble, batch, 1]: the step holds data (not padding)

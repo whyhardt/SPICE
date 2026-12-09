@@ -1,7 +1,8 @@
 """The paper's studies: registry, data and model loading, and per-session scores.
 
 ``STUDIES`` holds per study its label, test blocks, ``csv_to_dataset`` arguments and the
-loaders of its benchmark and GRU checkpoints (path, n_participants, n_actions -> model);
+loaders of its benchmark and GRU checkpoints (path, n_participants, n_actions -> model; benchmark None: the study has
+no benchmark, weber2024 at frame resolution);
 ``GROUP_STUDIES`` the studies fitted with one group model (kolff2025).
 
 A study is usually its own directory ``weinhardt2026/studies/<study>/`` with ``data/<study>.csv``, the modules
@@ -165,16 +166,14 @@ STUDIES = {
     'weber2024': dict(
         label='Circular Predictive\nInference (Weber 2024)',
         test_blocks=(3, 5, 9, 12),
-        data_kwargs={"df_participant_id": "participant", "df_experiment_id": "experiment",
-                     "df_choice": ["shield_sin", "shield_cos"], "df_feedback": ["laser_sin", "laser_cos"],
-                     "df_block": "block",
-                     "additional_inputs": ["laser_caught", "volatility", "stochasticity", "trial_duration_frames",
-                                           "trueMean", "ideal_location", "moving_at_onset"],
-                     "continuous_action": True},
-        # outputs [sin, cos (aim), P(move), kappa_move, mean start time, P(continue)] (spice_weber2024.log_likelihood)
-        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointObserver'),
-        gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'WeberGRU'),
-        checkpoints={'benchmark': 'change_point_timing_rs*'},
+        # frame resolution: one trial per beam, its frames (cut at 60, spice_weber2024.prepare_dataset) within it
+        data_kwargs={"df_participant_id": "participant", "df_experiment_id": "experiment", "df_block": "block",
+                     "df_choice": "move", "df_feedback": None, "df_trial": "step", "df_time": "frame",
+                     "additional_inputs": ["shield", "laser", "frame", "laser_caught", "volatility", "stochasticity",
+                                           "trueMean", "ideal_location"]},
+        # logits of the next move [-1, stay, +1] per frame (spice_weber2024.log_likelihood); no frame-level benchmark yet
+        benchmark=None,
+        gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'FrameGRU'),
     ),
     'foucault2026_changepoint': _foucault2026('changepoint', 'change_point', 'Circular Predictive Inference,\nchange point (Foucault 2026)'),
     'foucault2026_randomwalk': _foucault2026('randomwalk', 'random_walk', 'Circular Predictive Inference,\nrandom walk (Foucault 2026)'),
@@ -258,26 +257,37 @@ def n_benchmark_parameters(model, n_participants):
 
 # ── Predictions ─────────────────────────────────────────────────────
 
+SESSIONS_PER_PASS = 32     # sessions per forward pass (sessions are independent; bounds the memory of large data)
+
+
 @torch.no_grad()
 def predict(model, dataset, use_sindy=None):
     """Raw model outputs (B, T, W, A) on CPU. ``use_sindy`` only for SPICE, which is scored as one ensemble member
     (``utils.study_models.best_member``), never as an ensemble average."""
     if use_sindy is None:
         model.eval()
-        outputs, _ = model.to('cpu')(dataset.xs)
+        model = model.to('cpu')
     else:
         model.eval(use_sindy=use_sindy)
-        model.model.init_state(batch_size=dataset.xs.shape[0])
-        outputs, _ = model(dataset.xs.to(model.device))
-        if outputs.shape[0] != 1:
-            raise ValueError('SPICE is scored as one ensemble member: pass utils.study_models.best_member(...)')
-        outputs = outputs[0]
-    if isinstance(outputs, tuple):
-        outputs = outputs[0]
-    return outputs.detach().cpu()
+
+    def forward(xs):
+        if use_sindy is None:
+            outputs, _ = model(xs)
+        else:
+            model.model.init_state(batch_size=xs.shape[0])
+            outputs, _ = model(xs.to(model.device))
+            if outputs.shape[0] != 1:
+                raise ValueError('SPICE is scored as one ensemble member: pass utils.study_models.best_member(...)')
+            outputs = outputs[0]
+        if isinstance(outputs, tuple):
+            outputs = outputs[0]
+        return outputs.detach().cpu()
+
+    return torch.cat([forward(xs) for xs in dataset.xs.split(SESSIONS_PER_PASS)])
 
 
 def valid_trials(dataset):
+    """(B, T): the trial holds data and a target at its first within-trial step."""
     return ~torch.isnan(dataset.xs[:, :, 0, 0]) & ~torch.isnan(dataset.ys[:, :, 0, 0])
 
 
@@ -298,7 +308,8 @@ def session_nll(outputs, dataset, study):
     targets = dataset.ys.clone()
     targets[~valid] = float('nan')
     nll = -log_likelihood_fn(outputs, targets)                   # (B, T, W), NaN where masked
-    return nll.nansum(dim=1)[..., 0], valid.sum(dim=1).float()
+    # a trial's NLL is the sum over its within-trial steps (weber2024: the frames of a beam; W = 1 elsewhere)
+    return nll.nansum(dim=(1, 2)), valid.sum(dim=1).float()
 
 
 def discrete_session_nll(logits, dataset):

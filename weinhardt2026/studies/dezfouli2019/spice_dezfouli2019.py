@@ -60,7 +60,7 @@ class SpiceModel(BaseModel):
         self.participant_embedding = self.setup_embedding(
             num_embeddings=self.n_participants, dropout=self.dropout,
         )
-        
+                
         self.setup_module(key_module='value_wm_reward_chosen', include_state=False)
                 
         self.preprocess_coefficients()
@@ -88,7 +88,7 @@ class SpiceModel(BaseModel):
         participant_embedding = self.participant_embedding(spice_signals.participant_ids)
 
         for trial in spice_signals.trials:
-            
+                        
             # --- WORKING MEMORY UPDATES ---
             self.call_module(
                 key_module='value_wm_reward_chosen',

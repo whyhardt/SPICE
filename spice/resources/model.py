@@ -376,6 +376,9 @@ class BaseModel(nn.Module):
 
         spice_signals = SpiceSignals()
 
+        # valid (non-padded) steps, before padding is zeroed: [outer_ts, within_ts, ensemble, batch, 1]
+        spice_signals.mask_valid_steps = ~torch.isnan(inputs[..., :self.n_actions].sum(dim=-1, keepdim=True))
+
         inputs = inputs.nan_to_num(0.)
 
         # create a mask of valid trials: [outer_ts, ensemble, batch, 1]
@@ -554,7 +557,6 @@ class BaseModel(nn.Module):
         include_state = True,
         interaction_only = False,
         dt: float = 1.,
-        within_trial_timesteps: bool = False,
         ):
         """This method creates the standard RNN-module used in computational discovery of cognitive dynamics
 
@@ -565,11 +567,12 @@ class BaseModel(nn.Module):
                 step, matching prior behavior). Both the RNN's residual update and the SINDy
                 fit/execution scale their increment by `dt`, so discovered coefficients read as
                 per-unit-time rates rather than per-step deltas that shrink as `dt` shrinks.
-            within_trial_timesteps: Whether this module's dynamics evolve over within-trial
-                timesteps (W axis) rather than across trials (T axis). Default False (a trial
-                module: one update per trial). SINDy refit shoots each module along its own
-                axis, so a within-trial module (e.g. evidence accumulation) is fit over W and
-                a trial module (e.g. an RL value) over T.
+
+        A module steps along the within-trial axis W whenever its inputs have W > 1 rows. A module
+        that updates once per trial in a model with W > 1 (e.g. a value updated at a stimulus onset
+        followed by within-trial dynamics) takes one row of inputs and an action_mask marking the
+        steps on which it updates (call_module); on the other steps its state holds, and Stage 2
+        leaves those steps out of its fit.
 
         Returns:
             torch.nn.Module: A torch module which can be called by one line and returns state update
@@ -604,7 +607,6 @@ class BaseModel(nn.Module):
         self.sindy_specs[key_module]['include_state'] = include_state
         self.sindy_specs[key_module]['polynomial_degree'] = polynomial_degree
         self.sindy_specs[key_module]['dt'] = dt
-        self.sindy_specs[key_module]['within_trial_timesteps'] = within_trial_timesteps
         self.setup_sindy_coefficients(key_module=key_module, polynomial_degree=polynomial_degree)
         
         # set name of each input variable which are then used in the library as features
@@ -653,6 +655,15 @@ class BaseModel(nn.Module):
 
         Inputs are of shape [W, E, B, I].
         Lower-dim inputs are broadcast to match.
+
+        action_mask ([E, B, I] or [W, E, B, I] with W = 1 or the inputs' W): items and within-trial steps
+        the module updates. Where it is 0 the state holds its last value: the value of the last updated
+        step of this call, else the state before the call. A [W, E, B, I] mask therefore also masks
+        within-trial padding (e.g. spice_signals.mask_valid_steps), and the carried-over state is the
+        last valid step's. A state whose module ran on a single within-trial step (W = 1) while the state
+        spans W > 1 steps is broadcast over them. Outside RNN training (SINDy branch, ridge solve, frozen RNN)
+        a discovered module is computed only on the batch rows its mask updates (active_rows): e.g. a module
+        updating once per trial is not evaluated on Stage 2's one-step samples of later within-trial steps.
 
         Returns:
             torch.Tensor: [within_ts, ensemble, batch, n_items] — full within-trial trajectory
@@ -711,6 +722,13 @@ class BaseModel(nn.Module):
 
         W = inputs.shape[0]
 
+        # action mask as [W or 1, E, B, I] booleans
+        if action_mask is not None:
+            action_mask = (action_mask == 1)
+            if action_mask.dim() == 3:
+                action_mask = action_mask.unsqueeze(0)
+            action_mask = action_mask.expand(-1, E, B, I)
+
         if participant_index is None:
             participant_index = torch.zeros(E, B, dtype=torch.int, device=self.device)
         if experiment_index is None:
@@ -724,53 +742,18 @@ class BaseModel(nn.Module):
         inputs = torch.nan_to_num(inputs, nan=0.0)
         
         if is_discovered:
-            if not self.use_sindy or self.ridge_mode:
-                # L1 on the individual-level gates (time-invariant -> once per forward pass and module);
-                # gates are non-negative, so their mean is the L1 norm
-                rnn_module = self.submodules_rnn[key_module]
-                if self.training and rnn_module.embedding_size > 0 and key_module not in self._modules_gate_penalized:
-                    gates = rnn_module.compute_gates(embedding[0, :, :, 0])  # (E, B, n_features)
-                    module_gate = rnn_module.compute_module_gate(embedding[0, :, :, 0])  # (E, B, 1)
-                    self.gate_loss = self.gate_loss + (gates.mean() + module_gate.mean()) / len(self.submodules_rnn)
-                    self._modules_gate_penalized.add(key_module)
-
-                # Get RNN module prediction
-                inputs_rnn = torch.cat((inputs, embedding), dim=-1)  # [W, E, B, I, feat+emb]
-                next_value = self.submodules_rnn[key_module](inputs_rnn, state=value).squeeze(-1)  # [W, E, B, I]
-                if self.ridge_mode:
-                    # Accumulate this chunk's normal-equation contribution for sindy coefficients.
-                    # h_current must be the per-step preceding value (value[-1] for w=0,
-                    # next_value[w-1] for w>0), matching compute_sindy_loss_for_module below --
-                    # `value` alone is the constant state entering this call, wrong
-                    # for every w>0 whenever W>1 (within-trial dynamics).
-                    value_0 = value[-1].unsqueeze(0) if value is not None else torch.zeros(1, E, B, I, device=self.device)
-                    self.sindy_ridge_accumulate(
-                        key_module=key_module,
-                        participant_ids=participant_index,
-                        experiment_ids=experiment_index,
-                        h_next=next_value,
-                        h_current=torch.concat((value_0, next_value[:-1])),
-                        controls=inputs,
-                        sample_mask=self.ridge_sample_mask,
-                    )
-            
-            if self.use_sindy:
-                # Get SINDy module prediction — operates per within-trial step
-                next_value = torch.zeros((inputs.shape[:-1]), device=inputs.device)  # [W, E, B, I]
-                if value is not None:
-                    next_value_t = value[-1]  # [E, B, I]
-                else:
-                    next_value_t = torch.zeros(E, B, I, device=self.device)
-                for timestep in range(inputs.shape[0]):
-                    next_value_t = self.forward_sindy(
-                        h_current=next_value_t.unsqueeze(0), # [W=1, E, B, I, F=1]
-                        key_module=key_module,
-                        participant_ids=participant_index,
-                        experiment_ids=experiment_index,
-                        controls=inputs[timestep].unsqueeze(0),  # [W=1, E, B, I, F=n_controls]
-                        polynomial_degree=self.sindy_polynomial_degree,
-                    ).squeeze(0)  # [E, B, I]
-                    next_value[timestep] += next_value_t
+            rows = self.active_rows(key_module, action_mask)
+            arguments = (key_module, inputs, embedding, value, participant_index, experiment_index, action_mask,
+                         self.ridge_sample_mask)
+            if rows is None:
+                next_value = self.compute_discovered(*arguments)
+            else:
+                # compute only the batch rows the module updates; the others hold their state (below)
+                next_value = torch.zeros(inputs.shape[:-1], device=inputs.device)  # [W, E, B, I]
+                if len(rows) > 0:
+                    subset = [None if argument is None else argument.index_select(1 if argument.dim() == 2 else 2, rows)
+                              for argument in arguments[1:]]
+                    next_value = next_value.index_copy(2, rows, self.compute_discovered(key_module, *subset))
 
         else:
             # fixed module: hand-coded function of the inputs (in the order of its input labels)
@@ -784,14 +767,13 @@ class BaseModel(nn.Module):
             and not self.use_sindy
             and participant_index is not None
             ):
-            action_mask_2d = action_mask[-1] if action_mask is not None and action_mask.dim() >= 4 else action_mask
             value_0 = value[-1].unsqueeze(0) if value is not None else torch.zeros(1, E, B, I, device=self.device)
             sindy_loss_reg, sindy_loss_fit = self.compute_sindy_loss_for_module(
                     module_name=key_module,
                     h_current=torch.concat((value_0, next_value[:-1])),
                     h_next_rnn=next_value,
                     controls=inputs,#.detach(),
-                    action_mask=action_mask_2d,
+                    action_mask=action_mask,
                     participant_ids=participant_index,
                     experiment_ids=experiment_index,
                     polynomial_degree=self.sindy_polynomial_degree,
@@ -804,19 +786,119 @@ class BaseModel(nn.Module):
             next_value = torch.clip(input=next_value, min=-1e1, max=1e1)
 
         if action_mask is not None:
-            mask = action_mask[-1] if action_mask.dim() >= 4 else action_mask
-            next_value = torch.where(mask == 1, next_value,
-                                     self.get_state()[key_state] if key_state is not None else torch.zeros_like(next_value))
+            previous_value = self.get_state()[key_state][-1] if key_state is not None else torch.zeros(E, B, I, device=self.device)
+            next_value = self.hold_unmasked(next_value, action_mask, previous_value)
 
         if key_state is not None:
+            written = action_mask.expand_as(next_value) if action_mask is not None else torch.ones_like(next_value, dtype=torch.bool)
+            W_state = self.state[key_state].shape[0]
+            if next_value.shape[0] == 1 and W_state > 1:
+                # a single-step update of a state that spans W steps holds over all of them
+                next_value = next_value.expand(W_state, -1, -1, -1)
+                written = written.expand(W_state, -1, -1, -1)
             self.state[key_state] = next_value
-            # per item: was the last write to this state made by a discovered module?
-            written = (mask == 1) if action_mask is not None else torch.ones_like(next_value, dtype=torch.bool)
+            # per item and step: was the last write to this state made by a discovered module?
             previous = self.discovered_item_mask.get(key_state, torch.zeros_like(next_value, dtype=torch.bool))
             self.discovered_item_mask[key_state] = torch.where(written, is_discovered, previous)
 
         return next_value  # [W, E, B, I]
     
+    def active_rows(self, key_module: str, action_mask: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """Batch rows a discovered module updates (its action_mask is set on any step, member or item), or None to
+        compute every row: without a mask, when all rows are active, and while the module's RNN trains (its
+        dropout draws depend on the number of rows, so skipping rows there would change Stage 1)."""
+        if action_mask is None:
+            return None
+        if not (self.use_sindy or self.ridge_mode or not self.submodules_rnn[key_module].training):
+            return None
+        active = action_mask.any(dim=3).any(dim=1).any(dim=0)  # (B,)
+        if bool(active.all()):
+            return None
+        return active.nonzero().squeeze(-1)
+
+    def compute_discovered(self, key_module: str, inputs: torch.Tensor, embedding: torch.Tensor,
+                           value: Optional[torch.Tensor], participant_index: torch.Tensor,
+                           experiment_index: torch.Tensor, action_mask: Optional[torch.Tensor],
+                           ridge_sample_mask: Optional[torch.Tensor]) -> torch.Tensor:
+        """Next value of a discovered module (RNN or SINDy branch, ridge accumulation in ridge mode).
+
+        Args:
+            inputs: [W, E, B, I, n_controls]; embedding: [W, E, B, I, emb]; value: [W, E, B, I] or None (stateless)
+            participant_index, experiment_index: [E, B]; action_mask: [W or 1, E, B, I] or None;
+            ridge_sample_mask: [E, B] or None
+
+        Returns:
+            [W, E, B, I]
+        """
+        W, E, B, I = inputs.shape[:4]
+        if not self.use_sindy or self.ridge_mode:
+            # L1 on the individual-level gates (time-invariant -> once per forward pass and module);
+            # gates are non-negative, so their mean is the L1 norm
+            rnn_module = self.submodules_rnn[key_module]
+            if self.training and rnn_module.embedding_size > 0 and key_module not in self._modules_gate_penalized:
+                gates = rnn_module.compute_gates(embedding[0, :, :, 0])  # (E, B, n_features)
+                module_gate = rnn_module.compute_module_gate(embedding[0, :, :, 0])  # (E, B, 1)
+                self.gate_loss = self.gate_loss + (gates.mean() + module_gate.mean()) / len(self.submodules_rnn)
+                self._modules_gate_penalized.add(key_module)
+
+            # Get RNN module prediction
+            inputs_rnn = torch.cat((inputs, embedding), dim=-1)  # [W, E, B, I, feat+emb]
+            next_value = self.submodules_rnn[key_module](inputs_rnn, state=value).squeeze(-1)  # [W, E, B, I]
+            if self.ridge_mode:
+                # Accumulate this chunk's normal-equation contribution for sindy coefficients.
+                # h_current must be the per-step preceding value (value[-1] for w=0,
+                # next_value[w-1] for w>0), matching compute_sindy_loss_for_module below --
+                # `value` alone is the constant state entering this call, wrong
+                # for every w>0 whenever W>1 (within-trial dynamics).
+                value_0 = value[-1].unsqueeze(0) if value is not None else torch.zeros(1, E, B, I, device=self.device)
+                self.sindy_ridge_accumulate(
+                    key_module=key_module,
+                    participant_ids=participant_index,
+                    experiment_ids=experiment_index,
+                    h_next=next_value,
+                    h_current=torch.concat((value_0, next_value[:-1])),
+                    controls=inputs,
+                    sample_mask=ridge_sample_mask,
+                    action_mask=action_mask,
+                )
+        
+        if self.use_sindy:
+            # Get SINDy module prediction — operates per within-trial step
+            next_value = torch.zeros((inputs.shape[:-1]), device=inputs.device)  # [W, E, B, I]
+            if value is not None:
+                next_value_t = value[-1]  # [E, B, I]
+            else:
+                next_value_t = torch.zeros(E, B, I, device=self.device)
+            for timestep in range(inputs.shape[0]):
+                next_value_t = self.forward_sindy(
+                    h_current=next_value_t.unsqueeze(0), # [W=1, E, B, I, F=1]
+                    key_module=key_module,
+                    participant_ids=participant_index,
+                    experiment_ids=experiment_index,
+                    controls=inputs[timestep].unsqueeze(0),  # [W=1, E, B, I, F=n_controls]
+                    polynomial_degree=self.sindy_polynomial_degree,
+                ).squeeze(0)  # [E, B, I]
+                next_value[timestep] += next_value_t
+
+        return next_value
+
+    @staticmethod
+    def hold_unmasked(next_value: torch.Tensor, mask: torch.Tensor, previous_value: torch.Tensor) -> torch.Tensor:
+        """Keep next_value where mask is True; elsewhere hold the last kept value along W (dim 0), or
+        previous_value before the first kept step.
+
+        Args:
+            next_value: [W, E, B, I]
+            mask: boolean, broadcastable to next_value
+            previous_value: [E, B, I], the state before this call
+        """
+        W = next_value.shape[0]
+        mask = mask.expand_as(next_value)
+        steps = torch.arange(1, W + 1, device=next_value.device).view(W, 1, 1, 1)
+        last_kept = torch.cummax(torch.where(mask, steps, 0), dim=0).values             # 0: none kept yet
+        candidates = torch.cat((previous_value.unsqueeze(0).expand(1, *next_value.shape[1:]), next_value), dim=0)
+        return candidates.gather(0, last_kept)
+
     def compute_constant(self, key_module: str, embedding: torch.Tensor) -> torch.Tensor:
         """Per-participant constant activation(FFN(embedding)): (E, B, D) -> [1, E, B, 1]."""
         layer = self.constants[key_module]
@@ -987,7 +1069,7 @@ class BaseModel(nn.Module):
             h_current: Current hidden state [W, E, B, I]
             h_next_rnn: RNN's predicted next state [W, E, B, I]
             controls: Control inputs [W, E, B, I, n_controls]
-            action_mask: Binary mask [E, B, I] or None
+            action_mask: Boolean mask [W or 1, E, B, I] or None
             participant_ids: Participant indices [E, B]
             experiment_ids: Experiment indices [E, B]
             polynomial_degree: Polynomial degree
@@ -1023,9 +1105,10 @@ class BaseModel(nn.Module):
         diff_fit = ((h_next_rnn.detach() - h_next_sindy) / dt) ** 2  # gradients → SINDy coefficients only
 
         if action_mask is not None:
-            masked_diff_reg = torch.where(action_mask == 1, diff_reg, 0)
-            masked_diff_fit = torch.where(action_mask == 1, diff_fit, 0)
-            n_masked = action_mask.sum(dim=-1).clamp(min=1)  # (E, B)
+            action_mask = action_mask.expand_as(diff_reg)
+            masked_diff_reg = torch.where(action_mask, diff_reg, 0)
+            masked_diff_fit = torch.where(action_mask, diff_fit, 0)
+            n_masked = action_mask.sum(dim=-1).clamp(min=1)  # (W, E, B)
         else:
             masked_diff_reg = diff_reg
             masked_diff_fit = diff_fit
@@ -1047,7 +1130,7 @@ class BaseModel(nn.Module):
 
     def sindy_ridge_accumulate(self, key_module: str, participant_ids: torch.Tensor, experiment_ids: torch.Tensor,
                           h_next: torch.Tensor, h_current: torch.Tensor, controls: torch.Tensor,
-                          sample_mask: torch.Tensor = None) -> None:
+                          sample_mask: torch.Tensor = None, action_mask: torch.Tensor = None) -> None:
         """Accumulate one chunk's normal-equation contribution toward key_module's ridge solve.
 
         Builds the polynomial library from (h_current, controls) for this chunk and scatter-adds
@@ -1068,6 +1151,8 @@ class BaseModel(nn.Module):
             sample_mask: (E, B) boolean validity per (member, sample), or None (all valid).
                 Invalid samples (e.g. NaN padding of one member's bootstrapped session)
                 contribute nothing to any accumulator.
+            action_mask: boolean (W or 1, E, B, I) items and steps the module updated (call_module's
+                action_mask), or None (all). Steps where it held the state contribute nothing.
         """
         W, E, B, I = h_next.shape
         P = self.n_participants
@@ -1102,8 +1187,12 @@ class BaseModel(nn.Module):
             sample_weight = torch.ones(E, B, device=self.device, dtype=library.dtype)
         else:
             sample_weight = sample_mask.to(device=self.device, dtype=library.dtype)  # (E, B)
-        library = library * sample_weight.view(1, E, B, 1, 1)
-        target = target * sample_weight.view(1, E, B, 1)
+        sample_weight = sample_weight.view(1, E, B, 1)
+        if action_mask is not None:
+            sample_weight = sample_weight * action_mask.to(dtype=library.dtype)
+        sample_weight = sample_weight.expand(W, E, B, I)
+        library = library * sample_weight.unsqueeze(-1)
+        target = target * sample_weight
 
         # Build group index for each (ensemble, batch) sample -> (participant, experiment) pair
         # participant_ids, experiment_ids: (E, B)
@@ -1131,7 +1220,8 @@ class BaseModel(nn.Module):
         # ignores both -- they exist for consumers that need absolute (not just
         # relative) residuals, e.g. the noise-scale estimate a Gaussian BIC needs.
         btb_samples = (target ** 2).sum(dim=2).squeeze(-1)  # (E, B)
-        n_rows_samples = sample_weight * float(library.shape[2])
+        n_rows_samples = sample_weight.sum(dim=(0, 3))  # (E, B) rows that entered the solve
+        sample_count = (n_rows_samples > 0).to(dtype=library.dtype)  # (E, B)
 
         accum = self._ridge_accumulators.get(key_module)
         if accum is None:
@@ -1146,7 +1236,7 @@ class BaseModel(nn.Module):
 
         accum['AtA'].scatter_add_(1, group_idx.expand_as(AtA_samples), AtA_samples)
         accum['Atb'].scatter_add_(1, group_idx.expand_as(Atb_samples), Atb_samples)
-        accum['count'].scatter_add_(1, group_ids, sample_weight)
+        accum['count'].scatter_add_(1, group_ids, sample_count)
         accum['btb'].scatter_add_(1, group_ids, btb_samples)
         accum['n_rows'].scatter_add_(1, group_ids, n_rows_samples)
 

@@ -62,6 +62,7 @@ class StudySetup:
     fit_benchmark: Optional[Callable[[int], torch.nn.Module]] = None
     loss_fn: Callable = cross_entropy_loss
     loss_kwargs: dict = field(default_factory=dict)
+    batch_size: Optional[int] = None        # sessions per training batch (None: all; weber2024 frames: GPU memory)
 
 
 # -------------------------------------------------------------------------------------------
@@ -205,22 +206,22 @@ def setup_kolff2025() -> StudySetup:
 
 
 def setup_weber2024(path_data: str = None) -> StudySetup:
-    """The change-point observer with the shield's timing (weber2024.py, `change_point_timing`), fitted by maximum
-    likelihood: no grid. Scored by spice_weber2024.log_likelihood."""
-    from weinhardt2026.studies.weber2024.spice_weber2024 import mixture_nll
-    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, WeberGRU, fit_benchmark, get_dataset
+    """Frame resolution: FrameGRU on the next move [-1, stay, +1] of every frame (frame_nll), 60 sessions per batch
+    (a session holds ~10,000 frames); no benchmark at frame resolution yet."""
+    from weinhardt2026.studies.weber2024.spice_weber2024 import frame_nll
+    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, FrameGRU, get_dataset
 
     dataset_train, dataset_test = get_dataset(path_data=path_data, test_blocks=TEST_BLOCKS)
+    n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
 
     return StudySetup(
         dataset_train=dataset_train,
         dataset_test=dataset_test,
-        make_gru=lambda hidden_size, dropout, embedding_size: WeberGRU(
-            hidden_size=hidden_size, dropout=dropout,
-            n_participants=dataset_train.n_participants, embedding_size=embedding_size,
+        make_gru=lambda hidden_size, dropout, embedding_size: FrameGRU(
+            n_participants=n_participants, hidden_size=hidden_size, embedding_size=embedding_size, dropout=dropout,
         ),
-        loss_fn=mixture_nll,
-        fit_benchmark=lambda seed: fit_benchmark(dataset_train, seed=seed),
+        loss_fn=frame_nll,
+        batch_size=60,
     )
 
 
@@ -292,6 +293,7 @@ def fit_one(setup: StudySetup, args: argparse.Namespace, seed: int) -> tuple[tor
         epochs=args.epochs,
         loss_fn=setup.loss_fn,
         loss_kwargs=setup.loss_kwargs,
+        batch_size=setup.batch_size,
         scheduler=bool(args.scheduler),
         device=DEVICE,
     )

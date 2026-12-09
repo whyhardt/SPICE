@@ -83,6 +83,8 @@ def training(
     device: torch.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
     ):
 
+    print(f"CUDA available: {torch.cuda.is_available()}; training on {device}")
+
     n_actions = dataset_train.ys.shape[-1]
     batch_size = min(dataset_train.xs.shape[0], batch_size) if batch_size is not None else dataset_train.xs.shape[0]
     dataloader = torch.utils.data.DataLoader(dataset_train, batch_size=batch_size, shuffle=True)

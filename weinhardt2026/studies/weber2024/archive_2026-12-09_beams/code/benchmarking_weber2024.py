@@ -34,7 +34,7 @@ from weinhardt2026.utils.circular_response import (
     RESPONSE_PARAMETERS, ResponseGRU, degrees_to_sincos, move_probability, response_parameter, sincos_to_degrees,
     wrap_degrees,
 )
-from weinhardt2026.studies.weber2024.spice_weber2024 import (
+from weinhardt2026.studies.weber2024.spice_weber2024_resp import (
     ADDITIONAL_INPUTS, AI, FRAME_RATE, N_ACTIONS, N_REWARDS, TAU_RESP_BOUNDS, TAU_RESP_INITIAL, log_likelihood,
     prepare_dataframe, prepare_dataset, sample_shield,
 )

@@ -27,11 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import torch
 
-from weinhardt2026.studies.weber2024 import spice_weber2024
+from weinhardt2026.studies.weber2024 import spice_weber2024_resp as spice_weber2024
 from weinhardt2026.studies.weber2024.benchmarking_weber2024 import (
     TEST_BLOCKS, ChangePointObserver, WeberGRU, fit_benchmark, get_dataset,
 )
-from weinhardt2026.studies.weber2024.spice_weber2024 import log_likelihood, mixture_nll
+from weinhardt2026.studies.weber2024.spice_weber2024_resp import log_likelihood, mixture_nll
 from weinhardt2026.utils.benchmarking_gru import training
 from weinhardt2026.utils.mle import log_likelihood_per_trial, participant_log_likelihood, session_participants
 from weinhardt2026.utils.studies import load_spice

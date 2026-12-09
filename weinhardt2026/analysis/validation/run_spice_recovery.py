@@ -58,7 +58,7 @@ from spice.utils.plotting import EMPTY_COLOR, rate_cmap, text_color
 from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR as DEFAULT_RUNS_DIR
 from weinhardt2026.analysis.validation.model_identification.run_model_identification import fit_paths, simulated_splits
 from weinhardt2026.utils.final_models import model_setup
-from weinhardt2026.utils.studies import ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, results_path
+from weinhardt2026.utils.studies import ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, results_path, study_log_likelihood
 
 VOTES = 6
 N_EFFECT_BINS = 10
@@ -74,7 +74,7 @@ GRID_EFFECT_LABELS = ['Q1\nsmallest', 'Q2', 'Q3', 'Q4', 'Q5\nlargest']
 
 def ordered_studies():
     """As in the model evaluation figure: discrete studies first, then continuous ones."""
-    continuous = {s for s in STUDIES if STUDIES[s]['data_kwargs'].get('continuous_action')}
+    continuous = {s for s in STUDIES if STUDIES[s]['data_kwargs'].get('continuous_action') or study_log_likelihood(s) is not None}
     return [s for s in ALL_STUDIES if s not in continuous] + [s for s in ALL_STUDIES if s in continuous]
 
 

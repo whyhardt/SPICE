@@ -27,7 +27,7 @@ saved with their config and losses in `runs/<study>/`:
 The two foucault2026 environments are separate studies (`foucault2026_changepoint`,
 `foucault2026_randomwalk`). Every GRU has a participant embedding (`--embedding_size`, a grid dimension; current
 grid: embedding {4, 8, 16} x hidden {8, 16, 32} x dropout {0.1, 0.5}, lr 0.01, constant lr, all studies). The
-benchmarks of bruckner2025, foucault2026 and weber2024 are fitted by maximum likelihood in the study runner, not here.
+benchmarks of bruckner2025 and foucault2026 are fitted by maximum likelihood in the study runner, not here; weber2024 (frame resolution) has no benchmark yet.
 
 Training (`training` in `weinhardt2026/utils/benchmarking_gru.py`, shared by GRU and benchmarks):
 Adam (PyTorch defaults besides lr) on the full training batch for 1000 epochs; lr ∈ {0.01, 0.001};

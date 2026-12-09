@@ -76,7 +76,8 @@ def update_log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> tor
     log_normal = -0.5 * ((update - predicted_update) / epsilon) ** 2 - torch.log(epsilon) - 0.5 * math.log(2 * math.pi)
     log_normal = torch.where(log_normal < LOG_PDF_UNDERFLOW, torch.full_like(log_normal, math.log(MIN_PROB)), log_normal)
     log_delta = torch.where(update == 0, math.log1p(-MIN_PROB), math.log(MIN_PROB))
-    return torch.logaddexp(log_delta + torch.log(perseveration), torch.log1p(-perseveration) + log_normal)
+    # logsumexp, not logaddexp: logaddexp's 2nd derivative can be NaN
+    return torch.logsumexp(torch.stack([log_delta + torch.log(perseveration), torch.log1p(-perseveration) + log_normal]), dim=0)
 
 
 update_mixture_nll = masked_nll(update_log_likelihood)

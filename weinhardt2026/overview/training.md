@@ -59,7 +59,6 @@ setup_module(
     include_state: bool = True,     # Include own state variable in SINDy library AND feed it back as an RNN input
     interaction_only: bool = False, # Only keep interaction terms (exclude pure polynomials like x^2)
     dt: float = 1.,                  # Physical time step this module's update represents
-    within_trial_timesteps: bool = False,  # Whether dynamics evolve over W (within-trial) rather than T (across-trial)
 )
 ```
 
@@ -67,7 +66,7 @@ Creates an `EnsembleRNNModule` and initializes SINDy coefficients + candidate li
 
 - `include_state=False` makes the module stateless: its own previous state is zeroed every step (not just at t=0), so it's purely a function of external inputs.
 - `dt` scales both the RNN residual update (`h = h + dt * n`) and the SINDy update/ridge-solve target (`(h_next - h_current) / dt`), so discovered coefficients are per-unit-time rates rather than per-step deltas. Use `dt < 1` for modules meant to represent continuous/physical time.
-- `within_trial_timesteps` tells Stage 2's SINDy refit which axis (`W` or `T`) this module's dynamics roll out along when "shooting" multi-step windows — set `True` for evidence-accumulation/DDM-style modules that evolve within a trial, `False` for the common case of one update per trial.
+- A module steps along the within-trial axis `W` whenever its inputs have `W > 1` rows. Which steps a module updates is set per call by `action_mask` (below), not per module: in a model with `W > 1` (e.g. weber2024's frame model: one trial per beam, its frames on `W`), a module that updates once per trial takes one row of inputs and an onset mask, and a within-trial module takes all rows and the valid-step mask `spice_signals.mask_valid_steps`.
 
 ### `call_module()` — Forward pass through a submodule (RNN or SINDy path)
 
@@ -75,7 +74,7 @@ Creates an `EnsembleRNNModule` and initializes SINDy coefficients + candidate li
 call_module(
     key_module: str,                          # Module to execute (in submodules_rnn or submodules_eq)
     key_state: Optional[str] = None,          # Memory state key to update (in self.state)
-    action_mask: torch.Tensor = None,         # Binary mask [W,E,B,I]: 1=update, 0=keep previous
+    action_mask: torch.Tensor = None,         # Binary mask [E,B,I] or [W or 1,E,B,I]: 1=update, 0=hold
     inputs: Union[Tensor, Tuple[Tensor]] = None,  # Control signals, each broadcastable to [W,E,B,I]
     participant_embedding: torch.Tensor = None,    # Learned embeddings [E,B,emb_dim]
     participant_index: torch.Tensor = None,        # Participant IDs [E,B] for SINDy coefficient indexing
@@ -86,6 +85,8 @@ call_module(
 ```
 
 Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. For `submodules_rnn` entries: runs the RNN branch when `not use_sindy or ridge_mode` (with the ridge-mode variant additionally solving SINDy coefficients directly against the RNN's prediction), and the SINDy branch (looping per within-trial timestep, calling `forward_sindy`) when `use_sindy`. For `submodules_eq` entries, calls the hard-coded equation on the last within-trial step only. Computes `sindy_loss_reg`/`sindy_loss_fit` whenever `fit_sindy and training and not use_sindy` (i.e. normal RNN training with SINDy fitting enabled). Clips output to `[-10, 10]`, applies `action_mask` (only masked items updated, unmasked retain previous state), and writes back into `self.state[key_state]` if provided.
+
+`action_mask` applies per within-trial step: where it is 0 the state holds its last value (the last updated step of this call, else the state before the call; `hold_unmasked`), so a `[W,E,B,I]` mask also covers within-trial padding and the state carried into the next trial is the last valid step's. A state updated on one step (`W = 1`) while it spans `W > 1` steps is broadcast over them. Held steps are left out of the Stage 1 SINDy loss, the ridge solves and the Stage 2 shooting loss. Outside RNN training (SINDy branch, ridge solve, frozen RNN; not while the RNN trains, whose dropout depends on the number of rows), a discovered module is computed only on the batch rows its mask updates (`active_rows`), so a once-per-trial module is not evaluated on Stage 2.1's one-step samples of later within-trial steps.
 
 **Other methods:**
 - `setup_embedding()` — Create participant/experiment embeddings (and, once more than one is registered, upgrade `embedding_fusion` to a learned layer)
@@ -195,7 +196,7 @@ PyTorch Dataset with auto-promotion (2D→3D→4D: unsqueezes a session dim, the
 
 **Other methods:** `normalize_column(index, range=None)` / `normalize_rewards(range=None)` — in-place min-max normalization of xs feature columns (auto-detects `(0,1)`, `(-1,0)`, or `(-1,1)` range from the column's sign).
 
-**`SpiceSignals`** — the plain container `init_forward_pass()` fills and hands to `forward()`: `participant_ids, experiment_ids, blocks, actions, feedback, trials, time_trial, additional_inputs, logits, sindy_loss_timesteps, mask_valid_trials`.
+**`SpiceSignals`** — the plain container `init_forward_pass()` fills and hands to `forward()`: `participant_ids, experiment_ids, blocks, actions, feedback, trials, time_trial, additional_inputs, logits, sindy_loss_timesteps, mask_valid_trials, mask_valid_steps` (`[T,W,E,B,1]`: the step holds data, read before padding is zeroed).
 
 ---
 
@@ -379,7 +380,7 @@ loss = loss + gate_penalty * model.gate_loss                              # L1 o
 
 Freezes RNN weights and refits SINDy coefficients via multi-step "shooting" rather than one-step-ahead fitting, on CPU. Two sub-stages:
 
-**Stage 2.1 — Sparsity discovery** (only if a pruning criterion is configured): resets all presence masks to fully active (respecting `sindy_coefficients_prior_mask`), re-initializes coefficients, then fits with genuine one-step (`K=1`) shooting — every within/across-trial transition is flattened into its own independent pseudo-session — combined with pruning and the L1 penalty. Starts from a closed-form ridge solve (`_ridge_solve_sindy`) when it produces a finite loss; falls back to random init + SGD otherwise.
+**Stage 2.1 — Sparsity discovery** (only if a pruning criterion is configured): resets all presence masks to fully active (respecting `sindy_coefficients_prior_mask`), re-initializes coefficients, then fits with genuine one-step (`K=1`) shooting — every within/across-trial transition is flattened into its own independent pseudo-session; validity is per (trial, within-trial step), and pseudo-sessions that are padding in every ensemble member are dropped — combined with pruning and the L1 penalty. Starts from a closed-form ridge solve (`_ridge_solve_sindy`) when it produces a finite loss; falls back to random init + SGD otherwise.
 
 **Stage 2.2 — Coefficient estimation**: freezes the sparsity pattern discovered in 2.1 (or the original pattern if 2.1 didn't run), re-initializes coefficients within that support, and fits via multi-step shooting with `K = sindy_shooting_steps` (default 100, clamped to the number of trials) — a window of `K` consecutive trials is rolled out autoregressively and the loss is the MSE against the RNN's own recorded state trajectory at each step, so this stage penalizes compounding error over the rollout, not just per-step error. Starts from a ridge solve (`sindy_ridge=True`) evaluated under the K-step rollout loss; falls back to SGD if ridge fails or produces a non-finite K-step loss (a ridge solve can be well-posed in isolation but unstable once rolled out — e.g. a self-coefficient that blows up over many steps).
 
@@ -499,6 +500,7 @@ When designing `BaseModel` subclasses for SPICE, the architecture determines how
 - **`SpiceEstimator` keeps the scikit-learn contract**: every `__init__` argument is stored under its own name (`get_params()` / `clone()` read them back), so don't name a method after an argument (`use_sindy` is the attribute, `set_use_sindy()` the setter)
 - **Hard masking logits with large negative values** can catastrophically inflate CE loss even when only a few targets are masked
 - **Overlapping action masks** in sequential `call_module` calls: second call overwrites first for shared items
+- **Within-trial padding** (`W > 1`, steps of unequal length): pass `spice_signals.mask_valid_steps[trial]` as the `action_mask` of within-trial modules, else padded steps advance the state and the carried-over state is the one after the padding
 - **Shape mismatches**: Ensure `xs` has shape `(batch, timesteps, features)` and `ys` has shape `(batch, timesteps, actions)`
 - **One-hot encoding**: Actions and rewards must be one-hot encoded, not integer indices (unless `continuous_action=True`)
 - **SINDy convergence**: If coefficients don't converge, adjust `sindy_weight` or increase epochs

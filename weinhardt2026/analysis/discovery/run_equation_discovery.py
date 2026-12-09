@@ -55,7 +55,7 @@ CRITERIA = {
         dict(criterion_col='age_group', criterion_type='discrete',
              criterion_map={1: 'children', 3: 'adults', 4: 'adults'}, comparisons=[('adults', 'children')]),
     ],
-    'weber2024': [dict(criterion_col='laser_caught')],
+    'weber2024': [dict(criterion_col='catch_rate')],
     'foucault2026_changepoint': [dict(criterion_col='trial_points')],
     'foucault2026_randomwalk': [dict(criterion_col='trial_points')],
 }

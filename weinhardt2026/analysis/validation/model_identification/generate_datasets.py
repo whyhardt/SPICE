@@ -7,8 +7,9 @@ For SPICE, the seeds are scored by their best ensemble member (highest training 
 dataset is simulated from that member's SPICE-EQ.
 
 The simulation replays the real experiment (all blocks and participants) with the study's generator
-(studies/<study>/simulation_<study>.py: load_dataset, generate). The continuous studies (bruckner2025, weber2024,
-foucault2026_<environment>) sample the responses from the likelihood their models are scored with.
+(studies/<study>/simulation_<study>.py: load_dataset, generate). The continuous studies (bruckner2025,
+foucault2026_<environment>) sample the responses from the likelihood their models are scored with. weber2024 (frame
+resolution) has no benchmark yet and is not part of the confusion matrix.
 
 Every dataset is a copy of the study's CSV with the simulated columns overwritten in raw units
 (SIMULATED_COLUMNS), so it is fit exactly like the real data (run.py with the study's data_kwargs and
@@ -24,11 +25,11 @@ Written to <out_dir>/ (default weinhardt2026/analysis/validation/model_identific
     selection.csv                training likelihood of every seed of both generators
 
 kolff2025's benchmark is a logistic regression fit in closed form: there is one fit (on the training fold)
-instead of seeds, and it is the generator. The benchmarks of bruckner2025, weber2024 and foucault2026 are fitted by
+instead of seeds, and it is the generator. The benchmarks of bruckner2025 and foucault2026 are fitted by
 maximum likelihood (no grid-search hyperparameters: benchmark_fit = 'mle').
 
 Usage (from the repository root):
-    python weinhardt2026/analysis/validation/model_identification/generate_datasets.py --studies dezfouli2019 weber2024
+    python weinhardt2026/analysis/validation/model_identification/generate_datasets.py --studies dezfouli2019 bruckner2025
 """
 
 import sys
@@ -50,7 +51,7 @@ import torch
 from spice import SpiceDataset, csv_to_dataset
 
 
-STUDIES = ('dezfouli2019', 'ganesh2024a', 'eckstein2026', 'bustamante2023', 'braun2018', 'bruckner2025', 'weber2024',
+STUDIES = ('dezfouli2019', 'ganesh2024a', 'eckstein2026', 'bustamante2023', 'braun2018', 'bruckner2025',
            'foucault2026_changepoint', 'foucault2026_randomwalk', 'kolff2025')
 GENERATORS = ('spice', 'benchmark')
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/validation/model_identification/data'
@@ -328,15 +329,6 @@ def bruckner2025_columns(study, df, rows, actions, features) -> dict[str, np.nda
     return {'b_t': actions[..., 0] * POSITION_SCALE, 'z_t': shifted(z_next, -1) * POSITION_SCALE}
 
 
-def weber2024_columns(study, df, rows, actions, features) -> dict[str, np.ndarray]:
-    """Shield angle (degrees, from sin/cos) and whether the laser was caught."""
-    from weinhardt2026.studies.weber2024.spice_weber2024 import AI
-    return {
-        'shieldRotation': np.degrees(np.arctan2(actions[..., 0], actions[..., 1])) % 360,
-        'laser_caught': features[..., AI['laser_caught']],
-    }
-
-
 def foucault2026_columns(study, df, rows, actions, features) -> dict[str, np.ndarray]:
     """Paddle location (degrees, from sin/cos); the width is not simulated (location-only models keep the
     participant's widths)."""
@@ -351,7 +343,6 @@ SIMULATED_COLUMNS = {
     'bustamante2023': discrete_columns,
     'braun2018': lambda *args: discrete_columns(*args, inputs=('difference', 'current', 'other')),
     'bruckner2025': bruckner2025_columns,
-    'weber2024': weber2024_columns,
     'foucault2026_changepoint': foucault2026_columns,
     'foucault2026_randomwalk': foucault2026_columns,
     'kolff2025': lambda *args: discrete_columns(*args, inputs=kolff2025_self_columns()),
@@ -365,7 +356,7 @@ def kolff2025_self_columns() -> tuple[str, ...]:
 
 
 # raw action column, where it is not the df_choice of the data kwargs
-ACTION_COLUMNS = {'bruckner2025': 'b_t', 'weber2024': 'shieldRotation', 'foucault2026_changepoint': 'betloc',
+ACTION_COLUMNS = {'bruckner2025': 'b_t', 'foucault2026_changepoint': 'betloc',
                   'foucault2026_randomwalk': 'betloc'}
 
 
@@ -435,7 +426,7 @@ def fit_config(study: str) -> dict:
         return config
     path_benchmark = final_checkpoints(study, 'benchmark')[0]
     tags = BENCHMARK_TAGS.search(os.path.basename(path_benchmark))
-    if tags is None:           # fitted by maximum likelihood (bruckner2025, weber2024, foucault2026): no training hyperparameters
+    if tags is None:           # fitted by maximum likelihood (bruckner2025, foucault2026): no training hyperparameters
         return config | dict(benchmark_fit='mle')
     tags = tags.groupdict()
     benchmark = dict(benchmark_lr=float(tags['lr']), benchmark_scheduler=int(tags['scheduler']), benchmark_epochs=1000, benchmark_init_std=0.5)

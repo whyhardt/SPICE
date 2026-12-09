@@ -39,6 +39,7 @@ from weinhardt2026.utils.final_models import KINDS, final_checkpoints, load_gru
 from weinhardt2026.utils.study_models import best_member
 from weinhardt2026.utils.studies import (
     ALL_STUDIES, GROUP_STUDIES, STUDIES, load_spice, session_nll, load_study, n_benchmark_parameters, predict,
+    study_log_likelihood,
 )
 
 
@@ -124,8 +125,8 @@ def group_sums(values, dataset):
 
 
 def score_kind(study, dataset):
-    """'discrete' or 'likelihood' (continuous with the study's own likelihood)."""
-    return 'likelihood' if dataset.continuous_action else 'discrete'
+    """'discrete' or 'likelihood' (scored by the study's own likelihood: the continuous studies and weber2024's frames)."""
+    return 'likelihood' if dataset.continuous_action or study_log_likelihood(study) is not None else 'discrete'
 
 
 def prediction_score(outputs, dataset, study, kind):

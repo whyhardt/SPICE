@@ -6,7 +6,7 @@ configuration stored for the dataset in <data_dir>/generators.csv (split, final 
     --fitter benchmark  benchmark_grid_search.fit_one on the study's setup loaded from the simulated CSV:
                         random start around the default parameters (N(0, init_std)), lr scheduler
                         stepping on the test loss; kolff2025: the closed-form logistic regression on the
-                        training fold (identical for every seed, so one seed suffices); bruckner2025, weber2024,
+                        training fold (identical for every seed, so one seed suffices); bruckner2025,
                         foucault2026_<environment>: maximum likelihood as by the authors (the setup's
                         fit_benchmark; the seed draws the random starts)
 

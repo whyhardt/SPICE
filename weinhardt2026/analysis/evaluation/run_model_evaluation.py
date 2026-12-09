@@ -5,15 +5,15 @@ Studies are scored by one of two kinds (column 'kind'):
   - discrete:   choices, scored by the categorical likelihood
   - likelihood: continuous responses scored by the study's own likelihood (bruckner2025: the authors' update mixture,
                 spice_bruckner2025.update_log_likelihood; foucault2026_<environment>: the paper's location likelihood,
-                spice_foucault2026.location_log_likelihood; weber2024: the same with the shield's speed limit,
-                spice_weber2024.log_likelihood)
+                spice_foucault2026.location_log_likelihood; weber2024: the next move [-1, stay, +1] of every frame,
+                spice_weber2024.log_likelihood, summed over the frames of a beam)
 Within a row, the columns of one kind share the y-axis span (so equal differences look equal). The posterior
 predictive checks of the likelihood studies are scored like the discrete studies' (nRMSE of summary statistics) and
 share their span.
 
 Models per study, every seed of the final models in ``studies/<study>/params/``
 (see ``weinhardt2026/utils/final_models.py``; bars = mean over seeds, dots = single seeds):
-  - Benchmark: the study's hand-crafted cognitive model
+  - Benchmark: the study's hand-crafted cognitive model (weber2024 at frame resolution: none yet)
   - GRU:       a GRU without participant embedding (bruckner2025, foucault2026: with one of size 8; hidden size read
                from the checkpoint)
   - SPICE-RNN / SPICE-EQ: the study's SPICE grid-search checkpoints; per seed the ensemble member with the
@@ -26,7 +26,7 @@ SPICE checkpoints were trained on.
 Metrics:
   - Held-out prediction (test blocks):
       discrete   → average trial likelihood exp(-NLL / n_trials)
-      likelihood → log likelihood per trial (bruckner2025, weber2024, foucault2026)
+      likelihood → log likelihood per trial (bruckner2025, foucault2026; weber2024: per beam)
   - Posterior predictive check (all blocks; computed and saved per study by
     ``weinhardt2026/analysis/evaluation/run_posterior_predictive.py``, read here per seed):
       nRMSE of the summary statistics across participants (mean over panels)
@@ -69,7 +69,7 @@ from weinhardt2026.utils.final_models import checkpoint_seed, final_checkpoints,
 from weinhardt2026.utils.study_models import best_member
 from weinhardt2026.utils.studies import (
     ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, discrete_session_nll, load_spice, load_study,
-    session_nll,
+    session_nll, study_log_likelihood,
     n_benchmark_parameters, predict, results_path,
 )
 
@@ -84,8 +84,9 @@ def study_evaluation_path(study):
 # ── Metrics ─────────────────────────────────────────────────────────
 
 def score_kind(study, dataset):
-    """'discrete' or 'likelihood' (continuous with the study's own likelihood)."""
-    return 'likelihood' if dataset.continuous_action else 'discrete'
+    """'discrete' or 'likelihood' (scored by the study's own likelihood: the continuous studies, and weber2024's
+    frames, whose log likelihood per trial is summed over a beam's frames)."""
+    return 'likelihood' if dataset.continuous_action or study_log_likelihood(study) is not None else 'discrete'
 
 
 def evaluate_likelihood(outputs_train, outputs_test, dataset_train, dataset_test, k_per_group, study, kind):
@@ -117,7 +118,8 @@ def evaluate_study(study):
 
     rows = []
 
-    for path in final_checkpoints(study, 'benchmark'):
+    benchmark_paths = [] if config['benchmark'] is None else final_checkpoints(study, 'benchmark')   # None: no benchmark
+    for path in benchmark_paths:
         benchmark = config['benchmark'](path, n_participants, n_actions)
         k_benchmark = n_benchmark_parameters(benchmark, n_participants)
         metrics = evaluate(predict(benchmark, dataset_train), predict(benchmark, dataset_test),

@@ -1,0 +1,441 @@
+"""weber2024 (frame resolution): autonomous rollouts of a frame model and behavioral statistics of real vs simulated
+frames (a realism check of the frame models; spice_weber2024.py for the conventions).
+
+Rollout (`rollout`): every session is replayed frame by frame with the real beams as the environment (positions, onsets
+and durations; the task's beam schedule does not depend on the shield). The model starts from the session's real first
+shield and key state and then plays on its own: each frame it samples the next move from its logits, the shield moves
+by -1, 0 or +1 degree, and a beam counts as caught if it lands within 10 degrees of the simulated shield at its onset.
+
+Statistics (`frame_table`, `statistics`), per session and pooled:
+    moving              fraction of frames with a move (the move out of the frame)
+    start_rt            frames from a beam's onset to the start of a press, for beams that begin at rest
+    p_start             fraction of beams beginning at rest in which a press starts before the next beam
+    press_duration      frames of an uninterrupted press (same direction)
+    presses_per_beam    press starts per beam
+    toward_beam         fraction of press starts heading toward the current beam
+    catch_rate          beams within 10 degrees of the shield at their onset
+    mean_error          |shield - hidden mean| at the onsets (degrees)
+    move_by_error       P(the shield moves within the beam) by the observed error |wrap(x_t - s_t)| (binned)
+    update_by_error     mean of (shield at the next onset - shield at the onset) / the observed error (clipped to
+                        [-1, 2]; errors above 1 degree), by the observed error
+
+Simulation interface for the paper analyses (utils/study_models.py; run_posterior_predictive.py): `load_dataset`,
+`load_models` (the registered final models) and `generate` (one rollout of every session in the dataset's layout).
+
+Models: the GRU (params/gru_weber2024_lr0.01_sc0_es8_hs32_do0.1_rs<seed>.pkl) and, with --spice, SPICE-RNN and SPICE-EQ of the
+checkpoint's best member (highest SPICE-EQ training log likelihood), run frame by frame.
+
+Usage (from the SPICE root): python weinhardt2026/studies/weber2024/simulation_weber2024.py [--seed 0]
+    [--data <frame csv>] [--test_blocks 3,5,9,12] [--spice <checkpoint>] [--results <folder>]
+    Writes <folder>/rollout.csv and rollout.pdf/.png (default results/rollout/).
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+
+from spice import SpiceDataset
+from spice.utils.convert_dataset import split_data_along_blockdim
+from spice.utils.plotting import MODEL_COLORS
+from weinhardt2026.studies.weber2024 import spice_weber2024 as spice_module
+from weinhardt2026.studies.weber2024.benchmarking_weber2024 import (
+    PATH_DATA, TEST_BLOCKS, FrameGRU, compact_order, get_dataset, load_dataset as load_frame_dataset,
+)
+from weinhardt2026.studies.weber2024.spice_weber2024 import AI, N_ACTIONS, STAY, next_step_targets
+from weinhardt2026.utils.studies import DEVICE, load_spice
+from weinhardt2026.utils.study_models import load_registered_models
+
+CATCH_HALF_WIDTH = 10.
+ERROR_BINS = np.array([0., 10., 20., 30., 45., 60., 90., 180.])
+PARAMS_DIR = 'weinhardt2026/studies/weber2024/params'
+RESULTS_DIR = 'weinhardt2026/studies/weber2024/results/rollout'
+REAL_COLOR = 'black'
+
+
+def wrap(angle):
+    return (angle + 180.) % 360. - 180.
+
+
+# -------------------------------------------------------------------------------------------
+# ROLLOUT
+# -------------------------------------------------------------------------------------------
+
+class SpiceMember:
+    """One ensemble member of a SPICE estimator with the GRU's rollout interface: (B, 1, 1, F) frame -> logits (B, 1, 1, A).
+    Each frame is passed as its own trial with one within-trial step; the state carries over, so this equals running
+    the beam's frames as one trial."""
+
+    def __init__(self, estimator, member: int, use_sindy: bool):
+        self.model, self.member, self.use_sindy = estimator.model, member, use_sindy
+
+    def to(self, device):
+        return self
+
+    def __call__(self, frame: torch.Tensor, state=None):
+        self.model.eval(use_sindy=self.use_sindy)        # the members of one estimator share its model
+        logits, state = self.model(frame.to(self.model.device), state)
+        self.belief = state['belief'][-1, self.member, :, 0]      # the aim of the frame's logits, (B,)
+        return logits[self.member], state
+
+
+def compact_sessions(xs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(B, T, W, F) -> every session's valid frames in order, (B, L, F), and their count, (B,)."""
+    B, T, W, F = xs.shape
+    flat = xs.reshape(B, T * W, F)
+    valid = ~torch.isnan(flat[..., :N_ACTIONS]).any(dim=-1)
+    order = compact_order(valid)[:, :int(valid.sum(dim=1).max())]
+    return flat.gather(1, order.unsqueeze(-1).expand(-1, -1, F)), valid.sum(dim=1)
+
+
+def expand_sessions(frames: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
+    """Inverse of compact_sessions: compacted frames (B, L, F) back into the (B, T, W, F) layout of `xs`."""
+    B, T, W, F = xs.shape
+    flat = xs.reshape(B, T * W, F)
+    valid = ~torch.isnan(flat[..., :N_ACTIONS]).any(dim=-1)
+    order = compact_order(valid)[:, :frames.shape[1]]
+    return flat.clone().scatter_(1, order.unsqueeze(-1).expand(-1, -1, F), frames).reshape(B, T, W, F)
+
+
+@torch.no_grad()
+def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu')) -> tuple[torch.Tensor, torch.Tensor]:
+    """Autonomous frame-by-frame rollout; returns the real frames (B, L, F) with the simulated key states (actions),
+    shield and laser_caught in place of the real ones (NaN beyond each session's length), and the model's belief per
+    frame (B, L; SPICE only, else None)."""
+    generator = torch.Generator(device=device).manual_seed(seed)
+    frames, lengths = compact_sessions(xs)
+    frames, lengths = frames.to(device), lengths.to(device)
+    B, L, F = frames.shape
+    simulated = frames.clone()
+
+    shield = frames[:, 0, AI['shield']].clone()
+    move = frames[:, 0, :N_ACTIONS].argmax(dim=-1)
+    caught = frames[:, 0, AI['laser_caught']].clone()
+    state = None
+    beliefs = torch.full((B, L), float('nan'), device=device) if isinstance(model, SpiceMember) else None
+    for step in range(L):
+        row = frames[:, step].nan_to_num(0.).clone()
+        laser = row[:, AI['laser']]
+        onset = row[:, AI['frame']] == 0
+        caught = torch.where(onset, (wrap(laser - shield).abs() <= CATCH_HALF_WIDTH).float(), caught)
+        row[:, :N_ACTIONS] = torch.nn.functional.one_hot(move, N_ACTIONS).float()
+        row[:, AI['shield']] = shield
+        row[:, AI['laser_caught']] = caught
+        simulated[:, step, :N_ACTIONS + len(AI)] = row[:, :N_ACTIONS + len(AI)]
+
+        logits, state = model(row[:, None, None], state)
+        if logits.dim() == 5:                   # utils.study_models.EnsembleMember: (1, B, 1, 1, A)
+            logits = logits[0]
+        if beliefs is not None:
+            beliefs[:, step] = model.belief
+        move = torch.multinomial(torch.softmax(logits[:, 0, 0], dim=-1), 1, generator=generator)[:, 0]
+        shield = (shield + (move - STAY).float()) % 360.
+
+    beyond = torch.arange(L, device=device)[None] >= lengths[:, None]
+    simulated[beyond] = float('nan')
+    if beliefs is not None:
+        beliefs[beyond] = float('nan')
+        beliefs = beliefs.cpu()
+    return simulated.cpu(), beliefs
+
+
+# -------------------------------------------------------------------------------------------
+# SIMULATION INTERFACE (utils/study_models.py: analysis/evaluation/run_posterior_predictive.py)
+# -------------------------------------------------------------------------------------------
+
+def load_dataset() -> SpiceDataset:
+    """All blocks, as run.py builds them (the cached frame dataset of benchmarking_weber2024)."""
+    return load_frame_dataset()
+
+
+def load_models(dataset: SpiceDataset) -> dict:
+    return load_registered_models('weber2024', dataset)
+
+
+def generate(model, dataset: SpiceDataset) -> SpiceDataset:
+    """One autonomous rollout of every session (`rollout`; its seed drawn from torch's global generator), in the
+    dataset's (B, T, W, F) layout with next-frame targets."""
+    if isinstance(model, torch.nn.Module):
+        model.to(DEVICE)
+    device = model.device if hasattr(model, 'device') and not isinstance(model, torch.nn.Module) else DEVICE
+    seed = int(torch.randint(2 ** 31 - 1, (1,)).item())
+    simulated, _ = rollout(model, dataset.xs, seed=seed, device=device)
+    xs = expand_sessions(simulated, dataset.xs)
+    return SpiceDataset(xs, next_step_targets(xs, N_ACTIONS), n_reward_features=0)
+
+
+# -------------------------------------------------------------------------------------------
+# STATISTICS
+# -------------------------------------------------------------------------------------------
+
+def frame_table(frames: torch.Tensor, beliefs: torch.Tensor = None) -> pd.DataFrame:
+    """(B, L, F) compacted frames -> one row per frame with the move out of the frame ('move_out', -1/0/+1; NaN on a
+    session's last frame), the beam number within the session and the model's belief (B, L; NaN if not given)."""
+    tables = []
+    for session, session_frames in enumerate(frames.numpy()):
+        valid = ~np.isnan(session_frames[:, 0])
+        session_frames = session_frames[valid]
+        move_in = session_frames[:, :N_ACTIONS].argmax(axis=1) - STAY
+        table = pd.DataFrame({
+            'session': session,
+            'participant': session_frames[:, -1],
+            'frame': session_frames[:, AI['frame']],
+            'shield': session_frames[:, AI['shield']],
+            'laser': session_frames[:, AI['laser']],
+            'true_mean': session_frames[:, AI['trueMean']],
+            'move_in': move_in,
+            'move_out': np.r_[move_in[1:], np.nan],
+            'belief': beliefs[session].numpy()[valid] if beliefs is not None else np.nan,
+        })
+        table['beam'] = (table['frame'] == 0).cumsum() - 1
+        tables.append(table)
+    return pd.concat(tables, ignore_index=True)
+
+
+def press_starts(table: pd.DataFrame) -> pd.Series:
+    """A press starts on a frame whose move out is nonzero and differs from the move into it."""
+    return (table['move_out'] != 0) & table['move_out'].notna() & (table['move_out'] != table['move_in'])
+
+
+def statistics(table: pd.DataFrame) -> tuple[dict, dict]:
+    """Scalar statistics and distributions/curves (`dict` of name -> pd.Series indexed by bin)."""
+    table = table[table['beam'] >= 0]
+    starts = press_starts(table)
+    onsets = table[table['frame'] == 0]
+    by_beam = table.groupby(['session', 'beam'])
+
+    # beams beginning at rest: the first press start and its frame
+    at_rest = onsets.set_index(['session', 'beam'])['move_in'] == 0
+    first_start = table[starts].groupby(['session', 'beam'])['frame'].min()
+    first_start = first_start.reindex(at_rest.index)[at_rest]
+
+    # uninterrupted presses: runs of equal nonzero moves out
+    moves = table['move_out'].fillna(0).to_numpy()
+    sessions = table['session'].to_numpy()
+    run_id = np.cumsum(np.r_[True, (moves[1:] != moves[:-1]) | (sessions[1:] != sessions[:-1])])
+    runs = pd.Series(moves).groupby(run_id).agg(['first', 'size'])
+    durations = runs.loc[runs['first'] != 0, 'size']
+
+    direction_to_beam = np.sign(wrap(table['laser'] - table['shield']))
+    toward = (np.sign(table.loc[starts, 'move_out']) == direction_to_beam[starts]).mean()
+
+    # per beam: observed error at the onset, whether the shield moved, the update until the next onset
+    beams = onsets.set_index(['session', 'beam'])[['shield', 'laser', 'true_mean']].copy()
+    beams['error'] = wrap(beams['laser'] - beams['shield'])
+    beams['moved'] = by_beam['move_out'].apply(lambda m: (m.fillna(0) != 0).any())
+    beams['next_shield'] = beams.groupby(level='session')['shield'].shift(-1)
+    beams['update'] = wrap(beams['next_shield'] - beams['shield'])
+    beams = beams.dropna(subset=['next_shield'])
+    error_bin = pd.cut(beams['error'].abs(), ERROR_BINS, include_lowest=True)
+    large = beams['error'].abs() > 1.
+    update_rate = (beams['update'] / beams['error']).where(large).clip(-1., 2.)
+
+    scalars = {
+        'moving': (table['move_out'].dropna() != 0).mean(),
+        'p_start': first_start.notna().mean(),
+        'start_rt_median': first_start.median(),
+        'press_duration_median': durations.median(),
+        'presses_per_beam': starts.groupby([table['session'], table['beam']]).sum().mean(),
+        'toward_beam': toward,
+        'catch_rate': (beams['error'].abs() <= CATCH_HALF_WIDTH).mean(),
+        'mean_error': wrap(beams['shield'] - beams['true_mean']).abs().mean(),
+    }
+    curves = {
+        'start_rt': first_start.dropna().value_counts(normalize=True).sort_index(),
+        'press_duration': durations.value_counts(normalize=True).sort_index(),
+        'move_by_error': beams.groupby(error_bin, observed=False)['moved'].mean(),
+        'update_by_error': update_rate.groupby(error_bin, observed=False).mean(),
+    }
+    return scalars, curves
+
+
+# -------------------------------------------------------------------------------------------
+# OUTPUT
+# -------------------------------------------------------------------------------------------
+
+def results_frame(results: dict) -> pd.DataFrame:
+    """results[split][source] = (scalars, curves) -> long table (statistic, bin, split, source, value)."""
+    rows = []
+    for split, sources in results.items():
+        for source, (scalars, curves) in sources.items():
+            rows += [dict(statistic=name, bin='', split=split, source=source, value=value) for name, value in scalars.items()]
+            for name, curve in curves.items():
+                rows += [dict(statistic=name, bin=str(index), split=split, source=source, value=value)
+                         for index, value in curve.items()]
+    return pd.DataFrame(rows)
+
+
+def plot(results: dict, tables: dict, path: str, sources: dict, title: str):
+    """Real vs simulated: distributions, curves and scalar statistics on the test blocks, an example block from the
+    training blocks (tables).
+    sources: name -> colour, 'data' first."""
+    figure = plt.figure(figsize=(16, 15))
+    grid = figure.add_gridspec(3, 3, height_ratios=(1, 1, 1.1))
+    axes = np.array([[figure.add_subplot(grid[row, column]) for column in range(3)] for row in range(2)])
+    curves = {source: results['test'][source][1] for source in sources}
+
+    for axis, name, panel_title, xlabel, limit in (
+            (axes[0, 0], 'start_rt', 'Press start after onset (beams at rest)', 'frames since onset', 60),
+            (axes[0, 1], 'press_duration', 'Press duration', 'frames', 90)):
+        for source, color in sources.items():
+            curve = curves[source][name]
+            curve = curve[curve.index <= limit]
+            axis.plot(curve.index, curve.values, color=color, label=source, lw=1.5)
+        axis.set(title=panel_title, xlabel=xlabel, ylabel='fraction')
+        axis.legend(frameon=False)
+
+    centers = (ERROR_BINS[:-1] + ERROR_BINS[1:]) / 2
+    for axis, name, panel_title, ylabel in ((axes[0, 2], 'move_by_error', 'Moves within the beam', 'P(move)'),
+                                            (axes[1, 0], 'update_by_error', 'Update until the next beam', 'mean update / error')):
+        for source, color in sources.items():
+            axis.plot(centers, curves[source][name].values, 'o-', color=color, label=source)
+        axis.set(title=panel_title, xlabel='observed error |x_t - s_t| (degrees)', ylabel=ylabel)
+        axis.legend(frameon=False)
+
+    # scalar statistics: every model relative to the data
+    axis = axes[1, 1]
+    names = list(results['test']['data'][0])
+    real = np.array([results['test']['data'][0][name] for name in names])
+    models = [source for source in sources if source != 'data']
+    height = 0.8 / len(models)
+    for index_model, source in enumerate(models):
+        simulated = np.array([results['test'][source][0][name] for name in names])
+        axis.barh(np.arange(len(names)) - 0.4 + height * (index_model + 0.5), simulated / real, height=height,
+                  color=sources[source], label=source)
+    for index, value_real in enumerate(real):
+        axis.text(0.02, index, f'data {value_real:.3g}', va='center', fontsize=7, transform=axis.get_yaxis_transform())
+    axis.axvline(1., color=REAL_COLOR, lw=1)
+    axis.set(yticks=np.arange(len(names)), yticklabels=names, xlabel='model / data', title='Summary statistics')
+    axis.invert_yaxis()
+    axis.legend(frameon=False, fontsize=7, loc='lower right')
+
+    # example: the first training session's first 1200 frames (tables: the training split)
+    axis = axes[1, 2]
+    for source, color in sources.items():
+        session = tables[source][tables[source]['session'] == 0].iloc[:1200]
+        shield = session['shield'].to_numpy().copy()
+        shield[np.r_[False, np.abs(np.diff(shield)) > 180.]] = np.nan          # break the line where it wraps
+        axis.plot(np.arange(len(session)) / 20., shield, color=color, lw=1.2, label=f'shield ({source})')
+        if session['belief'].notna().any():
+            belief = session['belief'].to_numpy().copy()
+            belief[np.r_[False, np.abs(np.diff(belief)) > 180.]] = np.nan
+            axis.plot(np.arange(len(session)) / 20., belief, color=color, lw=1., ls='--', label=f'belief ({source})')
+    session = tables['data'][tables['data']['session'] == 0].iloc[:1200]
+    onsets = session['frame'] == 0
+    axis.scatter(np.flatnonzero(onsets) / 20., session.loc[onsets, 'laser'], s=6, color='0.5', label='beam')
+    axis.plot(np.arange(len(session)) / 20., session['true_mean'], color='0.5', lw=0.8, ls=':', label='hidden mean')
+    axis.set(title='Example block (training, session 0)', xlabel='seconds', ylabel='degrees')
+    axis.legend(frameon=False, fontsize=7)
+
+    # key presses of the same example window, one subplot per source: the move into each frame (-1, 0, +1), grey lines
+    # at the beam onsets, ticks at the lower edge for the beams caught (within CATCH_HALF_WIDTH of the shield at the onset)
+    rows = grid[2, :].subgridspec(len(sources), 1, hspace=0.15)
+    for index_source, (source, color) in enumerate(sources.items()):
+        axis = figure.add_subplot(rows[index_source])
+        session = tables[source][tables[source]['session'] == 0].iloc[:1200]
+        seconds = np.arange(len(session)) / 20.
+        onsets = (session['frame'] == 0).to_numpy()
+        caught = onsets & (wrap(session['laser'] - session['shield']).abs() <= CATCH_HALF_WIDTH).to_numpy()
+        for onset in seconds[onsets]:
+            axis.axvline(onset, color='0.9', lw=0.5, zorder=0)
+        axis.step(seconds, session['move_in'].to_numpy(), where='post', color=color, lw=1.)
+        axis.scatter(seconds[caught], np.full(caught.sum(), -1.45), marker='|', s=40, color=color, clip_on=False)
+        axis.set(ylim=(-1.5, 1.2), yticks=[-1, 0, 1], xlim=(0, len(session) / 20.))
+        # the shield (dotted) and, for SPICE, the belief (dashed) on a right-hand degree axis
+        axis_degrees = axis.twinx()
+        for column, style in (('shield', ':'), ('belief', '--')):
+            if session[column].notna().any():
+                position = session[column].to_numpy().copy()
+                position[np.r_[False, np.abs(np.diff(position)) > 180.]] = np.nan
+                axis_degrees.plot(seconds, position, color=color, lw=0.9, ls=style)
+        axis_degrees.set_ylabel('degrees', fontsize=8)
+        axis_degrees.tick_params(labelsize=7)
+        axis.set_ylabel(source, rotation=0, ha='right', va='center')
+        if index_source == 0:
+            axis.set_title('Key presses in the example block (move -1 / 0 / +1 per frame; grey lines: beam onsets; '
+                           'ticks: beams caught;\n'
+                           'right axis: shield dotted, SPICE belief dashed)')
+        if index_source < len(sources) - 1:
+            axis.tick_params(labelbottom=False)
+        else:
+            axis.set_xlabel('seconds')
+
+    figure.suptitle(title)
+    figure.tight_layout()
+    for extension in ('pdf', 'png'):
+        figure.savefig(f'{path}.{extension}', dpi=150)
+    plt.close(figure)
+
+
+def rollout_models(seed: int, hidden_size: int, path_spice: str, dataset_train, device, rnn_only: bool = False) -> dict:
+    """name -> rollout model: the GRU and, given a checkpoint, SPICE-RNN and SPICE-EQ of its best member (highest
+    SPICE-EQ training log likelihood per frame); rnn_only (a stage-1 checkpoint): SPICE-RNN alone, its best member by
+    the SPICE-RNN training log likelihood."""
+    n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
+    gru = FrameGRU(n_participants=n_participants, hidden_size=hidden_size)
+    gru.load_state_dict(torch.load(f'{PARAMS_DIR}/gru_weber2024_lr0.01_sc0_es8_hs{hidden_size}_do0.1_rs{seed}.pkl', map_location='cpu'))
+    models = {'GRU': gru.to(device).eval()}
+    if path_spice is not None:
+        estimator = load_spice(path_spice, spice_module, dataset_train)
+        member = best_member(estimator, dataset_train, use_sindy=not rnn_only)
+        models['SPICE-RNN'] = SpiceMember(estimator, member, use_sindy=False)
+        if not rnn_only:
+            models['SPICE-EQ'] = SpiceMember(estimator, member, use_sindy=True)
+    return models
+
+
+@torch.no_grad()
+def best_member(estimator, dataset, use_sindy: bool = True) -> int:
+    estimator.model.eval(use_sindy=use_sindy)
+    estimator.model.init_state(batch_size=dataset.xs.shape[0])
+    prediction, _ = estimator.model(dataset.xs.to(estimator.model.device))
+    scores = spice_module.log_likelihood(prediction.cpu(), dataset.ys.unsqueeze(0))     # (E, B, T, W)
+    return int(np.argmax([member[~torch.isnan(member)].mean().item() for member in scores]))
+
+
+def main(seed: int, hidden_size: int, path_data: str, test_blocks: tuple, path_spice: str, results_dir: str,
+         rnn_only: bool = False):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if path_data == PATH_DATA:
+        dataset_train, dataset_test = get_dataset(test_blocks)
+    else:
+        dataset_train, dataset_test = split_data_along_blockdim(load_frame_dataset(path_data, path_cache=None), list(test_blocks))
+    models = rollout_models(seed, hidden_size, path_spice, dataset_train, device, rnn_only)
+
+    results, example_tables = {}, {}
+    for split, dataset in (('test', dataset_test), ('train', dataset_train)):
+        tables = {'data': frame_table(compact_sessions(dataset.xs)[0])}
+        for name, model in models.items():
+            tables[name] = frame_table(*rollout(model, dataset.xs, seed=seed, device=device))
+        results[split] = {source: statistics(table) for source, table in tables.items()}
+        if split == 'train':
+            example_tables = tables
+
+    os.makedirs(results_dir, exist_ok=True)
+    frame = results_frame(results)
+    frame.to_csv(os.path.join(results_dir, 'rollout.csv'), index=False)
+    sources = {'data': REAL_COLOR, **{name: MODEL_COLORS[name] for name in models}}
+    plot(results, example_tables, os.path.join(results_dir, 'rollout'), sources,
+         f'weber2024: autonomous rollouts vs data (test blocks {", ".join(map(str, test_blocks))}; {os.path.basename(path_data)})')
+    print(frame[frame['bin'] == ''].pivot_table(index=['statistic'], columns=['split', 'source'], values='value').round(3))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--hidden_size', type=int, default=32)
+    parser.add_argument('--data', default=PATH_DATA, help='frame CSV (e.g. data/weber2024_proto.csv)')
+    parser.add_argument('--test_blocks', default=','.join(map(str, TEST_BLOCKS)))
+    parser.add_argument('--spice', default=None, help='SPICE checkpoint to roll out next to the GRU')
+    parser.add_argument('--results', default=RESULTS_DIR, help='output folder')
+    parser.add_argument('--rnn_only', action='store_true', help='stage-1 SPICE checkpoint: roll out SPICE-RNN only')
+    args = parser.parse_args()
+    main(args.seed, args.hidden_size, args.data, tuple(int(block) for block in args.test_blocks.split(',')),
+         args.spice, args.results, args.rnn_only)

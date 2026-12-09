@@ -7,7 +7,7 @@ reported at the end and does not stop the others.
 
 Usage (from the repository root):
     python weinhardt2026/analysis/validation/model_identification/fit_benchmarks.py
-    python weinhardt2026/analysis/validation/model_identification/fit_benchmarks.py --studies dezfouli2019 weber2024 --seeds 10 11
+    python weinhardt2026/analysis/validation/model_identification/fit_benchmarks.py --studies dezfouli2019 bruckner2025 --seeds 10 11
 """
 
 import sys

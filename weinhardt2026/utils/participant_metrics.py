@@ -8,7 +8,8 @@ or, with a block column, its sum per block averaged over blocks:
                   window (round_duration, 240 s), so a round's total reward / its duration is the time-based reward
                   rate (time spent travelling and missed responses lower it); each row holds reward / duration
     bruckner2025: 'trial_reward' = the coin value r_t if the bag was caught, else 0
-    weber2024:    'laser_caught' (a caught beam is the task's reward)
+    weber2024:    'catch_rate' — the fraction of beams caught (a caught beam is the task's reward; one row per frame,
+                  so the rate is computed on the beams' onset frames)
     foucault2026_<environment>: 'trial_points' — the task's points: +10 for a beam caught by the narrow paddle, +5 by
                   the wide one, -10 for a miss (caught: the beam within half the paddle's width)
     braun2018:    'points_per_second' — points per second of response time, per block, averaged over blocks. A block
@@ -39,7 +40,7 @@ REWARD_COLUMNS = {
     'bustamante2023': ('reward_per_second', 'subject_id', 'overall_round'),
     'braun2018': ('points_per_second', 'subject', 'block'),
     'bruckner2025': ('trial_reward', 'participant', None),
-    'weber2024': ('laser_caught', 'participant', None),
+    'weber2024': ('catch_rate', 'participant', None),
     'foucault2026_changepoint': ('trial_points', 'participant', None),
     'foucault2026_randomwalk': ('trial_points', 'participant', None),
 }
@@ -60,6 +61,9 @@ def study_data(study: str) -> pd.DataFrame:
         df['rt_switch_cost'] = df['subject'].map(switch_cost)
     if study == 'bustamante2023':
         df['reward_per_second'] = df['reward'] / (df['round_duration'] / 1000)
+    if study == 'weber2024':        # frame resolution: the catches of the beams (their onset frames), per participant
+        onsets = df['frame'] == 0
+        df['catch_rate'] = df['participant'].map(df.loc[onsets, 'laser_caught'].groupby(df.loc[onsets, 'participant']).mean())
     if study.startswith('foucault2026'):
         distance = ((df['obs'] - df['betloc'] + 180) % 360 - 180).abs()
         caught = distance <= df['betwid'] / 2

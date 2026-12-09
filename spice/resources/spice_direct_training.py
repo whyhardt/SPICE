@@ -493,6 +493,7 @@ def fit_spice_direct(
     """
     torch.manual_seed(seed)
     device = model.device
+    print(f"CUDA available: {torch.cuda.is_available()}; training on {device}")
 
     xs_train, ys_train = bootstrap_within_participant(
         dataset_train.xs, dataset_train.ys, model.ensemble_size, seed=seed,

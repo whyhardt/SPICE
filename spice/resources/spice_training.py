@@ -629,7 +629,7 @@ def _vectorize_state_sequential(
 def _flatten_state_trajectories_onestep(
     xs_train: torch.Tensor,
     state_trajectories: dict,
-    nan_mask: torch.Tensor,
+    n_actions: int,
 ) -> tuple:
     """
     Flatten (W, T) state trajectories into independent one-step (T'=1, W'=1)
@@ -643,17 +643,21 @@ def _flatten_state_trajectories_onestep(
     pseudo-session's teacher-forced h_current is used as-is instead of being
     overwritten by the model's own default initial value.
 
+    Validity is per (trial, within-trial step): within-trial padding is not a
+    valid transition, and pseudo-sessions that are padding in every ensemble
+    member are dropped.
+
     Args:
         xs_train: 5D tensor (E, B, T, W, F)
         state_trajectories: Dict[state_key -> (W, E, B, T+1, I)] from
             _vectorize_state_sequential
-        nan_mask: (E, B, T) boolean validity mask
+        n_actions: number of action columns (NaN there marks padding)
 
     Returns:
         Tuple of (xs_flat, state_trajectories_flat, nan_mask_flat, B_flat):
-        - xs_flat: (E, B*T*W, 1, 1, F)
-        - state_trajectories_flat: Dict[state_key -> (1, E, B*T*W, 2, I)]
-        - nan_mask_flat: (E, B*T*W, 1)
+        - xs_flat: (E, B_flat, 1, 1, F)
+        - state_trajectories_flat: Dict[state_key -> (1, E, B_flat, 2, I)]
+        - nan_mask_flat: (E, B_flat, 1)
         - B_flat: number of flattened pseudo-sessions
     """
     E, B, T, W, F = xs_train.shape
@@ -670,9 +674,13 @@ def _flatten_state_trajectories_onestep(
         h_next_flat = h_next.permute(1, 2, 3, 0, 4).reshape(E, B * T * W, I)
         state_trajectories_flat[s] = torch.stack((h_current_flat, h_next_flat), dim=2).unsqueeze(0)  # (1, E, B*T*W, 2, I)
 
-    nan_mask_flat = nan_mask.unsqueeze(-1).expand(-1, -1, -1, W).reshape(E, B * T * W).unsqueeze(-1)  # (E, B*T*W, 1)
+    nan_mask_flat = ~torch.isnan(xs_train[..., :n_actions].sum(dim=-1)).reshape(E, B * T * W)  # (E, B*T*W)
+    keep = nan_mask_flat.any(dim=0).to(xs_flat.device)
+    xs_flat = xs_flat[:, keep]
+    state_trajectories_flat = {s: traj[:, :, keep.to(traj.device)] for s, traj in state_trajectories_flat.items()}
+    nan_mask_flat = nan_mask_flat[:, keep.to(nan_mask_flat.device)].unsqueeze(-1)  # (E, B_flat, 1)
 
-    return xs_flat, state_trajectories_flat, nan_mask_flat, B * T * W
+    return xs_flat, state_trajectories_flat, nan_mask_flat, int(keep.sum())
 
 
 def _run_shooting_epoch_vectorized(
@@ -958,7 +966,7 @@ def _run_sindy_training(
         # teacher-forced step regardless of whether this model's sequential
         # structure lives in W (within-trial dynamics) or T (across-trial).
         xs_21, state_trajectories_21, nan_mask_21, B_21 = _flatten_state_trajectories_onestep(
-            xs_train, state_trajectories, nan_mask,
+            xs_train, state_trajectories, model.n_actions,
         )
         K_21 = 1
         window_starts_21 = [0]
@@ -1706,6 +1714,8 @@ def fit_spice(
     Returns:
         Tuple of (trained_model, optimizer)
     """
+
+    print(f"CUDA available: {torch.cuda.is_available()}; training on {model.device}")
 
     if n_warmup_steps is None:
         if epochs is not None:

@@ -98,7 +98,7 @@ def response_log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> t
     wide_next = target[..., 4]
     log_move = log_move + _width_log_probability(prediction[..., 4], wide_next)
     log_stay = log_stay + _width_log_probability(prediction[..., 5], wide_next)
-    return torch.logaddexp(log_move, log_stay)
+    return torch.logsumexp(torch.stack([log_move, log_stay]), dim=0)   # logaddexp's 2nd derivative can be NaN
 
 
 response_mixture_nll = masked_nll(response_log_likelihood)

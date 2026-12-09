@@ -4,7 +4,8 @@ Every study has ``weinhardt2026/studies/<study>/simulation_<study>.py`` (a study
 directory's, e.g. simulation_foucault2026.py, whose functions take the study's name) with
     load_dataset()             full dataset (all blocks), built as the models were trained on it
     load_models(dataset)       {'GRU': [...], 'Benchmark': [...], 'SPICE': [EnsembleMember, ...]}: one model per
-                               final seed (utils/final_models.py); for SPICE the ensemble member with the
+                               final seed (utils/final_models.py; no benchmark: an empty list); for SPICE the
+                               ensemble member with the
                                highest training likelihood (select_spice_members)
     generate(model, dataset)   one simulated run of `dataset` -> SpiceDataset
 used by analysis/evaluation/run_posterior_predictive.py and analysis/validation/model_identification/generate_datasets.py.
@@ -52,7 +53,8 @@ def load_registered_models(study: str, dataset: SpiceDataset) -> dict:
     spice_module, dataset_train, _ = load_study(study)
     return {
         'GRU': [config['gru'](path, n_participants, n_actions) for path in final_checkpoints(study, 'gru')],
-        'Benchmark': [config['benchmark'](path, n_participants, n_actions) for path in final_checkpoints(study, 'benchmark')],
+        'Benchmark': [] if config['benchmark'] is None else
+                     [config['benchmark'](path, n_participants, n_actions) for path in final_checkpoints(study, 'benchmark')],
         'SPICE': select_spice_members(
             study, final_checkpoints(study, 'spice'), lambda path: load_spice(path, spice_module, dataset_train), dataset_train,
         ),
@@ -111,10 +113,13 @@ def trial_loglik(study: str, outputs: torch.Tensor, dataset: SpiceDataset) -> fl
 @torch.no_grad()
 def member_train_loglik(study: str, estimator, dataset_train: SpiceDataset) -> np.ndarray:
     """Training log-likelihood per trial of every ensemble member's SPICE-EQ."""
+    from weinhardt2026.utils.studies import SESSIONS_PER_PASS
     estimator.eval(use_sindy=True)
-    estimator.model.init_state(batch_size=dataset_train.xs.shape[0])
-    outputs, _ = estimator(dataset_train.xs.to(estimator.device))
-    outputs = outputs.detach().cpu()   # (E, B, T, W, A)
+    outputs = []
+    for xs in dataset_train.xs.split(SESSIONS_PER_PASS):      # sessions are independent
+        estimator.model.init_state(batch_size=xs.shape[0])
+        outputs.append(estimator(xs.to(estimator.device))[0].detach().cpu())
+    outputs = torch.cat(outputs, dim=1)   # (E, B, T, W, A)
     return np.array([trial_loglik(study, outputs_member, dataset_train) for outputs_member in outputs])
 
 

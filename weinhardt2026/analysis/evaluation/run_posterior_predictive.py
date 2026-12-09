@@ -538,15 +538,17 @@ def _circular_signals(dataset: SpiceDataset) -> dict:
     )
 
 
-def _circular_bins(dataset: SpiceDataset) -> dict:
-    signals = _circular_signals(dataset)
+def _error_bins(signals: dict) -> dict:
     return dict(error=_quantile_edges(np.abs(signals['error'][signals['valid']]), N_ERROR_BINS))
 
 
-def _circular_counts(dataset: SpiceDataset, bins: dict, rows: np.ndarray, n_rows: int) -> dict:
+def _circular_bins(dataset: SpiceDataset) -> dict:
+    return _error_bins(_circular_signals(dataset))
+
+
+def _circular_counts(signals: dict, bins: dict, rows: np.ndarray, n_rows: int) -> dict:
     """move: P(move) by condition x |d_t|; learning_rate: u_t / d_t on moves (|d_t| >= MOVE_THRESHOLD) by condition
-    x |d_t| (the move probability and update curves of Foucault, Weber & Hunt, 2026)."""
-    signals = _circular_signals(dataset)
+    x |d_t| (the move probability and update curves of Foucault, Weber & Hunt, 2026). signals: valid, update, error."""
     valid, update, error = signals['valid'], signals['update'], signals['error']
     cols = _bin_index(np.abs(error), bins['error'], closed_last=True)
     n_cols = len(bins['error']) - 1
@@ -571,11 +573,28 @@ def _foucault_counts(dataset: SpiceDataset, bins: dict) -> dict:
     """Rows: beam s.d. 10 / 30 degrees."""
     from weinhardt2026.studies.foucault2026.spice_foucault2026 import AI
     rows = np.where(dataset.xs[:, :, 0, AI['hsd']].numpy() > 20, 1, 0)
-    return _circular_counts(dataset, bins, rows, 2)
+    return _circular_counts(_circular_signals(dataset), bins, rows, 2)
 
 
 def _foucault_panels(bins: dict) -> list[Panel]:
     return _circular_panels(bins, ['Beam s.d. 10°', 'Beam s.d. 30°'], 'Noise', 'Paddle')
+
+
+def _weber_signals(dataset: SpiceDataset) -> dict:
+    """Frame data, per beam (the onset frame, W index 0): update u_t = wrap(s_{t+1} - s_t) between the shield at this
+    and at the next onset, observed error d_t = wrap(x_t - s_t) at the onset; a beam needs a next onset."""
+    from weinhardt2026.studies.weber2024.spice_weber2024 import AI
+    from weinhardt2026.utils.circular_response import wrap_degrees
+    onset = dataset.xs[:, :, 0]
+    shield, laser = onset[..., AI['shield']], onset[..., AI['laser']]
+    shield_next = torch.cat((shield[:, 1:], torch.full_like(shield[:, :1], float('nan'))), dim=1)
+    valid = ~torch.isnan(onset[..., 0]) & ~torch.isnan(shield_next)
+    return dict(valid=valid.numpy(), update=wrap_degrees(shield_next - shield).numpy(),
+                error=wrap_degrees(laser - shield).numpy())
+
+
+def _weber_bins(dataset: SpiceDataset) -> dict:
+    return _error_bins(_weber_signals(dataset))
 
 
 def _weber_counts(dataset: SpiceDataset, bins: dict) -> dict:
@@ -583,7 +602,7 @@ def _weber_counts(dataset: SpiceDataset, bins: dict) -> dict:
     from weinhardt2026.studies.weber2024.spice_weber2024 import AI
     xs = dataset.xs[:, :, 0].nan_to_num(0.).numpy()
     rows = (2 * xs[..., AI['volatility']] + xs[..., AI['stochasticity']]).astype(int)
-    return _circular_counts(dataset, bins, rows, 4)
+    return _circular_counts(_weber_signals(dataset), bins, rows, 4)
 
 
 def _weber_panels(bins: dict) -> list[Panel]:
@@ -600,7 +619,7 @@ STUDY_SPECS = {
     'braun2018': StudySpec(counts=_braun_counts, panels=_braun_panels, bins=_braun_bins),
     'kolff2025': StudySpec(counts=_kolff_counts, panels=_kolff_panels),
     'bruckner2025': StudySpec(counts=_bruckner_counts, panels=_bruckner_panels, bins=_bruckner_bins),
-    'weber2024': StudySpec(counts=_weber_counts, panels=_weber_panels, bins=_circular_bins),
+    'weber2024': StudySpec(counts=_weber_counts, panels=_weber_panels, bins=_weber_bins),
     'foucault2026_changepoint': StudySpec(counts=_foucault_counts, panels=_foucault_panels, bins=_circular_bins),
     'foucault2026_randomwalk': StudySpec(counts=_foucault_counts, panels=_foucault_panels, bins=_circular_bins),
 }
@@ -613,7 +632,11 @@ STUDIES = tuple(STUDY_SPECS)
 # -------------------------------------------------------------------------------------------
 
 def _seeds(study: str, kind: str) -> list[int]:
-    """Seeds of the final checkpoints of `kind`; [0] for a single fit without checkpoints (kolff2025's benchmark)."""
+    """Seeds of the final checkpoints of `kind`; [0] for a single fit without checkpoints (kolff2025's benchmark);
+    [] for a study without a benchmark (weber2024)."""
+    from weinhardt2026.utils.studies import STUDIES as REGISTRY
+    if kind == 'Benchmark' and study in REGISTRY and REGISTRY[study]['benchmark'] is None:
+        return []
     try:
         return [checkpoint_seed(path) for path in final_checkpoints(study, kind.lower())]
     except (FileNotFoundError, ValueError):

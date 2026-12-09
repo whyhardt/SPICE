@@ -1,5 +1,5 @@
 """The response model of Foucault, Weber & Hunt (2026, eLife) for responses on a circle: the move/stay mixture likelihood,
-its free response parameters, a GRU with its outputs, and sampling from it. Shared by foucault2026 and weber2024.
+its free response parameters, a GRU with its outputs, and sampling from it (foucault2026; weber2024 uses wrap_degrees).
 
 After the outcome x_t of trial t, the response s_t (paddle, shield) moves with
 
@@ -113,7 +113,7 @@ def location_log_terms(prediction: torch.Tensor, target: torch.Tensor):
 
 def location_log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Per-trial log likelihood of the next response location (prediction: [sin, cos (target), P(move), kappa_move])."""
-    return torch.logaddexp(*location_log_terms(prediction, target))
+    return torch.logsumexp(torch.stack(location_log_terms(prediction, target)), dim=0)   # logaddexp's 2nd derivative is NaN here
 
 
 location_mixture_nll = masked_nll(location_log_likelihood)
