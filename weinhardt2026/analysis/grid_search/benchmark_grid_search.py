@@ -62,7 +62,7 @@ class StudySetup:
     fit_benchmark: Optional[Callable[[int], torch.nn.Module]] = None
     loss_fn: Callable = cross_entropy_loss
     loss_kwargs: dict = field(default_factory=dict)
-    batch_size: Optional[int] = None        # sessions per training batch (None: all; weber2024 frames: GPU memory)
+    batch_size: Optional[int] = None        # sessions per training batch (None: all)
 
 
 # -------------------------------------------------------------------------------------------
@@ -206,8 +206,8 @@ def setup_kolff2025() -> StudySetup:
 
 
 def setup_weber2024(path_data: str = None) -> StudySetup:
-    """Frame resolution: FrameGRU on the next move [-1, stay, +1] of every frame (frame_nll), 60 sessions per batch
-    (a session holds ~10,000 frames); no benchmark at frame resolution yet."""
+    """Frame resolution: FrameGRU on the next move [-1, stay, +1] of every frame (frame_nll), all training sessions in one batch
+    (a session holds ~10,000 frames; ~18 GB of GPU memory); no benchmark at frame resolution yet."""
     from weinhardt2026.studies.weber2024.spice_weber2024 import frame_nll
     from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, FrameGRU, get_dataset
 
@@ -221,7 +221,7 @@ def setup_weber2024(path_data: str = None) -> StudySetup:
             n_participants=n_participants, hidden_size=hidden_size, embedding_size=embedding_size, dropout=dropout,
         ),
         loss_fn=frame_nll,
-        batch_size=60,
+        batch_size=None,
     )
 
 

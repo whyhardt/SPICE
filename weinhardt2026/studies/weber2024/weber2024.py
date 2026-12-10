@@ -1,8 +1,8 @@
 """weber2024 (frame resolution): fit (or load) the frame GRU and print a quick evaluation of it and of the SPICE fits.
 
 GRU: FrameGRU (benchmarking_weber2024.py; participant embedding 8, hidden size 32 by default, dropout 0.1,
-Adam lr 0.01, 1000 epochs of 60 sessions per batch, no scheduler; a batch of 60 sessions (~10,600 frames each) peaks at
-~3 GB of GPU memory, the full training set would need ~18 GB), scored by spice_weber2024.log_likelihood: the log likelihood of the
+Adam lr 0.01, 1000 epochs with all training sessions in one batch, no scheduler; the full training set (~10,600 frames
+per session) needs ~18 GB of GPU memory, a batch of 60 sessions (--batch_size 60) ~3 GB), scored by spice_weber2024.log_likelihood: the log likelihood of the
 next frame's move [-1, stay, +1], per scored frame and summed per beam (the frames of a beam until the next onset).
 
 Reference points: a per-participant constant move distribution ("chance"), and the same for frames where the key is
@@ -135,6 +135,6 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--hidden_size', type=int, default=32)
     parser.add_argument('--epochs', type=int, default=1000)
-    parser.add_argument('--batch_size', type=int, default=60, help='sessions per batch (~50 MB of GPU memory each)')
+    parser.add_argument('--batch_size', type=int, default=None, help='sessions per batch (default: all; ~50 MB of GPU memory each)')
     args = parser.parse_args()
     main(args.train_gru, args.seed, args.hidden_size, args.epochs, args.batch_size)
