@@ -10,6 +10,10 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import json
 import importlib
+from pathlib import Path
+
+# repository root on the path: study modules import weinhardt2026.utils (bruckner2025, foucault2026, weber2024)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from spice import SpiceEstimator, SpiceDataset, csv_to_dataset, split_data_along_blockdim, split_data_along_timedim
 from spice.resources.spice_training import cross_entropy_loss

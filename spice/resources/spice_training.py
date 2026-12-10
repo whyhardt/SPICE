@@ -30,6 +30,26 @@ def _get_terminal_width() -> int:
 def _check_cuda_oom(exception) -> bool:
     return isinstance(exception, RuntimeError) and "out of memory" not in str(exception) and "CUBLAS_STATUS_ALLOC_FAILED" not in str(exception)
 
+def _expand_ensemble(x: torch.Tensor, ensemble_size: int) -> torch.Tensor:
+    """(B, T, W, F) -> (E, B, T, W, F) as a view (stride 0 along E): all members share one copy of the data."""
+    return x.unsqueeze(0).expand(ensemble_size, *x.shape)
+
+def _is_shared_ensemble(x: torch.Tensor) -> bool:
+    """True if the members of 5D data share one copy of it (an expanded view, see _expand_ensemble)."""
+    return x.shape[0] > 1 and x.stride(0) == 0
+
+def _select_sessions(x: torch.Tensor, session_idx: torch.Tensor) -> torch.Tensor:
+    """x[:, session_idx] of 5D data; shared data stays shared instead of becoming one copy per member."""
+    if _is_shared_ensemble(x):
+        return x[:1, session_idx].expand(x.shape[0], -1, -1, -1, -1)
+    return x[:, session_idx]
+
+def _to_device(x: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """x.to(device) of 5D data; shared data is moved once and expanded again instead of becoming one copy per member."""
+    if _is_shared_ensemble(x):
+        return x[:1].to(device).expand_as(x)
+    return x.to(device)
+
 def _is_notebook() -> bool:
     try:
         from IPython import get_ipython
@@ -331,8 +351,8 @@ def _vectorize_state(
     E = model.ensemble_size
 
     if xs_train.dim() == 4:
-        xs_train = xs_train.unsqueeze(0).repeat(E, 1, 1, 1, 1)
-        ys_train = ys_train.unsqueeze(0).repeat(E, 1, 1, 1, 1)
+        xs_train = _expand_ensemble(xs_train, E)
+        ys_train = _expand_ensemble(ys_train, E)
 
     # Per-session hidden state carried across timesteps: (W, E, B, ...)
     session_states = _initial_session_states(model, xs_train)
@@ -594,8 +614,8 @@ def _vectorize_state_sequential(
     E = model.ensemble_size
 
     if xs_train.dim() == 4:
-        xs_train = xs_train.unsqueeze(0).repeat(E, 1, 1, 1, 1)
-        ys_train = ys_train.unsqueeze(0).repeat(E, 1, 1, 1, 1)
+        xs_train = _expand_ensemble(xs_train, E)
+        ys_train = _expand_ensemble(ys_train, E)
 
     session_states = _initial_session_states(model, xs_train)
     state_keys = list(session_states.keys())
@@ -1113,8 +1133,8 @@ def _run_sindy_training(
     if xs_train_original is not None and E > 1:
         if verbose:
             print("Re-computing state trajectories on full data (per-member targets)...")
-        xs_full_5d = xs_train_original.unsqueeze(0).expand(E, -1, -1, -1, -1).contiguous()
-        ys_full_5d = ys_train_original.unsqueeze(0).expand(E, -1, -1, -1, -1).contiguous()
+        xs_full_5d = _expand_ensemble(xs_train_original, E)
+        ys_full_5d = _expand_ensemble(ys_train_original, E)
         model.eval(use_sindy=False)
         state_trajectories, nan_mask = _vectorize_state_sequential(
             model, xs_full_5d, ys_full_5d, verbose=verbose
@@ -1387,15 +1407,15 @@ def _run_joint_training(
                     # Manual batching along session dim (dim 1) of 5D data
                     if batch_size < B_total:
                         batch_idx = torch.randperm(B_total, device=xs_train.device)[:batch_size]
-                        xs = xs_train[:, batch_idx]
-                        ys = ys_train[:, batch_idx]
+                        xs = _select_sessions(xs_train, batch_idx)
+                        ys = _select_sessions(ys_train, batch_idx)
                     else:
                         xs = xs_train
                         ys = ys_train
 
                     if xs.device != model.device:
-                        xs = xs.to(model.device)
-                        ys = ys.to(model.device)
+                        xs = _to_device(xs, model.device)
+                        ys = _to_device(ys, model.device)
 
                     model, optimizer, loss_i = _run_batch_training(
                         model=model,
@@ -1424,7 +1444,7 @@ def _run_joint_training(
                     if xs.device != model.device:
                         xs = xs.to(model.device)
                         ys = ys.to(model.device)
-                    _, _, loss_test_rnn = _run_batch_training(model=model, xs=xs.unsqueeze(0).repeat(model.ensemble_size, 1, 1, 1, 1), ys=ys.unsqueeze(0).repeat(model.ensemble_size, 1, 1, 1, 1), loss_fn=loss_fn, loss_fn_kwargs=loss_fn_kwargs)
+                    _, _, loss_test_rnn = _run_batch_training(model=model, xs=_expand_ensemble(xs, model.ensemble_size), ys=_expand_ensemble(ys, model.ensemble_size), loss_fn=loss_fn, loss_fn_kwargs=loss_fn_kwargs)
                     
                 if sindy_weight > 0:
                     model = model.eval(use_sindy=True)
@@ -1433,7 +1453,7 @@ def _run_joint_training(
                         if xs.device != model.device:
                             xs = xs.to(model.device)
                             ys = ys.to(model.device)
-                        _, _, loss_test_sindy = _run_batch_training(model=model, xs=xs.unsqueeze(0).repeat(model.ensemble_size, 1, 1, 1, 1), ys=ys.unsqueeze(0).repeat(model.ensemble_size, 1, 1, 1, 1), loss_fn=loss_fn, loss_fn_kwargs=loss_fn_kwargs)
+                        _, _, loss_test_sindy = _run_batch_training(model=model, xs=_expand_ensemble(xs, model.ensemble_size), ys=_expand_ensemble(ys, model.ensemble_size), loss_fn=loss_fn, loss_fn_kwargs=loss_fn_kwargs)
 
                 model = model.train()
             
@@ -1762,8 +1782,8 @@ def fit_spice(
         xs_train_5d = dataset_train.xs[bootstrap_indices]
         ys_train_5d = dataset_train.ys[bootstrap_indices]
     else:
-        xs_train_5d = dataset_train.xs.unsqueeze(0).expand(E, -1, -1, -1, -1).contiguous()
-        ys_train_5d = dataset_train.ys.unsqueeze(0).expand(E, -1, -1, -1, -1).contiguous()
+        xs_train_5d = _expand_ensemble(dataset_train.xs, E)
+        ys_train_5d = _expand_ensemble(dataset_train.ys, E)
 
     # Auto-compute sindy_pruning_terms: distribute total terms evenly across
     # available pruning events so the model can reach 0 coefficients within

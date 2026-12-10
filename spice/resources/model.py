@@ -376,10 +376,21 @@ class BaseModel(nn.Module):
 
         spice_signals = SpiceSignals()
 
+        # members sharing one copy of the data (an expanded view, stride 0): the steps below work on that copy
+        # and expand the result again -- on the view, every out-of-place op would write out one copy per member
+        n_members = inputs.shape[2]
+        shared_data = n_members > 1 and inputs.stride(2) == 0
+        if shared_data:
+            inputs = inputs[:, :, :1]
+
         # valid (non-padded) steps, before padding is zeroed: [outer_ts, within_ts, ensemble, batch, 1]
         spice_signals.mask_valid_steps = ~torch.isnan(inputs[..., :self.n_actions].sum(dim=-1, keepdim=True))
 
         inputs = inputs.nan_to_num(0.)
+
+        if shared_data:
+            spice_signals.mask_valid_steps = spice_signals.mask_valid_steps.expand(-1, -1, n_members, -1, -1)
+            inputs = inputs.expand(-1, -1, n_members, -1, -1)
 
         # create a mask of valid trials: [outer_ts, ensemble, batch, 1]
         spice_signals.mask_valid_trials = inputs[:, :, :, :, :self.n_actions].sum(dim=(1, 4)).unsqueeze(-1) > 0
