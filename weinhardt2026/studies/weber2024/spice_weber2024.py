@@ -191,12 +191,12 @@ class SpiceModel(BaseModel):
         T, W = spice_signals.actions.shape[:2]
         spice_signals.logits = spice_signals.logits.new_zeros((T, W, *spice_signals.logits.shape[2:]))
 
-        signals = spice_signals.additional_inputs
-        actions = spice_signals.actions                                                 # (T, W, E, B, 3) one-hot m_f
-        directions = torch.tensor(DIRECTIONS, device=actions.device)                    # a per item
-        first_item = torch.tensor(FIRST_ITEM, device=actions.device)
-        move_items = torch.tensor(MOVE_ITEMS, device=actions.device)
-
+        device = spice_signals.actions.device
+        items = dict(
+            directions=torch.tensor(DIRECTIONS, device=device),                         # a per item
+            first_item=torch.tensor(FIRST_ITEM, device=device),
+            move_items=torch.tensor(MOVE_ITEMS, device=device),
+        )
         participant_embedding = self.participant_embedding(spice_signals.participant_ids)
         embeddings = dict(
             participant_index=spice_signals.participant_ids,
@@ -204,51 +204,59 @@ class SpiceModel(BaseModel):
         )
 
         for trial in spice_signals.trials:
-            valid = spice_signals.mask_valid_steps[trial]                               # (W, E, B, 1)
-            onset = (signals['frame'][trial][:1] == 0) & valid[:1]                      # (1, E, B, 1)
-            onset_first = onset & first_item                                            # (1, E, B, 3)
-            laser = signals['laser'][trial][:1]                                         # x_t, (1, E, B, 1)
-            shield = signals['shield'][trial]                                           # s_f, (W, E, B, 1)
-
-            # a block's belief starts at the shield of its first onset (blocks start at a catch)
-            first = onset & (self.state['started'][-1:] == 0)
-            self.state['belief'] = torch.where(first, shield[:1], self.state['belief'][-1:]).expand_as(self.state['belief'])
-            self.state['started'] = torch.where(first, 1., self.state['started'][-1:]).expand_as(self.state['started'])
-            belief = self.state['belief'][-1:, ..., :1]
-
-            # 1. learning rate from the surprise of the beam, the catch and the conditions (on the onset)
-            prediction_error = wrap_degrees(laser - belief)                            # delta_t
-            self.call_module(
-                key_module='learning_rate',
-                key_state='learning_rate_value',
-                action_mask=onset_first,
-                inputs=(prediction_error.abs() / ANGLE_SCALE, signals['laser_caught'][trial][:1],
-                        signals['volatility'][trial][:1], signals['stochasticity'][trial][:1]),
-                **embeddings,
-            )
-            learning_rate = torch.sigmoid(self.state['learning_rate_value'][-1:, ..., :1])
-
-            # 2. hard-coded delta rule on the circle (on the onset); the belief is the aim of the beam's frames
-            self.call_module(
-                key_module='belief_update',
-                key_state='belief',
-                action_mask=onset_first,
-                inputs=(belief, learning_rate, laser),
-            )
-            distance = wrap_degrees(self.state['belief'][-1:, ..., :1] - shield)       # (W, E, B, 1)
-
-            # 3. moves on every frame: the distance to the aim seen from each move, continuing or reversing the key
-            self.call_module(
-                key_module='move',
-                key_state='move_value',
-                action_mask=valid & move_items,
-                inputs=(directions * distance / ANGLE_SCALE, actions[trial], actions[trial].flip(-1)),
-                **embeddings,
-            )
-            spice_signals.logits[trial] = self.state['move_value']
+            spice_signals.logits[trial] = self.run_trial(self.beam, trial, spice_signals, items, embeddings)
 
         spice_signals = self.post_forward_pass(spice_signals)
         return spice_signals.logits, self.get_state()
+
+    def beam(self, trial: torch.Tensor, spice_signals, items: dict, embeddings: dict) -> torch.Tensor:
+        """One beam (trial) and its frames: updates the state and returns the move logits of its frames (W, E, B, 3)."""
+        signals = spice_signals.additional_inputs
+        actions = spice_signals.actions                                                 # (T, W, E, B, 3) one-hot m_f
+        directions, first_item, move_items = items['directions'], items['first_item'], items['move_items']
+
+        valid = spice_signals.mask_valid_steps[trial]                               # (W, E, B, 1)
+        onset = (signals['frame'][trial][:1] == 0) & valid[:1]                      # (1, E, B, 1)
+        onset_first = onset & first_item                                            # (1, E, B, 3)
+        laser = signals['laser'][trial][:1]                                         # x_t, (1, E, B, 1)
+        shield = signals['shield'][trial]                                           # s_f, (W, E, B, 1)
+
+        # a block's belief starts at the shield of its first onset (blocks start at a catch)
+        first = onset & (self.state['started'][-1:] == 0)
+        self.state['belief'] = torch.where(first, shield[:1], self.state['belief'][-1:]).expand_as(self.state['belief'])
+        self.state['started'] = torch.where(first, 1., self.state['started'][-1:]).expand_as(self.state['started'])
+        belief = self.state['belief'][-1:, ..., :1]
+
+        # 1. learning rate from the surprise of the beam, the catch and the conditions (on the onset)
+        prediction_error = wrap_degrees(laser - belief)                            # delta_t
+        self.call_module(
+            key_module='learning_rate',
+            key_state='learning_rate_value',
+            action_mask=onset_first,
+            inputs=(prediction_error.abs() / ANGLE_SCALE, signals['laser_caught'][trial][:1],
+                    signals['volatility'][trial][:1], signals['stochasticity'][trial][:1]),
+            **embeddings,
+        )
+        learning_rate = torch.sigmoid(self.state['learning_rate_value'][-1:, ..., :1])
+
+        # 2. hard-coded delta rule on the circle (on the onset); the belief is the aim of the beam's frames
+        self.call_module(
+            key_module='belief_update',
+            key_state='belief',
+            action_mask=onset_first,
+            inputs=(belief, learning_rate, laser),
+        )
+        distance = wrap_degrees(self.state['belief'][-1:, ..., :1] - shield)       # (W, E, B, 1)
+
+        # 3. moves on every frame: the distance to the aim seen from each move, continuing or reversing the key
+        self.call_module(
+            key_module='move',
+            key_state='move_value',
+            action_mask=valid & move_items,
+            inputs=(directions * distance / ANGLE_SCALE, actions[trial], actions[trial].flip(-1)),
+            **embeddings,
+        )
+        return self.state['move_value']
 
 
 # Hooks read by weinhardt2026/run.py

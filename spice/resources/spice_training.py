@@ -3,6 +3,7 @@ import os
 import math
 import time
 import numpy as np
+import gc
 import torch
 import torch.nn as nn
 from tqdm import tqdm
@@ -49,6 +50,37 @@ def _to_device(x: torch.Tensor, device: torch.device) -> torch.Tensor:
     if _is_shared_ensemble(x):
         return x[:1].to(device).expand_as(x)
     return x.to(device)
+
+def _split_into_subblocks(xs: torch.Tensor, ys: torch.Tensor, n_trials: int, n_warmup: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sessions (E, B, T, W, F) -> sub-blocks (E, B_sub, n_warmup + n_trials, W, F) for Stage 1.
+
+    Every session is cut into consecutive blocks of n_trials trials; each block is preceded by the n_warmup
+    trials before it (fewer at the start of the session) and padded with NaN trials to the common length. The
+    warm-up trials have NaN targets, so only the block's own trials count in the loss (mask_missing_targets).
+    Blocks without any target are dropped. Shared data (an expanded view, see _expand_ensemble) stays shared.
+    """
+    if _is_shared_ensemble(xs) and _is_shared_ensemble(ys):
+        xs_sub, ys_sub = _split_into_subblocks(xs[:1], ys[:1], n_trials, n_warmup)
+        return xs_sub.expand(xs.shape[0], -1, -1, -1, -1), ys_sub.expand(ys.shape[0], -1, -1, -1, -1)
+
+    E, B, T = xs.shape[:3]
+    length = n_warmup + n_trials
+    xs_blocks, ys_blocks = [], []
+    for start in range(0, T, n_trials):
+        first = max(0, start - n_warmup)
+        xs_block = xs[:, :, first:start + n_trials]
+        ys_block = ys[:, :, first:start + n_trials].clone()
+        ys_block[:, :, :start - first] = float('nan')                       # warm-up trials: no targets
+        padding = length - xs_block.shape[2]
+        if padding > 0:
+            xs_block = torch.cat((xs_block, xs_block.new_full((E, B, padding, *xs.shape[3:]), float('nan'))), dim=2)
+            ys_block = torch.cat((ys_block, ys_block.new_full((E, B, padding, *ys.shape[3:]), float('nan'))), dim=2)
+        xs_blocks.append(xs_block)
+        ys_blocks.append(ys_block)
+    xs_sub = torch.stack(xs_blocks, dim=2).reshape(E, -1, length, *xs.shape[3:])  # session-major: (E, B, n_blocks, ...)
+    ys_sub = torch.stack(ys_blocks, dim=2).reshape(E, -1, length, *ys.shape[3:])
+    has_targets = (~torch.isnan(ys_sub)).flatten(2).any(dim=-1).any(dim=0)  # (B_sub,) for any member
+    return xs_sub[:, has_targets], ys_sub[:, has_targets]
 
 def _is_notebook() -> bool:
     try:
@@ -227,11 +259,13 @@ def _run_batch_training(
     n_steps: int = None,
     loss_fn: callable = cross_entropy_loss,
     loss_fn_kwargs: dict = {},
+    mask_missing_targets: bool = False,
     ):
 
     """
     Trains a model with the given batch.
     xs/ys are 5D (E, B, T, W, F) — already bootstrapped.
+    mask_missing_targets: also leave out steps whose target is NaN (the warm-up trials of sub-blocks).
     """
 
     E, B = xs.shape[0], xs.shape[1]
@@ -261,6 +295,8 @@ def _run_batch_training(
         # Mask out padding (NaN values)
         # xs_step is 5D: (E, B, T_out, T_in, F)
         mask = ~torch.isnan(xs_step[..., :model.n_actions].sum(dim=(-1)))
+        if mask_missing_targets:
+            mask = mask & ~torch.isnan(ys_step).any(dim=-1)
         ys_pred = ys_pred[mask]
         ys_step = ys_step[mask]
 
@@ -1318,6 +1354,7 @@ def _run_joint_training(
     n_steps: int = None,
     loss_fn: callable = cross_entropy_loss,
     loss_fn_kwargs: dict = {},
+    mask_missing_targets: bool = False,
 
     sindy_weight: float = 0,
     sindy_alpha: float = 0,
@@ -1428,6 +1465,7 @@ def _run_joint_training(
                         gate_penalty=gate_penalty,
                         loss_fn=loss_fn,
                         loss_fn_kwargs=loss_fn_kwargs,
+                        mask_missing_targets=mask_missing_targets,
                     )
                     loss_train += loss_i
 
@@ -1657,6 +1695,9 @@ def fit_spice(
     n_warmup_steps: int = 0,
     bootstrap: bool = True,
     n_steps: int = None,
+    subblock_trials: int = None,
+    subblock_warmup: int = 0,
+    checkpoint_trials: bool = False,
     convergence_threshold: float = 1e-7,
     loss_fn: callable = cross_entropy_loss,
     loss_fn_kwargs: dict = {},
@@ -1705,6 +1746,15 @@ def fit_spice(
             (only when ensemble_size > 1). False = every member sees the full dataset,
             so members differ only by initialization and dropout.
         n_steps: BPTT truncation length
+        subblock_trials: Stage 1 trains on sub-blocks of this many trials instead of whole sessions: the
+            sub-blocks of all sessions run in parallel, so a batch steps through subblock_warmup + subblock_trials
+            trials instead of a session's. None = whole sessions. Stage 2, the validation and the final losses
+            use whole sessions.
+        subblock_warmup: Trials before every sub-block that run (from the initial state) but do not count in the
+            loss, to bring the state to where the sub-block starts.
+        checkpoint_trials: Gradient checkpointing of the trials in Stage 1 (models that run their trials through
+            BaseModel.run_trial): same gradients, the backward pass keeps one trial's intermediate results instead
+            of all, at the cost of recomputing every trial's forward pass once.
         convergence_threshold: Early stopping threshold
         loss_fn: Loss function for behavioral prediction
         sindy_weight: λ_sindy regularization strength
@@ -1767,6 +1817,10 @@ def fit_spice(
             print(f"\tPruning (every {sindy_pruning_frequency} epochs): {', '.join(pruning_details)}")
         else:
             print("\tPruning: [ ]")
+        if subblock_trials is not None:
+            print(f"\tSub-blocks: {subblock_trials} trials after {subblock_warmup} warm-up trials")
+        if checkpoint_trials:
+            print("\tGradient checkpointing of trials: [x]")
         if sindy_refit:
             print("\tSINDy refit: [x]")
         else:
@@ -1805,17 +1859,23 @@ def fit_spice(
             else:
                 print("Stage 1: SPICE-RNN training (without SINDy-regularization)")
             print("=" * terminal_width)
-            
+
+        if subblock_trials is not None:
+            xs_stage1, ys_stage1 = _split_into_subblocks(xs_train_5d, ys_train_5d, subblock_trials, subblock_warmup)
+        else:
+            xs_stage1, ys_stage1 = xs_train_5d, ys_train_5d
+        model.checkpoint_trials = checkpoint_trials
+
         if batch_size is None:
-            batch_size = xs_train_5d.shape[1]
+            batch_size = xs_stage1.shape[1]
         
         while True:    
             try:
                 results = _run_joint_training(
                     model=model,
                     optimizer=optimizer,
-                    xs_train=xs_train_5d,
-                    ys_train=ys_train_5d,
+                    xs_train=xs_stage1,
+                    ys_train=ys_stage1,
                     dataset_test=dataset_test,
 
                     epochs=epochs,
@@ -1825,6 +1885,7 @@ def fit_spice(
                     convergence_threshold=convergence_threshold,
                     loss_fn=loss_fn,
                     loss_fn_kwargs=loss_fn_kwargs,
+                    mask_missing_targets=subblock_trials is not None,
 
                     sindy_weight=sindy_weight,
                     sindy_alpha=sindy_alpha,
@@ -1846,9 +1907,16 @@ def fit_spice(
                     raise
                 if batch_size <= 1:
                     raise RuntimeError(f"Automatic batch size probing was unsuccessful. Current batch size is {batch_size} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
-                model.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
-                batch_size = max(1, batch_size // 2)
+            # out of memory: the failed attempt's tensors are referenced by the exception's traceback until the
+            # except block is left -- free them only here, else every smaller batch runs out of memory as well
+            model.zero_grad(set_to_none=True)
+            model.state = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            batch_size = max(1, batch_size // 2)
+            if verbose:
+                print(f"Out of GPU memory: retrying Stage 1 with a batch size of {batch_size}")
+        model.checkpoint_trials = False
         
         # Save Stage 1 model checkpoint before Stage 2 overwrites coefficients
         if path_save_checkpoints is not None:

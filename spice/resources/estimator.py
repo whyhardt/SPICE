@@ -43,6 +43,9 @@ class SpiceEstimator(BaseEstimator):
         warmup_steps: Optional[int] = 0,
         bootstrap: Optional[bool] = True,
         n_steps_per_call: Optional[int] = None,  # number of timesteps in one backward-call; -1 for full sequence
+        subblock_trials: Optional[int] = None,  # Stage 1 on sub-blocks of this many trials (None: whole sessions)
+        subblock_warmup: Optional[int] = 0,  # warm-up trials before every sub-block, not in the loss
+        checkpoint_trials: Optional[bool] = False,  # gradient checkpointing of the trials in Stage 1
         batch_size: Optional[int] = None,  # -1 for a batch-size equal to the number of participants in the data
         learning_rate: Optional[float] = 1e-2,
         convergence_threshold: Optional[float] = 0,
@@ -91,6 +94,11 @@ class SpiceEstimator(BaseEstimator):
             bootstrap: Resample training sessions with replacement per ensemble member
                 (only when ensemble_size > 1). False = every member sees the full dataset.
             n_steps_per_call: BPTT truncation length (None = full sequence).
+            subblock_trials: Stage 1 trains on sub-blocks of this many trials, run in parallel, instead of whole
+                sessions (see fit_spice). None = whole sessions.
+            subblock_warmup: Warm-up trials before every sub-block that do not count in the loss.
+            checkpoint_trials: Gradient checkpointing of the trials in Stage 1, for models that run their trials
+                through BaseModel.run_trial (same gradients, far less memory, one extra forward pass).
             batch_size: Training batch size (None = auto-detect max via GPU probing).
             learning_rate: Learning rate for RNN parameters.
             convergence_threshold: Early stopping threshold (0 = disabled).
@@ -133,6 +141,9 @@ class SpiceEstimator(BaseEstimator):
         self.warmup_steps = warmup_steps
         self.bootstrap = bootstrap
         self.n_steps_per_call = n_steps_per_call
+        self.subblock_trials = subblock_trials
+        self.subblock_warmup = subblock_warmup
+        self.checkpoint_trials = checkpoint_trials
         self.batch_size = batch_size
         self.learning_rate = learning_rate
         self.convergence_threshold = convergence_threshold
@@ -251,6 +262,9 @@ class SpiceEstimator(BaseEstimator):
             bootstrap=self.bootstrap,
             batch_size=self.batch_size,
             n_steps=self.n_steps_per_call,
+            subblock_trials=self.subblock_trials,
+            subblock_warmup=self.subblock_warmup,
+            checkpoint_trials=self.checkpoint_trials,
 
             convergence_threshold=self.convergence_threshold,
             loss_fn=self.loss_fn,

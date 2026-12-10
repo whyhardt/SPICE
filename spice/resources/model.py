@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 from typing import Optional, Tuple, Dict, Iterable, Callable, Union, List
 import numpy as np
 
@@ -347,6 +348,9 @@ class BaseModel(nn.Module):
         self.sindy_loss_fit = torch.tensor(0, requires_grad=True, device=device, dtype=torch.float32)
         self.state = None
         self.init_state()  # initial memory state
+
+        # gradient checkpointing of the trials a model runs through run_trial (set by fit_spice for Stage 1)
+        self.checkpoint_trials = False
         
         # setup default modules from config
         self.setup_modules_from_config()
@@ -438,6 +442,48 @@ class BaseModel(nn.Module):
         spice_signals.logits = torch.zeros((inputs.shape[0], 1, self.ensemble_size, inputs.shape[3], self.n_actions), device=self.device)
 
         return spice_signals
+
+    def run_trial(self, trial_step: Callable, *args) -> torch.Tensor:
+        """Runs trial_step(*args): one trial of the model's forward loop, which reads and writes self.state (via
+        call_module) and returns the trial's logits.
+
+        With self.checkpoint_trials while the model trains with gradients, the trial runs under gradient
+        checkpointing: its intermediate results are not kept for the backward pass but recomputed in it from the
+        state the trial started with. The gradients are the same (dropout draws are reproduced), the memory of
+        the backward pass shrinks from all trials to one. The state carried into the trial is its last
+        within-trial step (the step call_module carries over), expanded over the within-trial steps.
+        """
+        if not (self.checkpoint_trials and self.training and torch.is_grad_enabled()):
+            return trial_step(*args)
+
+        # only the last within-trial step is carried over: a copy of it, so the previous trial's full
+        # within-trial trajectory is not kept alive for the backward pass (same for the item mask, read by Stage 2)
+        carried = {key: value[-1:].clone() for key, value in self.state.items()}
+        within_ts = {key: value.shape[0] for key, value in self.state.items()}
+        penalized = set(self._modules_gate_penalized)
+        item_mask = {key: (value[-1:].clone(), value.shape[0]) for key, value in self.discovered_item_mask.items()}
+
+        def step(carried, gate_loss, sindy_loss_reg, sindy_loss_fit):
+            # the recomputation in the backward pass has to see the same model attributes as the first pass,
+            # and must not change them: set them from the arguments, restore them afterwards
+            attributes = (self.state, self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit,
+                          self._modules_gate_penalized, self.discovered_item_mask)
+            try:
+                self.state = {key: value.expand(within_ts[key], *value.shape[1:]) for key, value in carried.items()}
+                self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit = gate_loss, sindy_loss_reg, sindy_loss_fit
+                self._modules_gate_penalized = set(penalized)
+                self.discovered_item_mask = {key: last.expand(w, *last.shape[1:]) for key, (last, w) in item_mask.items()}
+                logits = trial_step(*args)
+                return (logits, dict(self.state), self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit,
+                        set(self._modules_gate_penalized), dict(self.discovered_item_mask))
+            finally:
+                (self.state, self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit,
+                 self._modules_gate_penalized, self.discovered_item_mask) = attributes
+
+        (logits, self.state, self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit,
+         self._modules_gate_penalized, self.discovered_item_mask) = torch.utils.checkpoint.checkpoint(
+            step, carried, self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit, use_reentrant=False)
+        return logits
 
     def map_participant_ids(self, participant_ids: torch.Tensor) -> torch.Tensor:
         """Map dataset participant ids onto the model's participant parameters.

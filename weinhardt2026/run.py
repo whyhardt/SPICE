@@ -64,6 +64,9 @@ if __name__=='__main__':
 
     parser.add_argument('--seed', type=int, default=None, help='Random seed for weight initialization and training. Default None: no seeding. Set it to compare model configurations on identical initialization.')
     parser.add_argument('--bootstrap', action='store_true', help='Bootstrap the data for each ensemble member (Only active if ensemble>1)')
+    parser.add_argument('--subblock_trials', type=int, default=None, help='Stage 1 on sub-blocks of this many trials, run in parallel, instead of whole sessions (default: whole sessions)')
+    parser.add_argument('--subblock_warmup', type=int, default=0, help='Warm-up trials before every sub-block, not counted in the loss')
+    parser.add_argument('--checkpoint_trials', action='store_true', help='Gradient checkpointing of the trials in Stage 1 (models with BaseModel.run_trial): same gradients, far less memory')
     parser.add_argument('--no_compile', action='store_true', help='Run the RNN modules eagerly instead of through torch.compile (compilation unrolls the within-trial loop; slow for large W)')
     parser.add_argument('--prototyping', action='store_true', help='Rapid prototyping: truncate the data to the first 100 trials and 50 participants.')
     parser.add_argument('--results', action='store_true', help='Shows the results using a fitted SPICE model. The results are value-dynamics-over-time plot, a parameter distribution histogram, and the corresponding symbolic SPICE model.')
@@ -230,6 +233,9 @@ if __name__=='__main__':
         dropout=0.1,
         embedding_size=args.embedding,
         bootstrap=args.bootstrap,
+        subblock_trials=args.subblock_trials,
+        subblock_warmup=args.subblock_warmup,
+        checkpoint_trials=args.checkpoint_trials,
 
         # sindy fitting parameters
         sindy_weight=args.sindy_weight,
