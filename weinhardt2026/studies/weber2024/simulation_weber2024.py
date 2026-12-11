@@ -3,8 +3,8 @@ frames (a realism check of the frame models; spice_weber2024.py for the conventi
 
 Rollout (`rollout`): every session is replayed frame by frame with the real beams as the environment (positions, onsets
 and durations; the task's beam schedule does not depend on the shield). The model starts from the session's real first
-shield and key state and then plays on its own: each frame it samples the next move from its logits, the shield moves
-by -1, 0 or +1 degree, and a beam counts as caught if it lands within 10 degrees of the simulated shield at its onset.
+shield and key state and then plays on its own: each step (FRAMES_PER_BIN frames) it samples the next move from its
+logits, the shield moves by -1, 0 or +1 degree per frame (the key held through the step), and a beam counts as caught if it lands within 10 degrees of the simulated shield at its onset.
 
 Statistics (`frame_table`, `statistics`), per session and pooled:
     moving              fraction of frames with a move (the move out of the frame)
@@ -49,7 +49,7 @@ from weinhardt2026.studies.weber2024 import spice_weber2024 as spice_module
 from weinhardt2026.studies.weber2024.benchmarking_weber2024 import (
     PATH_DATA, TEST_BLOCKS, FrameGRU, compact_order, get_dataset, load_dataset as load_frame_dataset,
 )
-from weinhardt2026.studies.weber2024.spice_weber2024 import AI, N_ACTIONS, STAY, next_step_targets
+from weinhardt2026.studies.weber2024.spice_weber2024 import AI, FRAMES_PER_BIN, N_ACTIONS, STAY, next_step_targets
 from weinhardt2026.utils.studies import DEVICE, load_spice
 from weinhardt2026.utils.study_models import load_registered_models
 
@@ -136,7 +136,7 @@ def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch
         if beliefs is not None:
             beliefs[:, step] = model.belief
         move = torch.multinomial(torch.softmax(logits[:, 0, 0], dim=-1), 1, generator=generator)[:, 0]
-        shield = (shield + (move - STAY).float()) % 360.
+        shield = (shield + FRAMES_PER_BIN * (move - STAY).float()) % 360.
 
     beyond = torch.arange(L, device=device)[None] >= lengths[:, None]
     simulated[beyond] = float('nan')

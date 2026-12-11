@@ -45,6 +45,27 @@ def _select_sessions(x: torch.Tensor, session_idx: torch.Tensor) -> torch.Tensor
         return x[:1, session_idx].expand(x.shape[0], -1, -1, -1, -1)
     return x[:, session_idx]
 
+def _free_after_oom(model) -> None:
+    """Free the memory of a failed attempt before retrying with a smaller batch. Call it after the except block:
+    until that is left, the exception's traceback keeps the attempt's tensors alive."""
+    model.zero_grad(set_to_none=True)
+    model.state = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+def _flatten_samples(x: torch.Tensor) -> torch.Tensor:
+    """(E, a, b, c, F) -> (E, a*b*c, F); shared data stays shared instead of becoming one copy per member."""
+    if _is_shared_ensemble(x):
+        return x[:1].reshape(1, -1, x.shape[-1]).expand(x.shape[0], -1, -1)
+    return x.reshape(x.shape[0], -1, x.shape[-1])
+
+def _select_samples(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """x[:, keep] of (E, N, ...) samples; shared data stays shared."""
+    if _is_shared_ensemble(x):
+        return x[:1, keep.to(x.device)].expand(x.shape[0], *([-1] * (x.dim() - 1)))
+    return x[:, keep.to(x.device)]
+
 def _to_device(x: torch.Tensor, device: torch.device) -> torch.Tensor:
     """x.to(device) of 5D data; shared data is moved once and expanded again instead of becoming one copy per member."""
     if _is_shared_ensemble(x):
@@ -374,16 +395,14 @@ def _vectorize_state(
         model: RNN model (should be in eval mode with use_sindy=False)
         xs_train: 5D tensor (E, B, T, W, F)
         ys_train: 5D tensor matching xs_train
-        batch_size_fwd: Max sessions to process per forward call.
-            None = auto-detect via GPU probing (or all B on CPU).
-        verbose: Print auto-batch info
+        verbose: unused
 
     Returns:
-        Tuple of (input_state_buffer, target_state_buffer, xs_flat, ys_flat, valid_mask),
-        where valid_mask (E, n_samples) marks each member's non-padded samples.
+        Tuple of (input_state_buffer, target_state_buffer, xs_flat, ys_flat, valid_mask) over the samples
+        that are valid in at least one member, in (trial, session, within-trial step) order; valid_mask
+        (E, n_samples) marks each member's non-padded samples.
     """
     _E, B, T, W, F = xs_train.shape
-    n_features_y = ys_train.shape[-1]
     E = model.ensemble_size
 
     if xs_train.dim() == 4:
@@ -395,59 +414,54 @@ def _vectorize_state(
     state_keys = list(session_states.keys())
     state_shapes = {s: session_states[s].shape[3:] for s in state_keys}   # (n_items,) for memory states
 
-    # State buffers: (within_ts, E, n_trials*B, ...) — always full size
-    state_buffer_current = {s: torch.zeros((W, E, T*B, *state_shapes[s]), dtype=torch.float32, device=model.device) for s in state_keys}
-    state_buffer_next = {s: torch.zeros((W, E, T*B, *state_shapes[s]), dtype=torch.float32, device=model.device) for s in state_keys}
+    # Samples in (trial, session, within-trial step) order, flattened to (E, flat_total, F). Per-member validity
+    # (bootstrapped members pad different samples): samples padded in every member are dropped, the rest keep
+    # valid_mask so padded samples of individual members can be excluded downstream. Only the kept samples are
+    # buffered, so padding costs no memory.
+    xs_flat = _flatten_samples(xs_train.permute(0, 2, 1, 3, 4))
+    ys_flat = _flatten_samples(ys_train.permute(0, 2, 1, 3, 4))
+    valid_mask = ~torch.isnan(xs_flat[..., :model.n_actions].sum(dim=-1))                  # (E, flat_total)
+    keep = valid_mask.any(dim=0)
+    keep_per_trial = keep.reshape(T, B * W)
+    offsets = torch.cat((keep.new_zeros(1, dtype=torch.long), keep_per_trial.sum(dim=1).cumsum(dim=0))).tolist()
+    n_kept = offsets[-1]
 
-    batch_size_fwd = B
+    # State buffers of the kept samples: (1, E, n_kept, ...)
+    state_buffer_current = {s: torch.zeros((1, E, n_kept, *state_shapes[s]), dtype=torch.float32, device=model.device) for s in state_keys}
+    state_buffer_next = {s: torch.zeros((1, E, n_kept, *state_shapes[s]), dtype=torch.float32, device=model.device) for s in state_keys}
+
+    def kept_samples(state_wb: torch.Tensor, t: int) -> torch.Tensor:
+        """(W, E, B, ...) state of trial t -> its kept samples (E, n_kept_t, ...) in (session, step) order."""
+        state_bw = state_wb.transpose(0, 1).transpose(1, 2).reshape(E, B * W, *state_wb.shape[3:])
+        return state_bw[:, keep_per_trial[t].to(state_bw.device)]
+
     with torch.no_grad():
         for t in range(T):
-            for b_start in range(0, B, batch_size_fwd):
-                b_end = min(b_start + batch_size_fwd, B)
+            # Load the carried state into the model
+            sub_state = {s: session_states[s].clone() for s in state_keys}
+            carried = {s: sub_state[s][-1:].clone() for s in state_keys}
+            model.set_state(sub_state)
 
-                # Load this sub-batch's carried state into model
-                sub_state = {s: session_states[s][:, :, b_start:b_end].clone() for s in state_keys}
-                model.set_state(sub_state)
+            # Forward one timestep
+            xs_sub = xs_train[:, :, t:t+1].to(model.device)
+            updated_state = model(xs_sub, model.get_state())[1]
 
-                # Record pre-forward state
-                for s in state_keys:
-                    state_buffer_current[s][0, :, t*B+b_start:t*B+b_end] = sub_state[s][-1]
+            # Record the pre-step state of every within-trial step (the carried state, then the updated
+            # state of the preceding step) and the post-step state
+            for s in state_keys:
+                current = torch.cat((carried[s], updated_state[s][:-1]), dim=0)
+                state_buffer_current[s][0, :, offsets[t]:offsets[t + 1]] = kept_samples(current, t)
+                state_buffer_next[s][0, :, offsets[t]:offsets[t + 1]] = kept_samples(updated_state[s], t)
 
-                # Forward one timestep for this sub-batch
-                xs_sub = xs_train[:, b_start:b_end, t:t+1].to(model.device)
-                updated_state = model(xs_sub, model.get_state())[1]
-
-                # Record post-forward state
-                for s in state_keys:
-                    state_buffer_current[s][1:, :, t*B+b_start:t*B+b_end] = updated_state[s][:-1]
-                    state_buffer_next[s][:, :, t*B+b_start:t*B+b_end] = updated_state[s]
-
-                # Save updated state for next timestep
-                for s in state_keys:
-                    session_states[s][:, :, b_start:b_end] = updated_state[s]
+            # Save updated state for next timestep
+            for s in state_keys:
+                session_states[s] = updated_state[s]
 
     del session_states
 
-    # Flatten to (E, flat_total, 1, 1, F)
-    flat_total = W * T * B
-    xs_flat = xs_train.permute(0, 2, 1, 3, 4).reshape(E, flat_total, 1, 1, F)
-    ys_flat = ys_train.permute(0, 2, 1, 3, 4).reshape(E, flat_total, 1, 1, n_features_y)
-
-    # Reshape state buffers: (W, E, T*B, ...) -> (1, E, flat_total, ...)
-    for s in state_keys:
-        state_buffer_current[s] = state_buffer_current[s].transpose(0, 1).transpose(1, 2).reshape(1, E, flat_total, *state_shapes[s])
-        state_buffer_next[s] = state_buffer_next[s].transpose(0, 1).transpose(1, 2).reshape(1, E, flat_total, *state_shapes[s])
-
-    # Per-member validity (bootstrapped members pad different samples): (E, flat_total).
-    # Drop samples padded in every member; the rest keep valid_mask so padded
-    # samples of individual members can be excluded downstream.
-    valid_mask = ~torch.isnan(xs_flat[:, :, 0, 0, :model.n_actions].sum(dim=(-1)))
-    keep = valid_mask.any(dim=0)
     valid_mask = valid_mask[:, keep]
-    xs_flat = xs_flat[:, keep]
-    ys_flat = ys_flat[:, keep]
-    state_buffer_current = {s: state_buffer_current[s][:, :, keep] for s in state_buffer_current}
-    state_buffer_next = {s: state_buffer_next[s][:, :, keep] for s in state_buffer_next}
+    xs_flat = _select_samples(xs_flat, keep).unsqueeze(2).unsqueeze(2)       # (E, n_kept, 1, 1, F)
+    ys_flat = _select_samples(ys_flat, keep).unsqueeze(2).unsqueeze(2)
 
     return state_buffer_current, state_buffer_next, xs_flat, ys_flat, valid_mask
 
@@ -587,7 +601,7 @@ def _ridge_solve_sindy(
                     end = min(start + chunk_size, flat_total)
                     chunk_state = {s: t[:, :, start:end].clone() for s, t in input_state_buffer.items()}
                     model.ridge_sample_mask = valid_mask[:, start:end].to(model.device)
-                    model(xs_flat[:, start:end].to(model.device), chunk_state)
+                    model(xs_flat[:, start:end].to(model.device).contiguous(), chunk_state)
                 break
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
                 model.ridge_sample_mask = None
@@ -595,9 +609,8 @@ def _ridge_solve_sindy(
                     raise
                 if chunk_size <= 1:
                     raise RuntimeError(f"Automatic batch size probing was unsuccessful for the SINDy ridge solve. Current chunk size is {chunk_size} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
-                model.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
-                chunk_size = max(1, chunk_size // 2)
+            _free_after_oom(model)
+            chunk_size = max(1, chunk_size // 2)
 
         model.ridge_sample_mask = None
         success = all(
@@ -718,25 +731,28 @@ def _flatten_state_trajectories_onestep(
     """
     E, B, T, W, F = xs_train.shape
 
-    xs_flat = xs_train.reshape(E, B * T * W, F).unsqueeze(2).unsqueeze(2)  # (E, B*T*W, 1, 1, F)
+    # Transitions in (session, trial, within-trial step) order; only those valid in at least one member are kept,
+    # and only they are gathered from the trajectories (padding costs no memory)
+    xs_samples = _flatten_samples(xs_train)                                                 # (E, B*T*W, F)
+    nan_mask_flat = ~torch.isnan(xs_samples[..., :n_actions].sum(dim=-1))                   # (E, B*T*W)
+    keep = nan_mask_flat.any(dim=0)
+    kept = keep.nonzero().squeeze(-1)
+    session_kept, trial_kept, step_kept = kept // (T * W), (kept // W) % T, kept % W
 
     state_trajectories_flat = {}
     for s, traj in state_trajectories.items():
-        # h_current[w, t] = traj[w-1, t] for w>0, traj[-1, t-1] for w=0 (t-1=0 -> initial state)
-        h_current = torch.cat((traj[-1:, :, :, :-1], traj[:-1, :, :, 1:]), dim=0)  # (W, E, B, T, I)
-        h_next = traj[:, :, :, 1:]  # (W, E, B, T, I)
-        I = traj.shape[-1]
-        h_current_flat = h_current.permute(1, 2, 3, 0, 4).reshape(E, B * T * W, I)
-        h_next_flat = h_next.permute(1, 2, 3, 0, 4).reshape(E, B * T * W, I)
-        state_trajectories_flat[s] = torch.stack((h_current_flat, h_next_flat), dim=2).unsqueeze(0)  # (1, E, B*T*W, 2, I)
+        # h_current[w, t] = traj[w-1, t+1] for w>0, traj[-1, t] for w=0 (t=0 -> initial state); h_next[w, t] = traj[w, t+1]
+        session, trial, step = (index.to(traj.device) for index in (session_kept, trial_kept, step_kept))
+        first_step = step == 0
+        h_current = traj[torch.where(first_step, W - 1, step - 1), :, session, torch.where(first_step, trial, trial + 1)]
+        h_next = traj[step, :, session, trial + 1]                                          # (B_flat, E, I)
+        state_trajectories_flat[s] = torch.stack((h_current, h_next), dim=2).transpose(0, 1).contiguous().unsqueeze(0)  # (1, E, B_flat, 2, I)
 
-    nan_mask_flat = ~torch.isnan(xs_train[..., :n_actions].sum(dim=-1)).reshape(E, B * T * W)  # (E, B*T*W)
-    keep = nan_mask_flat.any(dim=0).to(xs_flat.device)
-    xs_flat = xs_flat[:, keep]
-    state_trajectories_flat = {s: traj[:, :, keep.to(traj.device)] for s, traj in state_trajectories_flat.items()}
-    nan_mask_flat = nan_mask_flat[:, keep.to(nan_mask_flat.device)].unsqueeze(-1)  # (E, B_flat, 1)
+    # one copy per member, as the shooting epochs expect it (the same memory layout keeps the results bit-identical)
+    xs_flat = _select_samples(xs_samples, keep).contiguous().unsqueeze(2).unsqueeze(2)      # (E, B_flat, 1, 1, F)
+    nan_mask_flat = nan_mask_flat[:, keep.to(nan_mask_flat.device)].unsqueeze(-1)          # (E, B_flat, 1)
 
-    return xs_flat, state_trajectories_flat, nan_mask_flat, int(keep.sum())
+    return xs_flat, state_trajectories_flat, nan_mask_flat, len(kept)
 
 
 def _run_shooting_epoch_vectorized(
@@ -915,9 +931,8 @@ def _run_shooting_eval_batched(
                 raise
             if batch_size_sessions <= 1:
                 raise RuntimeError(f"Automatic batch size probing was unsuccessful for shooting evaluation. Current batch size is {batch_size_sessions} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
-            model.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
-            batch_size_sessions = max(1, batch_size_sessions // 2)
+        _free_after_oom(model)
+        batch_size_sessions = max(1, batch_size_sessions // 2)
 
 
 def _run_sindy_training(
@@ -1024,6 +1039,11 @@ def _run_sindy_training(
         xs_21, state_trajectories_21, nan_mask_21, B_21 = _flatten_state_trajectories_onestep(
             xs_train, state_trajectories, model.n_actions,
         )
+        if xs_train_original is not None and E > 1:
+            # Stage 2.2 recomputes the trajectories on the full data: free these before the ridge solve
+            del state_trajectories, nan_mask
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         K_21 = 1
         window_starts_21 = [0]
 
@@ -1161,9 +1181,8 @@ def _run_sindy_training(
                     raise
                 if batch_size_sessions <= 1:
                     raise RuntimeError(f"Automatic batch size probing was unsuccessful. Current batch size is {batch_size_sessions} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
-                model.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
-                batch_size_sessions = max(1, batch_size_sessions // 2)
+            _free_after_oom(model)
+            batch_size_sessions = max(1, batch_size_sessions // 2)
 
     # Switch to full (non-bootstrapped) data with per-member targets
     if xs_train_original is not None and E > 1:
@@ -1331,9 +1350,8 @@ def _run_sindy_training(
                 raise
             if batch_size_sessions <= 1:
                 raise RuntimeError(f"Automatic batch size probing was unsuccessful. Current batch size is {batch_size_sessions} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
-            model.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
-            batch_size_sessions = max(1, batch_size_sessions // 2)
+        _free_after_oom(model)
+        batch_size_sessions = max(1, batch_size_sessions // 2)
 
     model.fit_sindy = True
     return model
@@ -1909,10 +1927,7 @@ def fit_spice(
                     raise RuntimeError(f"Automatic batch size probing was unsuccessful. Current batch size is {batch_size} but could still not be started. Please try again with a smaller ensemble size (current: {model.ensemble_size}).")
             # out of memory: the failed attempt's tensors are referenced by the exception's traceback until the
             # except block is left -- free them only here, else every smaller batch runs out of memory as well
-            model.zero_grad(set_to_none=True)
-            model.state = None
-            gc.collect()
-            torch.cuda.empty_cache()
+            _free_after_oom(model)
             batch_size = max(1, batch_size // 2)
             if verbose:
                 print(f"Out of GPU memory: retrying Stage 1 with a batch size of {batch_size}")

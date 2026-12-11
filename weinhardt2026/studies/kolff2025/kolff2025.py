@@ -1,117 +1,91 @@
+"""kolff2025: load the final SPICE and GRU group models of one seed, fit the benchmark, and evaluate them where the ape
+acts next.
+
+Data: both perspectives of every interaction (benchmarking_kolff2025.build_dataframe); the test set is fold 0 of 5
+folds of whole dyads, i.e. pairings the models were never fit on. All models are group models (one parameter set
+for all apes).
+
+Benchmark: LogisticRegressionModel (benchmarking_kolff2025.py), a lag-1 logistic regression on the current event,
+fitted here in closed form on the training fold.
+GRU: ModelInputGRU (SPICE's inputs), fitted by the benchmark grid search (weinhardt2026/analysis/grid_search/
+benchmark_grid_search.py, --study kolff2025).
+SPICE (spice_kolff2025.py): fitted by weinhardt2026/run.py (slurm_jobs/grid_search.sh, STUDY=kolff2025).
+
+The final checkpoints of the seed in params/ (<kind>_kolff2025_<grid point>_rs<seed>.pkl, utils/final_models.py) are
+scored in analysis_model_evaluation's table (trial likelihood, AIC/BIC) on the trials with a target
+(benchmarking_kolff2025.has_target); SPICE as its best ensemble member (highest SPICE-EQ training likelihood). A model
+without a checkpoint of the seed is not evaluated. --train_gru refits the seed's GRU at the final grid point (read
+from the checkpoint names) as the grid search fits it, and saves it to params/ under the final name
+(benchmark_grid_search.fit_final); the benchmark is always fitted here, so there is no --train_benchmark.
+
+Usage (from the SPICE root):
+    python weinhardt2026/studies/kolff2025/kolff2025.py [--train_gru] [--seed 0] [--analysis]
+
+--analysis runs the model evaluation (default: only load / fit the models).
+"""
+
+import argparse
+import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import torch
 
-from spice import SpiceEstimator
-
-from weinhardt2026.studies.kolff2025.spice_kolff2025 import (
-    SpiceModel, CONFIG, LOSS_FN, LOSS_FN_KWARGS, ESTIMATOR_KWARGS,
-)
-from weinhardt2026.studies.kolff2025.benchmarking_kolff2025 import (
-    get_dataset, evaluation_dataset, has_target, LogisticRegressionModel, ModelInputGRU,
-)
-from weinhardt2026.utils.benchmarking_gru import training
-from weinhardt2026.utils.final_models import best_checkpoint, load_best
 from weinhardt2026.analysis.evaluation.model_evaluation import analysis_model_evaluation
-
-
-train_spice = False
-train_gru = False
-
-
-path_spice = 'weinhardt2026/studies/kolff2025/params/spice_kolff2025.pkl'   # new fits only; otherwise the best final seed is loaded (utils/final_models.py)
-path_gru = 'weinhardt2026/studies/kolff2025/params/gru_kolff2025.pkl'   # new fits only; otherwise the best final seed is loaded (utils/final_models.py)
-
-# -------------------------------------------------------------------------------------------
-# DATALOADER
-# -------------------------------------------------------------------------------------------
-
-# Both perspectives of every interaction (benchmarking_kolff2025.build_dataframe); the test set
-# is fold 0 of 5 folds of whole dyads, i.e. pairings the models were never fit on.
-dataset_train, dataset_test, info_dataset = get_dataset(test_fold=0, verbose=True)
-
-# -------------------------------------------------------------------------------------------
-# SPICE ESTIMATOR (one group model for all apes)
-# -------------------------------------------------------------------------------------------
-
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-estimator = SpiceEstimator(
-    spice_class=SpiceModel,
-    spice_config=CONFIG,
-    n_participants=1,
-    n_reward_features=0,
-    loss_fn=LOSS_FN,
-    loss_fn_kwargs=LOSS_FN_KWARGS,
-    **ESTIMATOR_KWARGS,
-
-    epochs=1000,
-    warmup_steps=500,
-    ensemble_size=10,
-    embedding_size=8,
-    dropout=0.1,
-    sindy_library_polynomial_degree=1,
-
-    device=device,
-    verbose=True,
-    save_path_spice=path_spice,
+from weinhardt2026.analysis.grid_search.benchmark_grid_search import fit_final
+from weinhardt2026.studies.kolff2025.benchmarking_kolff2025 import (
+    LogisticRegressionModel, ModelInputGRU, evaluation_dataset, get_dataset, has_target,
 )
+from weinhardt2026.studies.kolff2025.simulation_kolff2025 import load_spice
+from weinhardt2026.utils.final_models import load_gru, seed_checkpoint
 
-if train_spice:
-    estimator.fit(dataset_train.xs, dataset_train.ys, dataset_test.xs, dataset_test.ys)
-    estimator.save_spice(path_spice)
-else:
-    estimator.load_spice(best_checkpoint('kolff2025', 'spice'))
 
-print("\nSPICE group model:")
-estimator.print_spice_model(participant_id=0)
+STUDY = 'kolff2025'
 
-# -------------------------------------------------------------------------------------------
-# BENCHMARK: LAG-1 LOGISTIC REGRESSION ON THE CURRENT EVENT (group model)
-# -------------------------------------------------------------------------------------------
 
-benchmark = LogisticRegressionModel().fit(dataset_train)
+def main(train_gru: bool, seed: int, analysis: bool):
+    torch.manual_seed(seed)
+    dataset_train, dataset_test, _ = get_dataset(test_fold=0, verbose=True)
 
-# -------------------------------------------------------------------------------------------
-# GRU (no participant embedding, same inputs as SPICE)
-# -------------------------------------------------------------------------------------------
+    # SPICE (run.py checkpoint of the seed)
+    path_spice = seed_checkpoint(STUDY, 'spice', seed)
+    estimator = load_spice(path_spice) if path_spice else None
+    if estimator is None:
+        print(f'No SPICE checkpoint of seed {seed} in params/: SPICE is not evaluated')
+    else:
+        print(f'SPICE: {os.path.basename(path_spice)}')
+        estimator.print_spice_model(participant_id=0)
 
-gru = ModelInputGRU()
+    # Benchmark: closed form on the training fold
+    benchmark = LogisticRegressionModel().fit(dataset_train)
 
-if train_gru:
-    torch.manual_seed(0)
-    gru = training(
-        model=gru,
-        optimizer=torch.optim.Adam(gru.parameters(), lr=0.01),
-        dataset_train=dataset_train,
-        epochs=1000,
-        loss_fn=LOSS_FN,
-        scheduler=True,
-    )
-    torch.save(gru.state_dict(), path_gru)
-else:
-    gru = load_best('kolff2025', 'gru')
+    # GRU (benchmark grid search checkpoint of the seed; refit at the final grid point on request)
+    path_gru = fit_final(STUDY, 'gru', seed) if train_gru else seed_checkpoint(STUDY, 'gru', seed)
+    gru = load_gru(path_gru, ModelInputGRU) if path_gru else None
+    if gru is None:
+        print(f'No GRU checkpoint of seed {seed} in params/: the GRU is not evaluated')
+    else:
+        print(f'GRU: {os.path.basename(path_gru)}')
 
-# -------------------------------------------------------------------------------------------
-# MODEL EVALUATION
-# -------------------------------------------------------------------------------------------
+    if analysis:
+        analysis_model_evaluation(
+            dataset_train=evaluation_dataset(dataset_train),
+            dataset_test=evaluation_dataset(dataset_test),
+            spice_model=estimator,
+            benchmark_model=benchmark,
+            gru_model=gru,
+            trial_filter=has_target,
+            benchmark_group_model=True,   # lag-1 logistic regression: one parameter set for all participants
+            verbose=True,
+        )
 
-estimator.eval()
-gru.eval().to(torch.device('cpu'))
-benchmark.eval()
 
-print("\n--- Model evaluation (train: likelihood, AIC, BIC; test on held-out dyads: likelihood) ---")
-analysis_model_evaluation(
-    dataset_train=evaluation_dataset(dataset_train),
-    dataset_test=evaluation_dataset(dataset_test),
-    spice_model=estimator,
-    benchmark_model=benchmark,
-    gru_model=gru,
-    trial_filter=has_target,
-    benchmark_group_model=True,   # lag-1 logistic regression: one parameter set for all participants
-    verbose=True,
-)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--train_gru', action='store_true', help='refit the GRU (otherwise load it)')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--analysis', action='store_true', help='run the model evaluation')
+    args = parser.parse_args()
+    main(args.train_gru, args.seed, args.analysis)

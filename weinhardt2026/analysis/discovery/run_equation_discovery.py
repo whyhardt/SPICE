@@ -4,7 +4,8 @@ Per study, on its final SPICE seeds (studies/<study>/params/; the benchmark and 
 checkpoints there do not load as SPICE models and are skipped): the mechanisms
 recurring in >= VOTES of the seeds, the reduced equation matrix, the correlation
 between the mechanisms and their structural beta effects on the study's criteria
-(CRITERIA; data with derived criterion columns: utils/participant_metrics.study_data).
+(CRITERIA; data with derived criterion columns: utils/participant_metrics.study_data), and every mechanism's
+dynamics (return maps / input -> h curves at the input levels of mechanism_dynamics_levels.py).
 Every figure is saved with and without annotations.
 
 Output: weinhardt2026/studies/<study>/results/equation_discovery/ (foucault2026: .../equation_discovery/<environment>/)
@@ -25,6 +26,7 @@ sys.path.insert(0, ROOT)
 from spice.utils.analysis.equation_discovery import equation_discovery, load_dataset, model_loader, seed_matrices
 from weinhardt2026.utils.studies import STUDIES, checkpoint_pattern, results_path, spice_module_name
 from weinhardt2026.utils.participant_metrics import study_data
+from weinhardt2026.analysis.discovery.mechanism_dynamics_levels import FIXED, LEVELS
 
 VOTES = 6
 
@@ -72,7 +74,8 @@ def run_study(study):
     matrices_per_seed = seed_matrices(os.path.dirname(checkpoints), model_loader(spice_module, dataset),
                                       os.path.join(output_dir, 'equation_matrices.pkl'), pattern=os.path.basename(checkpoints))
     equation_discovery(matrices_per_seed, output_dir, votes=VOTES, criteria=CRITERIA[study], data=frame,
-                       participant_col=data_kwargs.get('df_participant_id', 'participant'), clean=True)
+                       participant_col=data_kwargs.get('df_participant_id', 'participant'), clean=True,
+                       dynamics_levels=LEVELS.get(study), dynamics_fixed=FIXED.get(study))
 
 
 if __name__ == '__main__':

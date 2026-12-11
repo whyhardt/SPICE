@@ -43,6 +43,18 @@ def final_checkpoints(study: str, kind: str) -> list[str]:
     return sorted(paths, key=checkpoint_seed)
 
 
+def seed_checkpoint(study: str, kind: str, seed: int) -> str | None:
+    """The final `kind` checkpoint of one seed, or None if params/ holds none (error if it holds several)."""
+    try:
+        paths = [path for path in final_checkpoints(study, kind) if checkpoint_seed(path) == seed]
+    except FileNotFoundError:
+        return None
+    if len(paths) > 1:
+        raise ValueError(f'{study}: several final {kind} checkpoints of seed {seed} in params/ (archive the old ones): '
+                         + ', '.join(os.path.basename(path) for path in paths))
+    return paths[0] if paths else None
+
+
 def gru_hidden_size(state_dict: dict) -> int:
     """Hidden size of a GRUModel state dict (weight_hh_l0 is (3 * hidden_size, hidden_size))."""
     return state_dict['gru.weight_hh_l0'].shape[1]

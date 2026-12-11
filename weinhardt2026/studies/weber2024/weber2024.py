@@ -1,9 +1,11 @@
-"""weber2024 (frame resolution): fit (or load) the frame GRU and print a quick evaluation of it and of the SPICE fits.
+"""weber2024 (frame resolution): load (or refit) the frame GRU and print a quick evaluation of it and of the SPICE fits.
 
-GRU: FrameGRU (benchmarking_weber2024.py; participant embedding 8, hidden size 32 by default, dropout 0.1,
-Adam lr 0.01, 1000 epochs with all training sessions in one batch, no scheduler; the full training set (~10,600 frames
-per session) needs ~18 GB of GPU memory, a batch of 60 sessions (--batch_size 60) ~3 GB), scored by spice_weber2024.log_likelihood: the log likelihood of the
-next frame's move [-1, stay, +1], per scored frame and summed per beam (the frames of a beam until the next onset).
+GRU: FrameGRU (benchmarking_weber2024.py), fitted by the GRU grid search (weinhardt2026/analysis/grid_search/
+benchmark_grid_search.py, --study weber2024; all training sessions in one batch, ~18 GB of GPU memory); the final
+checkpoint of the seed in params/ (gru_weber2024_<grid point>_rs<seed>.pkl, utils/final_models.py) is loaded, and
+--train_gru refits it at that grid point as the grid search fits it (benchmark_grid_search.fit_final). Scored by
+spice_weber2024.log_likelihood: the log likelihood of the next frame's move [-1, stay, +1], per scored frame and summed
+per beam (the frames of a beam until the next onset).
 
 Reference points: a per-participant constant move distribution ("chance"), and the same for frames where the key is
 held versus not ("persistence": the next move given the current one). Per-beam values are not comparable with the
@@ -14,10 +16,12 @@ params/spice_weber2024_*_rs<seed>.pkl is scored as its best ensemble member (hig
 per frame), as SPICE-RNN and SPICE-EQ.
 
 There is no frame-level benchmark yet (the change-point observer of the beam-level models predicts the shield at the
-next beam, not the moves of the frames).
+next beam, not the moves of the frames), so there is no --train_benchmark.
 
 Usage (from the SPICE root):
-    python weinhardt2026/studies/weber2024/weber2024.py [--train_gru] [--seed 0] [--hidden_size 32]
+    python weinhardt2026/studies/weber2024/weber2024.py [--train_gru] [--seed 0] [--analysis]
+
+--analysis prints the evaluation table (default: only refit the GRU if --train_gru is given).
 """
 
 import argparse
@@ -31,15 +35,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 import numpy as np
 import torch
 
+from weinhardt2026.analysis.grid_search.benchmark_grid_search import fit_final
 from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, FrameGRU, get_dataset
 from weinhardt2026.studies.weber2024 import spice_weber2024
-from weinhardt2026.studies.weber2024.spice_weber2024 import AI, N_ACTIONS, frame_nll, log_likelihood
-from weinhardt2026.utils.benchmarking_gru import training
+from weinhardt2026.studies.weber2024.spice_weber2024 import AI, N_ACTIONS, log_likelihood
+from weinhardt2026.utils.final_models import load_gru, seed_checkpoint
 from weinhardt2026.utils.studies import load_spice
 
 
 PARAMS_DIR = 'weinhardt2026/studies/weber2024/params'
-GRU_EMBEDDING_SIZE = 8
 
 
 def score(log_likelihood_frames: torch.Tensor, xs: torch.Tensor) -> tuple[float, float]:
@@ -90,11 +94,17 @@ def spice_scores(estimator, dataset, use_sindy: bool) -> list[tuple[float, float
     return [score(member, dataset.xs) for member in log_likelihoods]
 
 
-def main(train_gru: bool, seed: int, hidden_size: int, epochs: int, batch_size: int):
+def main(train_gru: bool, seed: int, analysis: bool):
     torch.manual_seed(seed)
     dataset_train, dataset_test = get_dataset(test_blocks=TEST_BLOCKS)
     n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
     print(f'weber2024: {n_participants} participants; test blocks {TEST_BLOCKS}')
+
+    # GRU: the final checkpoint of this seed (selected grid point; refit on request)
+    path_gru = fit_final('weber2024', 'gru', seed) if train_gru else seed_checkpoint('weber2024', 'gru', seed)
+    if not analysis:
+        return
+
     print(f'{"model":24s} {"LL/frame train":>15s} {"LL/frame test":>14s} {"LL/beam train":>14s} {"LL/beam test":>13s}')
 
     references_train = reference_log_likelihoods(dataset_train, dataset_train)
@@ -103,16 +113,8 @@ def main(train_gru: bool, seed: int, hidden_size: int, epochs: int, batch_size: 
         (frame_train, beam_train), (frame_test, beam_test) = references_train[name], references_test[name]
         print(f'{name:24s} {frame_train:15.4f} {frame_test:14.4f} {beam_train:14.4f} {beam_test:13.4f}')
 
-    path_gru = os.path.join(PARAMS_DIR, f'gru_weber2024_lr0.01_sc0_es8_hs{hidden_size}_do0.1_rs{seed}.pkl')
-    gru = FrameGRU(n_participants=n_participants, hidden_size=hidden_size, embedding_size=GRU_EMBEDDING_SIZE,
-                   dropout=0.1)
-    if train_gru:
-        gru = training(model=gru, optimizer=torch.optim.Adam(gru.parameters(), lr=0.01), dataset_train=dataset_train,
-                       dataset_test=dataset_test, epochs=epochs, batch_size=batch_size, loss_fn=frame_nll,
-                       scheduler=False, device=torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
-        torch.save(gru.cpu().state_dict(), path_gru)
-    if os.path.exists(path_gru):
-        gru.load_state_dict(torch.load(path_gru, map_location='cpu'))
+    if path_gru is not None:
+        gru = load_gru(path_gru, FrameGRU)
         (frame_train, beam_train), (frame_test, beam_test) = (gru_log_likelihood(gru, dataset)
                                                               for dataset in (dataset_train, dataset_test))
         print(f'{"gru":24s} {frame_train:15.4f} {frame_test:14.4f} {beam_train:14.4f} {beam_test:13.4f}')
@@ -131,10 +133,8 @@ def main(train_gru: bool, seed: int, hidden_size: int, epochs: int, batch_size: 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--train_gru', action='store_true', help='fit the GRU (otherwise load it from params/)')
+    parser.add_argument('--train_gru', action='store_true', help='refit the GRU (otherwise load it from params/)')
     parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--hidden_size', type=int, default=32)
-    parser.add_argument('--epochs', type=int, default=1000)
-    parser.add_argument('--batch_size', type=int, default=None, help='sessions per batch (default: all; ~50 MB of GPU memory each)')
+    parser.add_argument('--analysis', action='store_true', help='print the evaluation table')
     args = parser.parse_args()
-    main(args.train_gru, args.seed, args.hidden_size, args.epochs, args.batch_size)
+    main(args.train_gru, args.seed, args.analysis)

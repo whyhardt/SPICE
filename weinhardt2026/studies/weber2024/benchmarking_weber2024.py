@@ -1,6 +1,6 @@
 """weber2024 (frame resolution): data loading and the GRU baseline (spice_weber2024.py for the conventions).
 
-GRU (`FrameGRU`): one GRU step per frame, over every session's valid frames in order (the beams' within-trial padding
+GRU (`FrameGRU`): one GRU step per step (FRAMES_PER_BIN frames), over every session's valid steps in order (the beams' within-trial padding
 is skipped, so the hidden state runs on from a beam's last frame into the next beam's onset). Inputs per frame: the
 move into the frame (one-hot), shield and beam (sin, cos), onset indicator, frames since onset (/ 60, at most 1),
 laser_caught, volatility and stochasticity; never the hidden mean or the learner's ideal location. Output: logits of
@@ -15,14 +15,15 @@ import torch.nn as nn
 
 from spice import SpiceDataset, csv_to_dataset, split_data_along_blockdim
 
-from weinhardt2026.studies.weber2024.spice_weber2024 import AI, DATA_KWARGS, N_ACTIONS, prepare_dataset
+from weinhardt2026.studies.weber2024.spice_weber2024 import AI, DATA_KWARGS, FRAMES_PER_BIN, MAX_FRAMES, N_ACTIONS, prepare_dataset
 
 
 TEST_BLOCKS = (3, 5, 9, 12)     # of 0-15: every volatility x stochasticity cell once per participant
 PATH_DATA = 'weinhardt2026/studies/weber2024/data/weber2024.csv'
-PATH_CACHE = 'weinhardt2026/studies/weber2024/data/weber2024.pt'     # csv_to_dataset takes minutes on 5M frames
+# csv_to_dataset takes minutes on 5M frames; one cache per resolution
+PATH_CACHE = f'weinhardt2026/studies/weber2024/data/weber2024_frames{MAX_FRAMES}_bin{FRAMES_PER_BIN}.pt'
 
-FRAME_SCALE = 60.               # longest beam (frames; MAX_FRAMES)
+FRAME_SCALE = float(MAX_FRAMES)  # longest beam (frames)
 
 
 # -------------------------------------------------------------------------------------------

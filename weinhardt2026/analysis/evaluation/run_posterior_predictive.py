@@ -4,7 +4,7 @@ behavior with the real participants' behavior on summary statistics.
 
 Discrete studies (dezfouli2019, ganesh2024a, eckstein2026, bustamante2023, braun2018, kolff2025) and the
 continuous studies, scored by their own likelihood (bruckner2025, weber2024, foucault2026_<environment>; the models
-sample their responses from it: learning rate and stay / move probability by condition x |prediction error|,
+sample their responses from it: move probability and learning rate by condition x |prediction error|,
 bruckner2025's anchoring slope):
     Every model instance (final seed of GRU, Benchmark, SPICE-EQ, SPICE-RNN) runs the experiment N_RUNS
     times, run r with torch seed r. Every statistic is a ratio of sums over a participant's sessions
@@ -23,22 +23,28 @@ the ensemble member with the highest training likelihood per seed). Study loadin
 study's simulation_<study>.py (load_dataset, load_models, generate; utils/study_models.py).
 
 Per study, written to weinhardt2026/studies/<study>/results/posterior_predictive/ (foucault2026: .../<environment>/):
-    ppc_<panel>.png/.pdf         one figure for the single statistics ('scalars') and one per grid; violins over
-                                 participants x runs (x instances) per model, participants as dots (models: pooled
-                                 over instances and runs) joined to Real (SPICE-RNN: to SPICE-EQ).
+    ppc.png/.pdf                 one figure with every panel, one section per category (the single statistics, then
+                                 each grid); violins over participants x runs (x instances) per model, participants
+                                 as dots (models: pooled over instances and runs) joined to Real (SPICE-RNN: to
+                                 SPICE-EQ); only participants with a real value in the cell. nRMSE per cell, per
+                                 category and the mean over categories (the reported score).
     ppc_bins.json                the bins of the grids, from the real data (95% of the decisions captured)
     ppc_participants.csv         per (model, participant, statistic) value (models: pooled over instances and runs)
     ppc_scores_instances.csv     per (model, instance, seed, panel, statistic) nRMSE; statistic 'all' = panel score,
                                  panel 'all' = overall score
     ppc_scores.csv               the same, mean and SD over instances
-    cache_runs<N>_bins<hash>/    simulated counts per (model, instance) for these bins; re-used unless --recompute
+    simulations_runs<N>/         the simulated runs per (model, instance): the input columns the simulation changes and
+                                 the targets (lossless, compressed); re-used while the model's checkpoint is unchanged
+                                 (--resimulate forces a new simulation), so a new statistic or figure needs no simulation
+    cache_runs<N>_bins<hash>/    counts of these runs per (model, instance) for these bins (--recount counts again)
 
 analysis/evaluation/run_model_evaluation.py reads the overall scores (ppc_scores_instances.csv, panel 'all').
 
 Usage:
     python weinhardt2026/analysis/evaluation/run_posterior_predictive.py all
     python weinhardt2026/analysis/evaluation/run_posterior_predictive.py braun2018 dezfouli2019 --n_runs 10
-    python weinhardt2026/analysis/evaluation/run_posterior_predictive.py all --recompute
+    python weinhardt2026/analysis/evaluation/run_posterior_predictive.py all --recount      # changed statistic definitions
+    python weinhardt2026/analysis/evaluation/run_posterior_predictive.py all --resimulate
 """
 
 import os
@@ -63,6 +69,7 @@ import numpy as np
 import pandas as pd
 import torch
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgba
 from matplotlib.transforms import blended_transform_factory
 
 from spice import SpiceDataset
@@ -76,9 +83,8 @@ N_RUNS = 100            # runs per model instance, run r with torch seed r
 
 MODEL_ORDER = ['GRU', 'Benchmark', 'Real', 'SPICE-EQ', 'SPICE-RNN']
 DOT_LINKS = {'GRU': 'Real', 'Benchmark': 'Real', 'SPICE-EQ': 'Real', 'SPICE-RNN': 'SPICE-EQ'}   # participant lines
-# the GRU - Real lines pass behind the Benchmark violins (lines default 2, violins default 1)
-LINK_ZORDER = {'GRU': 1.2}
-VIOLIN_ZORDER = {'Benchmark': 1.5}
+# drawing order, back to front: participant lines, violins, participant dots, medians
+ZORDER = {'lines': 1, 'violins': 2, 'dots': 3, 'medians': 4}
 SIMULATED_MODELS = [model for model in MODEL_ORDER if model != 'Real']
 # model colors of spice.utils.plotting (as in run_model_evaluation.py); Real is neutral ink
 COLORS = {**MODEL_COLORS, 'Real': '#6b6b6b'}
@@ -92,6 +98,9 @@ KIND_TO_MODELS = {'GRU': ['GRU'], 'Benchmark': ['Benchmark'], 'SPICE': ['SPICE-E
 # PANELS AND STUDY SPECIFICATIONS
 # -------------------------------------------------------------------------------------------
 
+CATEGORIES = ('summary', 'learning', 'choice')   # summary statistics, learning (e.g. learning rates), choosing (e.g. P(Move))
+
+
 @dataclass
 class Panel:
     """One statistic (grid of 1 x 1) or a grid of statistics (one per cell); scored as one unit."""
@@ -102,6 +111,8 @@ class Panel:
     xlabel: str = ''
     ylabel: str = ''
     min_count: int = 1
+    hide_top: int = 0       # participants with the highest real values left out of the figure (not the scores)
+    category: str = 'summary'   # CATEGORIES: the figure's sections are ordered by it (single statistics: summary)
 
     @property
     def is_grid(self) -> bool:
@@ -168,6 +179,18 @@ def _quantile_edges(values: np.ndarray, n_bins: int) -> list[float]:
     return [float(edge) for edge in np.quantile(values, np.linspace(tail, 1 - tail, n_bins + 1))]
 
 
+def _range_labels(edges: list, scale: float = 1., digits: int = 2, unit: str = '') -> list[str]:
+    def number(value):
+        return f'{value * scale:.{digits}f}'.replace('-', '−')
+    separator = ' – ' if min(edges) < 0 else '–'
+    return [f'{number(low)}{separator}{number(high)}{unit}' for low, high in zip(edges[:-1], edges[1:])]
+
+
+def _broadcast_rows(rows: np.ndarray, shape: tuple) -> np.ndarray:
+    """A row index per session -> per (session, trial)."""
+    return np.broadcast_to(np.asarray(rows)[:, None], shape)
+
+
 # ── Braun 2018: reward-based voluntary task switching ──────────────────────────────────────
 # Action 1 = switch. The inputs of trial t ([difference = other - current, current_decreased,
 # other_increased]) are the state shown before the choice of trial t + 1 (timeshift -1), so they
@@ -199,25 +222,33 @@ def _braun_bins(dataset: SpiceDataset) -> dict:
 def _braun_counts(dataset: SpiceDataset, bins: dict) -> dict:
     decision, decided, difference, current_decreased, other_increased, repeats = _braun_state(dataset)
     differences = bins['difference']
-    cols = np.full(difference.shape, -1)
+    points = np.full(difference.shape, -1)
     for index, value in enumerate(differences):
-        cols[difference == value] = index
-    rows = _bin_index(repeats, bins['repeats'])
-    counts = _grid_counts('switch_difference_repeats', decision, decided, rows, cols,
-                          len(bins['repeats']) - 1, len(differences))
-    counts.update(_grid_counts('switch_change', decision, decided, np.nan_to_num(current_decreased, nan=-1).astype(int),
-                               np.nan_to_num(other_increased, nan=-1).astype(int), 2, 2))
+        points[difference == value] = index
+    repeat_bins = _bin_index(repeats, bins['repeats'])   # columns of both grids
+    n_repeat_bins = len(bins['repeats']) - 1
+    counts = _grid_counts('switch_points_repeats', decision, decided, points, repeat_bins, len(differences), n_repeat_bins)
+    change = (2 * np.nan_to_num(current_decreased, nan=-1) + np.nan_to_num(other_increased, nan=-1)).astype(int)
+    change[np.isnan(current_decreased) | np.isnan(other_increased)] = -1
+    counts.update(_grid_counts('switch_change_repeats', decision, decided, change, repeat_bins,
+                               len(BRAUN_CHANGES), n_repeat_bins))
     return counts
+
+
+# row = 2 * current_decreased + other_increased
+BRAUN_CHANGES = ['Current constant,\nother constant', 'Current constant,\nother increase',
+                 'Current decrease,\nother constant', 'Current decrease,\nother increase']
 
 
 def _braun_panels(bins: dict) -> list[Panel]:
     return [
-        Panel('switch_difference_repeats', 'P(Switch | Point Difference, Repeats)',
-              row_labels=_integer_labels(bins['repeats']), col_labels=[f'{d:+d}' for d in bins['difference']],
-              xlabel='Point difference (other − current)', ylabel='Repeats of the current task', min_count=MIN_COUNT),
-        Panel('switch_change', 'P(Switch | Value Change)',
-              row_labels=['Current constant', 'Current decrease'], col_labels=['Other constant', 'Other increase'],
-              min_count=MIN_COUNT),
+        Panel('switch_points_repeats', 'P(Switch) | Point Difference × Repeats',
+              row_labels=[f'{d:+d}' for d in bins['difference']], col_labels=_integer_labels(bins['repeats']),
+              xlabel='Repeats of the current task', ylabel='Point difference (other − current)', min_count=MIN_COUNT,
+              category='choice'),
+        Panel('switch_change_repeats', 'P(Switch) | Value Change × Repeats',
+              row_labels=BRAUN_CHANGES, col_labels=_integer_labels(bins['repeats']),
+              xlabel='Repeats of the current task', ylabel='Value change', min_count=MIN_COUNT, category='choice'),
     ]
 
 
@@ -245,18 +276,17 @@ def _bustamante_state(dataset: SpiceDataset):
 
 
 def _bustamante_bins(dataset: SpiceDataset) -> dict:
-    _, _, in_patch, exit_next, harvests, last_reward = _bustamante_state(dataset)
+    _, _, in_patch, exit_next, _, last_reward = _bustamante_state(dataset)
     exits = in_patch & (exit_next == 1)
-    return dict(harvests=_integer_edges(harvests[exits], n_bins=6),
-                exit_reward=_quantile_edges(last_reward[exits], n_bins=5))
+    return dict(exit_reward=_quantile_edges(last_reward[exits], n_bins=5))
 
 
 def _bustamante_counts(dataset: SpiceDataset, bins: dict) -> dict:
-    choices, rewards, in_patch, exit_next, harvests, last_reward = _bustamante_state(dataset)
-    rows = _bin_index(harvests, bins['harvests'])
+    """exit_last_reward: P(Exit | last reward), pooled over the harvests in the patch and all conditions."""
+    choices, rewards, in_patch, exit_next, _, last_reward = _bustamante_state(dataset)
     cols = _bin_index(last_reward, bins['exit_reward'], closed_last=True)
-    counts = _grid_counts('exit_harvests_reward', exit_next, in_patch, rows, cols,
-                          len(bins['harvests']) - 1, len(bins['exit_reward']) - 1)
+    counts = _grid_counts('exit_last_reward', exit_next, in_patch, np.zeros_like(cols), cols,
+                          1, len(bins['exit_reward']) - 1)
 
     counts['exit_reward'] = _ratio(last_reward, in_patch & (exit_next == 1))
     first_input = dataset.n_actions + dataset.n_reward_features
@@ -268,13 +298,10 @@ def _bustamante_counts(dataset: SpiceDataset, bins: dict) -> dict:
 
 
 def _bustamante_panels(bins: dict) -> list[Panel]:
-    scale = _bustamante_reward_scale()
-    edges = bins['exit_reward']
     return [
-        Panel('exit_harvests_reward', 'P(Exit | Harvests, Reward)',
-              row_labels=_integer_labels(bins['harvests']),
-              col_labels=[f'{low * scale:.1f}–{high * scale:.1f}' for low, high in zip(edges[:-1], edges[1:])],
-              xlabel='Last reward (apples; exit threshold bins)', ylabel='Harvests in the patch', min_count=MIN_COUNT),
+        Panel('exit_last_reward', 'P(Exit) | Last Reward',
+              col_labels=_range_labels(bins['exit_reward'], scale=_bustamante_reward_scale(), digits=1),
+              xlabel='Last reward (apples; all conditions)', min_count=MIN_COUNT, category='choice'),
         Panel('exit_reward', 'Mean Exit Reward'),
         Panel('reward_rate', 'Reward Rate (reward / s)'),
     ]
@@ -287,36 +314,144 @@ def _bustamante_panels(bins: dict) -> list[Panel]:
 N_LEARNING_BINS = 5
 
 
-def _bandit_counts(dataset: SpiceDataset, best: np.ndarray) -> dict:
+BANDIT_SCALARS = {'p_best': 'P(Best Arm)', 'switch_lose': 'P(Switch | Lose)', 'stay_win': 'P(Stay | Win)',
+                  'reward_rate': 'Reward Rate (reward / trial)'}
+
+
+def _bandit_signals(dataset: SpiceDataset, best: np.ndarray) -> dict:
+    """Per scalar statistic: (values, mask), both (n_sessions, n_trials), aligned at trial t: the choice at t (p_best,
+    reward_rate) or the feedback at t and the choice at t + 1 (switch_lose, stay_win)."""
     choices, rewards = choices_and_rewards(dataset)
     valid = ~np.isnan(choices)
-    stay = (choices[:, 1:] == choices[:, :-1]).astype(float)
-    decided = valid[:, 1:] & valid[:, :-1]
-    previous_reward = rewards[:, :-1]
+    stay = np.zeros_like(choices)
+    stay[:, :-1] = choices[:, 1:] == choices[:, :-1]
+    decided = np.zeros_like(valid)
+    decided[:, :-1] = valid[:, 1:] & valid[:, :-1]
+    return {
+        'p_best': (best, valid),
+        'switch_lose': (1. - stay, decided & (rewards <= 0.5)),
+        'stay_win': (stay, decided & (rewards > 0.5)),
+        'reward_rate': (rewards, valid),
+    }
 
+
+def _bandit_counts(dataset: SpiceDataset, best: np.ndarray) -> dict:
+    valid = ~np.isnan(choices_and_rewards(dataset)[0])
     position = np.cumsum(valid, axis=1) - 1
     progress = np.floor(N_LEARNING_BINS * position / np.maximum(valid.sum(axis=1, keepdims=True), 1)).astype(int)
     counts = _grid_counts('learning_curve', best, valid, np.zeros_like(progress), np.where(valid, progress, -1),
                           1, N_LEARNING_BINS)
-    counts.update({
-        'p_best': _ratio(best, valid),
-        'switch_lose': _ratio(1. - stay, decided & (previous_reward <= 0.5)),
-        'stay_win': _ratio(stay, decided & (previous_reward > 0.5)),
-        'reward_rate': _ratio(rewards, valid),
-    })
+    counts.update({name: _ratio(values, mask) for name, (values, mask) in _bandit_signals(dataset, best).items()})
     return counts
 
 
-def _bandit_panels(bins: dict) -> list[Panel]:
+def _bandit_scalar_panels() -> list[Panel]:
     return [
-        Panel('p_best', 'P(Best Arm)'),
-        Panel('switch_lose', 'P(Switch | Lose)', min_count=MIN_COUNT),
-        Panel('stay_win', 'P(Stay | Win)', min_count=MIN_COUNT),
-        Panel('reward_rate', 'Reward Rate (reward / trial)'),
-        Panel('learning_curve', 'Learning Curve: P(Best Arm)',
-              col_labels=[f'{100 * i // N_LEARNING_BINS}–{100 * (i + 1) // N_LEARNING_BINS}%' for i in range(N_LEARNING_BINS)],
-              xlabel='Block progress (share of trials)', min_count=MIN_COUNT),
+        Panel('p_best', BANDIT_SCALARS['p_best']),
+        Panel('switch_lose', BANDIT_SCALARS['switch_lose'], min_count=MIN_COUNT),
+        Panel('stay_win', BANDIT_SCALARS['stay_win'], min_count=MIN_COUNT),
+        Panel('reward_rate', BANDIT_SCALARS['reward_rate']),
     ]
+
+
+def _learning_curve_panel() -> Panel:
+    return Panel('learning_curve', 'P(Best Arm) | Block Progress',
+                 col_labels=[f'{100 * i // N_LEARNING_BINS}–{100 * (i + 1) // N_LEARNING_BINS}%' for i in range(N_LEARNING_BINS)],
+                 xlabel='Block progress (share of trials)', min_count=MIN_COUNT, category='learning')
+
+
+# reward history (rewards at t, t - 1, t - 2; + above bins['history_threshold']) -> 4 r_t + 2 r_{t-1} + r_{t-2}
+HISTORY_PATTERNS = {'+++': 7, '++−': 6, '+−−': 4, '−−−': 0, '−−+': 1, '−++': 3}
+
+
+def _history_threshold(dataset: SpiceDataset) -> float:
+    """The mean reward before a switch (r_t of the trials whose next choice is another arm), from the real data."""
+    choices, rewards = choices_and_rewards(dataset)
+    decided = ~np.isnan(choices[:, 1:]) & ~np.isnan(choices[:, :-1])
+    switch = choices[:, 1:] != choices[:, :-1]
+    return float(np.nanmean(rewards[:, :-1][decided & switch]))
+
+
+def _history_counts(dataset: SpiceDataset, bins: dict) -> dict:
+    """P(Switch at t + 1) by the pattern of the rewards at t, t - 1, t - 2 (HISTORY_PATTERNS; the two alternating
+    patterns are left out)."""
+    choices, rewards = choices_and_rewards(dataset)
+    valid = ~np.isnan(choices)
+    positive = (rewards > bins['history_threshold']).astype(int)
+    code = 4 * positive[:, 2:-1] + 2 * positive[:, 1:-2] + positive[:, :-3]
+    lookup = np.full(8, -1)
+    lookup[list(HISTORY_PATTERNS.values())] = np.arange(len(HISTORY_PATTERNS))
+    decided = valid[:, 3:] & valid[:, 2:-1] & valid[:, 1:-2] & valid[:, :-3]
+    switch = (choices[:, 3:] != choices[:, 2:-1]).astype(float)
+    return _grid_counts('switch_history', switch, decided, np.zeros_like(code), lookup[code], 1, len(HISTORY_PATTERNS))
+
+
+def _history_panel(bins: dict) -> Panel:
+    return Panel('switch_history', 'P(Switch) | Reward History', col_labels=list(HISTORY_PATTERNS),
+                 xlabel=f'Rewards at t, t − 1, t − 2 (+: above {bins["history_threshold"]:.2f}, the mean reward before a switch)',
+                 min_count=MIN_COUNT, category='learning')
+
+
+def _bandit_bins(dataset: SpiceDataset) -> dict:
+    return {**_run_bins(dataset), 'history_threshold': _history_threshold(dataset)}
+
+
+def _run_state(dataset: SpiceDataset):
+    """The decision at t + 1 (switch = another arm than at t) for t >= 1, with the reward change r_t - r_{t-1} and the
+    length of the current run at t (consecutive choices of the arm chosen at t, t included)."""
+    choices, rewards = choices_and_rewards(dataset)
+    valid = ~np.isnan(choices)
+    run = np.full_like(choices, np.nan)
+    current = np.ones(choices.shape[0])
+    for t in range(choices.shape[1]):
+        if t > 0:
+            current = np.where(choices[:, t] == choices[:, t - 1], current + 1., 1.)
+        run[:, t] = np.where(valid[:, t], current, np.nan)
+    switch = (choices[:, 2:] != choices[:, 1:-1]).astype(float)
+    decided = valid[:, 2:] & valid[:, 1:-1] & valid[:, :-2]
+    return switch, decided, rewards[:, 1:-1] - rewards[:, :-2], run[:, 1:-1]
+
+
+def _run_bins(dataset: SpiceDataset) -> dict:
+    """Run lengths: integer bins; reward change: its values if there are at most N_CHANGE_BINS (binary rewards),
+    else quantile bins."""
+    _, decided, change, run = _run_state(dataset)
+    values = np.unique(change[decided])
+    bins = dict(run=_integer_edges(run[decided], n_bins=6))
+    if len(values) <= N_CHANGE_BINS:
+        bins['reward_change_values'] = [float(value) for value in values]
+    else:
+        bins['reward_change'] = _quantile_edges(change[decided], N_CHANGE_BINS)
+    return bins
+
+
+def _run_counts(dataset: SpiceDataset, bins: dict) -> dict:
+    """Rows: reward change r_t - r_{t-1}; columns: repeats of the current choice (run length), as braun2018's repeats."""
+    switch, decided, change, run = _run_state(dataset)
+    if 'reward_change_values' in bins:
+        rows = np.full(change.shape, -1)
+        for index, value in enumerate(bins['reward_change_values']):
+            rows[np.isclose(change, value)] = index
+        n_rows = len(bins['reward_change_values'])
+    else:
+        rows = _bin_index(change, bins['reward_change'], closed_last=True)
+        n_rows = len(bins['reward_change']) - 1
+    cols = _bin_index(run, bins['run'])
+    return _grid_counts('switch_reward_repeats', switch, decided, rows, cols, n_rows, len(bins['run']) - 1)
+
+
+def _run_panel(bins: dict) -> Panel:
+    if 'reward_change_values' in bins:
+        labels = [f'{value:+g}' for value in bins['reward_change_values']]
+    else:
+        labels = _range_labels(bins['reward_change'])
+    return Panel('switch_reward_repeats', 'P(Switch) | Reward Change × Repeats',
+                 row_labels=labels, col_labels=_integer_labels(bins['run']),
+                 xlabel='Repeats of the current choice', ylabel='Reward change r$_t$ − r$_{t-1}$', min_count=MIN_COUNT,
+                 category='choice')
+
+
+N_CHANGE_BINS = 5
 
 
 def _chose(choices: np.ndarray, arm: np.ndarray) -> np.ndarray:
@@ -336,7 +471,10 @@ def _dezfouli_counts(dataset: SpiceDataset, bins: dict) -> dict:
     choices, _ = choices_and_rewards(dataset)
     metadata = dataset.xs[:, :, 0, -3:].nan_to_num(-1).max(dim=1).values.long()   # trial 0 may be padded
     probabilities = _dezfouli_probabilities()[metadata[:, -1], metadata[:, 0]]
-    return _bandit_counts(dataset, _chose(choices, probabilities.argmax(dim=-1).numpy()[:, None]))
+    counts = _bandit_counts(dataset, _chose(choices, probabilities.argmax(dim=-1).numpy()[:, None]))
+    counts.update(_run_counts(dataset, bins))
+    counts.update(_history_counts(dataset, bins))
+    return counts
 
 
 @lru_cache
@@ -362,6 +500,8 @@ def _eckstein_counts(dataset: SpiceDataset, bins: dict) -> dict:
         cyclic &= rotation[:, k:k + cyclic.shape[1]] & (step[:, k:k + cyclic.shape[1]] == step[:, :cyclic.shape[1]])
     has_trials = (~np.isnan(choices)).sum(axis=1) > n_arms
     counts['cyclic'] = (cyclic.sum(axis=1).astype(float), has_trials.astype(float))
+    counts.update(_run_counts(dataset, bins))
+    counts.update(_history_counts(dataset, bins))
     return counts
 
 
@@ -374,34 +514,52 @@ def _ganesh_contrast(dataset: SpiceDataset) -> tuple[np.ndarray, np.ndarray]:
 
 def _ganesh_bins(dataset: SpiceDataset) -> dict:
     abs_contrast, _ = _ganesh_contrast(dataset)
-    return dict(contrast=_quantile_edges(abs_contrast[~np.isnan(abs_contrast)], n_bins=5))
+    abs_contrast = abs_contrast[~np.isnan(abs_contrast)]
+    # bins of 0.01 up to 0.1 (as Ganesh et al., 2024), the easy trials above (~0.37-0.45) in one bin
+    return dict(contrast=[round(0.01 * i, 2) for i in range(11)] + [float(abs_contrast.max())])
 
 
 def _ganesh_counts(dataset: SpiceDataset, bins: dict) -> dict:
     """Best arm: the side the block's contingency favors (higher- or lower-contrast side, read from the
-    replayed outcomes, so the same for real and simulated behavior)."""
+    replayed outcomes, so the same for real and simulated behavior). The bandit statistics also per |contrast
+    difference| of trial t (contrast_scalars) and per contingency (contingency_scalars; 100/0: the block's share of
+    rewarded high-contrast trials beyond 0.5 +- 0.3), one column per statistic (as the single statistics above them);
+    switch_lose and stay_win by the feedback trial t."""
     choices, _ = choices_and_rewards(dataset)
     valid = ~np.isnan(choices)
     abs_contrast, left_is_high = _ganesh_contrast(dataset)
     schedule = _payout_schedule('ganesh2024a')[:, :choices.shape[1]]
     reward_high = np.where(left_is_high, schedule[..., 0], schedule[..., 1])
-    high_favored = _ratio(reward_high, valid)[0] > 0.5 * valid.sum(axis=1)
-    best = ((choices == 0) == left_is_high) == high_favored[:, None]
+    share_high = _ratio(reward_high, valid)[0] / np.maximum(valid.sum(axis=1), 1)
+    best = ((choices == 0) == left_is_high) == (share_high > 0.5)[:, None]
     best = np.where(valid, best.astype(float), np.nan)
 
     counts = _bandit_counts(dataset, best)
-    cols = _bin_index(abs_contrast, bins['contrast'], closed_last=True)
-    counts.update(_grid_counts('best_contrast', best, valid, np.zeros_like(cols), cols, 1, len(bins['contrast']) - 1))
+    contrast = _bin_index(abs_contrast, bins['contrast'], closed_last=True)
+    contingency = _broadcast_rows((np.abs(share_high - 0.5) > 0.3).astype(int), valid.shape)
+    for col, (values, mask) in enumerate(_bandit_signals(dataset, best).values()):
+        for row in range(len(bins['contrast']) - 1):
+            counts[f'contrast_scalars[{row},{col}]'] = _ratio(values, mask & (contrast == row))
+        for row in range(len(GANESH_CONTINGENCIES)):
+            counts[f'contingency_scalars[{row},{col}]'] = _ratio(values, mask & (contingency == row))
     return counts
+
+
+GANESH_CONTINGENCIES = ['70/30', '100/0']
 
 
 def _ganesh_panels(bins: dict) -> list[Panel]:
     edges = bins['contrast']
-    return _bandit_panels(bins) + [
-        Panel('best_contrast', 'P(Best Arm | Contrast Difference)',
-              col_labels=[f'{low:.2f}–{high:.2f}' for low, high in zip(edges[:-1], edges[1:])],
-              xlabel='|Contrast difference|', min_count=MIN_COUNT),
+    statistics = list(BANDIT_SCALARS.values())
+    by_statistic = [
+        Panel('contrast_scalars', 'Summary Statistics | |Contrast Difference|', col_labels=statistics,
+              row_labels=_range_labels(edges[:-1]) + [f'> {edges[-2]:.2f}'],
+              ylabel='|Contrast difference| (P(Switch | Lose), P(Stay | Win): of the feedback trial)',
+              min_count=MIN_COUNT),
+        Panel('contingency_scalars', 'Summary Statistics | Contingency', col_labels=statistics,
+              row_labels=GANESH_CONTINGENCIES, ylabel='Contingency (favoured / other item)', min_count=MIN_COUNT),
     ]
+    return _bandit_scalar_panels() + by_statistic + [_learning_curve_panel()]
 
 
 # ── Kolff 2025: grooming interactions (group models) ───────────────────────────────────────
@@ -493,33 +651,60 @@ def _bruckner_bins(dataset: SpiceDataset) -> dict:
     return dict(error=_quantile_edges(np.abs(signals['error'][signals['valid']]), N_ERROR_BINS))
 
 
+BRUCKNER_AGE_GROUPS = {1: 'Children', 3: 'Younger adults', 4: 'Older adults'}   # age_group codes (data_processing.py)
+
+
+@lru_cache
+def _bruckner_age_rows() -> np.ndarray:
+    """Row (index into BRUCKNER_AGE_GROUPS) per participant index (participants in order of first appearance, as
+    csv_to_dataset numbers them)."""
+    from weinhardt2026.utils.studies import study_path
+    df = pd.read_csv(study_path('bruckner2025', 'data', 'bruckner2025.csv'), usecols=['participant', 'age_group'])
+    age = df.groupby('participant', sort=False)['age_group'].first()
+    return np.array([list(BRUCKNER_AGE_GROUPS).index(code) for code in age.to_numpy()])
+
+
 def _bruckner_counts(dataset: SpiceDataset, bins: dict) -> dict:
-    """learning_rate: a_t / delta_t (|delta_t| >= 1 px) by condition x |delta_t|; stay: P(a_t = 0, within half a pixel)
-    without push x |delta_t|; anchoring: the push condition's slope of a_t on the push y_t, sum(a y) / sum(y^2)
-    (the push is drawn independently of the prediction error, so the slope is the anchoring bias, the benchmark's d)."""
+    """Rows: age group; columns: |delta_t| bins. learning_rate_<condition>: a_t / delta_t (|delta_t| >= 1 px);
+    move: P(|a_t| >= half a pixel) without push (1 - perseveration); anchoring: the push condition's slope of a_t on
+    the push y_t, sum(a y) / sum(y^2) (the push is drawn independently of the prediction error, so the slope is the
+    anchoring bias, the benchmark's d)."""
     signals = _bruckner_signals(dataset)
-    valid, update, error = signals['valid'], signals['update'], signals['error']
+    valid, update, error, push_condition = signals['valid'], signals['update'], signals['error'], signals['push_condition']
+    participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
+    rows = _broadcast_rows(_bruckner_age_rows()[participants], valid.shape)
     cols = _bin_index(np.abs(error), bins['error'], closed_last=True)
-    rows = signals['push_condition'].astype(int)
-    n_cols = len(bins['error']) - 1
-    counts = _grid_counts('learning_rate', _learning_rate(update, error, valid & (np.abs(error) >= 1.)),
-                          valid, rows, cols, 2, n_cols)
-    stay = np.where(valid, (np.abs(update) < 0.5).astype(float), np.nan)
-    counts.update(_grid_counts('stay', stay, valid & ~signals['push_condition'], np.zeros_like(cols), cols, 1, n_cols))
-    push_trials = valid & signals['push_condition']
+    n_rows, n_cols = len(BRUCKNER_AGE_GROUPS), len(bins['error']) - 1
+
+    learning_rate = _learning_rate(update, error, valid & (np.abs(error) >= 1.))
+    counts = _grid_counts('learning_rate_no_push', learning_rate, valid & ~push_condition, rows, cols, n_rows, n_cols)
+    counts.update(_grid_counts('learning_rate_push', learning_rate, valid & push_condition, rows, cols, n_rows, n_cols))
+    moved = np.where(valid, (np.abs(update) >= 0.5).astype(float), np.nan)
+    counts.update(_grid_counts('move', moved, valid & ~push_condition, rows, cols, n_rows, n_cols))
+
+    push_trials = valid & push_condition
     push = signals['push'] / 300.
-    counts['anchoring'] = (np.where(push_trials, np.nan_to_num(update / 300.) * push, 0.).sum(axis=1),
-                           np.where(push_trials, push ** 2, 0.).sum(axis=1))
+    product = np.nan_to_num(update / 300.) * push
+    for row in range(n_rows):
+        for col in range(n_cols):
+            cell = push_trials & (rows == row) & (cols == col)
+            counts[f'anchoring[{row},{col}]'] = (np.where(cell, product, 0.).sum(axis=1),
+                                                 np.where(cell, push ** 2, 0.).sum(axis=1))
     return counts
 
 
 def _bruckner_panels(bins: dict) -> list[Panel]:
     labels = _error_labels(bins['error'], ' px')
+    ages = list(BRUCKNER_AGE_GROUPS.values())
+    grid = dict(row_labels=ages, col_labels=labels, xlabel='|Prediction error| (outcome − response)', ylabel='Age group')
     return [
-        Panel('learning_rate', 'Learning Rate | Condition × |PE|', row_labels=['No push', 'Push'], col_labels=labels,
-              xlabel='|Prediction error|', min_count=MIN_COUNT),
-        Panel('stay', 'P(No Update | |PE|), No Push', col_labels=labels, xlabel='|Prediction error|', min_count=MIN_COUNT),
-        Panel('anchoring', 'Anchoring (Slope on Push)', min_count=0),
+        Panel('learning_rate_no_push', 'Learning Rate | Age × |Prediction Error|, No Push', min_count=MIN_COUNT,
+              category='learning', **grid),
+        Panel('learning_rate_push', 'Learning Rate | Age × |Prediction Error|, Push', min_count=MIN_COUNT,
+              category='learning', **grid),
+        Panel('anchoring', 'Anchoring (Slope of Update on Push) | Age × |Prediction Error|', min_count=0,
+              category='learning', **grid),
+        Panel('move', 'P(Move) | Age × |Prediction Error|, No Push', min_count=MIN_COUNT, category='choice', **grid),
     ]
 
 
@@ -559,13 +744,12 @@ def _circular_counts(signals: dict, bins: dict, rows: np.ndarray, n_rows: int) -
     return counts
 
 
-def _circular_panels(bins: dict, rows: list[str], condition: str, response: str) -> list[Panel]:
-    labels = _error_labels(bins['error'], '°')
+def _circular_panels(bins: dict, rows: list[str], condition: str) -> list[Panel]:
+    grid = dict(row_labels=rows, col_labels=_error_labels(bins['error'], '°'), xlabel='|Prediction error| (outcome − response)', ylabel=condition,
+                min_count=MIN_COUNT)
     return [
-        Panel('move', f'P(Move | {condition} × |Error|)', row_labels=rows, col_labels=labels,
-              xlabel=f'|{response} error|', min_count=MIN_COUNT),
-        Panel('learning_rate', f'Learning Rate of Moves | {condition} × |Error|', row_labels=rows, col_labels=labels,
-              xlabel=f'|{response} error|', min_count=MIN_COUNT),
+        Panel('learning_rate', f'Learning Rate of Moves | {condition} × |Prediction Error|', category='learning', **grid),
+        Panel('move', f'P(Move) | {condition} × |Prediction Error|', category='choice', **grid),
     ]
 
 
@@ -577,7 +761,7 @@ def _foucault_counts(dataset: SpiceDataset, bins: dict) -> dict:
 
 
 def _foucault_panels(bins: dict) -> list[Panel]:
-    return _circular_panels(bins, ['Beam s.d. 10°', 'Beam s.d. 30°'], 'Noise', 'Paddle')
+    return _circular_panels(bins, ['10°', '30°'], 'Beam s.d.')
 
 
 def _weber_signals(dataset: SpiceDataset) -> dict:
@@ -593,28 +777,59 @@ def _weber_signals(dataset: SpiceDataset) -> dict:
                 error=wrap_degrees(laser - shield).numpy())
 
 
+def _weber_response(dataset: SpiceDataset) -> tuple[np.ndarray, np.ndarray]:
+    """Per beam: its duration (s; steps of FRAMES_PER_BIN frames until the next onset, cut at MAX_FRAMES; NaN if
+    padded) and the response time (s; the first step after the onset whose move is not 'stay'; NaN if the shield does
+    not move during the beam)."""
+    from weinhardt2026.studies.weber2024.spice_weber2024 import FRAMES_PER_BIN, FRAMES_PER_SECOND, N_ACTIONS, STAY
+    steps_per_second = FRAMES_PER_SECOND / FRAMES_PER_BIN
+    xs = dataset.xs.numpy()
+    frames = ~np.isnan(xs[..., 0])                                          # (S, T, W)
+    moved = frames & (xs[..., :N_ACTIONS].argmax(axis=-1) != STAY)
+    moved[..., 0] = False                                                   # the move into the onset frame
+    n_frames = frames.sum(axis=-1).astype(float)
+    duration = np.where(n_frames > 0, n_frames / steps_per_second, np.nan)
+    response = np.where(moved.any(axis=-1), moved.argmax(axis=-1) / steps_per_second, np.nan)
+    return duration, response
+
+
 def _weber_bins(dataset: SpiceDataset) -> dict:
-    return _error_bins(_weber_signals(dataset))
+    duration, _ = _weber_response(dataset)
+    return {**_error_bins(_weber_signals(dataset)), 'duration': _quantile_edges(duration[~np.isnan(duration)], N_ERROR_BINS)}
 
 
 def _weber_counts(dataset: SpiceDataset, bins: dict) -> dict:
-    """Rows: volatility x stochasticity (change-point rate 1/30 or 1/11 per beam, beam s.d. 10 or 20 degrees)."""
+    """Rows: volatility x stochasticity (change-point rate 1/30 or 1/11 per beam, beam s.d. 10 or 20 degrees).
+    response_time: mean response time of the beams with a move, by condition x beam duration."""
     from weinhardt2026.studies.weber2024.spice_weber2024 import AI
     xs = dataset.xs[:, :, 0].nan_to_num(0.).numpy()
     rows = (2 * xs[..., AI['volatility']] + xs[..., AI['stochasticity']]).astype(int)
-    return _circular_counts(_weber_signals(dataset), bins, rows, 4)
+    counts = _circular_counts(_weber_signals(dataset), bins, rows, 4)
+    duration, response = _weber_response(dataset)
+    cols = _bin_index(duration, bins['duration'], closed_last=True)
+    counts.update(_grid_counts('response_time', response, ~np.isnan(duration), rows, cols, 4, len(bins['duration']) - 1))
+    return counts
 
 
 def _weber_panels(bins: dict) -> list[Panel]:
     rows = ['Stable, s.d. 10°', 'Stable, s.d. 20°', 'Volatile, s.d. 10°', 'Volatile, s.d. 20°']
-    return _circular_panels(bins, rows, 'Condition', 'Shield')
+    return _circular_panels(bins, rows, 'Condition') + [
+        Panel('response_time', 'Response Time (s) | Condition × Beam Duration', row_labels=rows,
+              col_labels=_range_labels(bins['duration'], digits=1, unit=' s'), xlabel='Beam duration', ylabel='Condition',
+              category='choice',
+              min_count=MIN_COUNT),
+    ]
 
 
 STUDY_SPECS = {
-    'dezfouli2019': StudySpec(counts=_dezfouli_counts, panels=_bandit_panels),
+    'dezfouli2019': StudySpec(counts=_dezfouli_counts, bins=_bandit_bins,
+                              panels=lambda bins: _bandit_scalar_panels() + [_learning_curve_panel(), _history_panel(bins),
+                                                                              _run_panel(bins)]),
     'ganesh2024a': StudySpec(counts=_ganesh_counts, panels=_ganesh_panels, bins=_ganesh_bins),
-    'eckstein2026': StudySpec(counts=_eckstein_counts,
-                              panels=lambda bins: _bandit_panels(bins) + [Panel('cyclic', 'Cyclic Sequences / Block')]),
+    'eckstein2026': StudySpec(   # no learning curve: the payouts drift, there is no block to learn
+        counts=_eckstein_counts, bins=_bandit_bins,
+        panels=lambda bins: _bandit_scalar_panels() + [Panel('cyclic', 'Cyclic Sequences / Block', hide_top=1),
+                                                        _history_panel(bins), _run_panel(bins)]),
     'bustamante2023': StudySpec(counts=_bustamante_counts, panels=_bustamante_panels, bins=_bustamante_bins),
     'braun2018': StudySpec(counts=_braun_counts, panels=_braun_panels, bins=_braun_bins),
     'kolff2025': StudySpec(counts=_kolff_counts, panels=_kolff_panels),
@@ -682,38 +897,133 @@ def _cache_path(cache_dir: str, name: str, instance: int) -> str:
     return os.path.join(cache_dir, f'{name}_{instance}.csv.gz')
 
 
-def simulate_counts(study: str, spec: StudySpec, bins: dict, n_runs: int, recompute: bool) -> pd.DataFrame:
+def _simulation_path(study: str, n_runs: int, name: str, instance: int) -> str:
+    return results_path(study, 'posterior_predictive', f'simulations_runs{n_runs}', f'{name}_{instance}.npz')
+
+
+def _checkpoint_stamps(study: str) -> dict[tuple[str, int], str]:
+    """'<checkpoint file>@<modification time>' per (model, instance); '' for a fit without checkpoint (kolff2025's
+    benchmark). A simulation is re-used only under the same stamp, so a refit model is simulated again."""
+    stamps = {}
+    for kind, names in KIND_TO_MODELS.items():
+        seeds = _seeds(study, kind)
+        try:
+            paths = final_checkpoints(study, kind.lower())
+            kind_stamps = [f'{os.path.basename(path)}@{os.path.getmtime(path):.0f}' for path in paths]
+        except (FileNotFoundError, ValueError):
+            kind_stamps = [''] * len(seeds)
+        for name in names:
+            stamps.update({(name, instance): stamp for instance, stamp in enumerate(kind_stamps)})
+    return stamps
+
+
+NAN_CODE = -128   # int8 code of NaN in the saved simulations
+
+
+def _encode(values: np.ndarray) -> np.ndarray:
+    """Lossless: int8 if every finite value is an integer in [-127, 127] (actions, binary rewards), else float32."""
+    finite = values[np.isfinite(values)]
+    if np.all(finite == np.round(finite)) and (finite.size == 0 or (finite.min() >= -127 and finite.max() <= 127)):
+        return np.where(np.isfinite(values), values, NAN_CODE).astype(np.int8)
+    return values.astype(np.float32)
+
+
+def _decode(values: np.ndarray) -> np.ndarray:
+    if values.dtype == np.int8:
+        return np.where(values == NAN_CODE, np.nan, values).astype(np.float32)
+    return values
+
+
+def _save_simulation(path: str, dataset: SpiceDataset, runs: list[SpiceDataset], stamp: str):
+    """The runs of one (model, instance): the input columns the simulation changed (all others are the real data's)
+    and the targets, losslessly compressed."""
+    real_xs = dataset.xs.numpy()
+    runs_xs = [run.xs.cpu().numpy() for run in runs]
+    assert all(xs.shape == real_xs.shape for xs in runs_xs), 'simulated inputs must have the shape of the real inputs'
+    changed = [column for column in range(real_xs.shape[-1])
+               if any(not np.array_equal(xs[..., column], real_xs[..., column], equal_nan=True) for xs in runs_xs)]
+    arrays = {f'xs_{column}': _encode(np.stack([xs[..., column] for xs in runs_xs])) for column in changed}
+    arrays['ys'] = _encode(np.stack([run.ys.cpu().numpy() for run in runs]))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez_compressed(path, columns=np.array(changed, dtype=int), stamp=np.array(stamp), **arrays)
+
+
+def _load_simulation(path: str, dataset: SpiceDataset, stamp: str | None) -> list[SpiceDataset] | None:
+    """The saved runs as datasets; None if missing or simulated with another checkpoint (`stamp` None: any)."""
+    if not os.path.isfile(path):
+        return None
+    with np.load(path) as saved:
+        if stamp is not None and str(saved['stamp']) != stamp:
+            return None
+        columns = {int(column): _decode(saved[f'xs_{column}']) for column in saved['columns']}
+        ys = _decode(saved['ys'])
+    runs = []
+    for run in range(len(ys)):
+        xs = dataset.xs.clone()
+        for column, values in columns.items():
+            xs[..., column] = torch.from_numpy(values[run])
+        runs.append(SpiceDataset(xs, torch.from_numpy(ys[run]), n_reward_features=dataset.n_reward_features,
+                                 continuous_action=dataset.continuous_action))
+    return runs
+
+
+def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: dict, panels: list[Panel], n_runs: int,
+                    recount: bool, resimulate: bool, keep_simulations: bool = False) -> pd.DataFrame:
     """Per (model, instance, seed, run, participant) counts of every statistic, Real included (instance 0, run 0).
 
-    Every (model, instance) is cached; the models are only loaded if one of them is missing (or `recompute`).
+    Two layers per (model, instance):
+        simulations_runs<N>/        the simulated runs (_save_simulation); re-used while the checkpoint is unchanged,
+                                    re-simulated with `resimulate`; `keep_simulations` re-uses them after a refit
+                                    too (small changes). The models are only loaded to simulate.
+        cache_runs<N>_bins<hash>/   the counts of these runs for these bins; re-used if newer than the simulation and
+                                    holding every statistic of `panels`, counted again with `recount` (needed for a
+                                    changed definition under the same statistic name).
     """
     study_module = load_study_module(study)
-    dataset = study_module.load_dataset()
     participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
     bins_hash = hashlib.sha1(json.dumps(bins, sort_keys=True).encode()).hexdigest()[:8]   # cell counts depend on the bins
     cache_dir = results_path(study, 'posterior_predictive', f'cache_runs{n_runs}_bins{bins_hash}')
     os.makedirs(cache_dir, exist_ok=True)
+    columns = [f'{stat}|{part}' for panel in panels for stat in panel.stats for part in ('num', 'den')]
+    stamps = _checkpoint_stamps(study)
+    seeds = {(name, instance): _seeds(study, kind)[instance]
+             for kind, names in KIND_TO_MODELS.items() for name in names for instance in range(len(_seeds(study, kind)))}
+    models = {}
+
+    def cached_counts(name: str, instance: int):
+        path, simulation = _cache_path(cache_dir, name, instance), _simulation_path(study, n_runs, name, instance)
+        if recount or resimulate or not os.path.isfile(path) or not os.path.isfile(simulation) \
+                or os.path.getmtime(path) < os.path.getmtime(simulation):
+            return None
+        with np.load(simulation) as saved:
+            if not keep_simulations and str(saved['stamp']) != stamps[name, instance]:
+                return None
+        df = pd.read_csv(path)
+        return df if set(columns) <= set(df.columns) else None
+
+    def simulate(name: str, instance: int) -> list[SpiceDataset]:
+        if not models:
+            models.update({(model_name, model_instance): model for model_name, model_instance, _, model
+                           in _model_instances(study, study_module.load_models(dataset))})
+        model = models[name, instance]
+        print(f'{study}: simulating {name} instance {instance} (seed {seeds[name, instance]}), {n_runs} runs', flush=True)
+        _set_mode(name, model)
+        runs = [_generate(study_module, model, dataset, seed=run) for run in range(n_runs)]
+        _save_simulation(_simulation_path(study, n_runs, name, instance), dataset, runs, stamps[name, instance])
+        return runs
 
     frames = [_participant_counts(spec.counts(dataset, bins), participants).assign(model='Real', instance=0, seed=0, run=0)]
-    n_instances = {name: len(_seeds(study, kind)) for kind, names in KIND_TO_MODELS.items() for name in names}
-    cached = all(os.path.isfile(_cache_path(cache_dir, name, instance)) for name, n in n_instances.items() for instance in range(n))
-    if cached and not recompute:
-        return pd.concat(frames + [pd.read_csv(_cache_path(cache_dir, name, instance))
-                                   for name, n in n_instances.items() for instance in range(n)], ignore_index=True)
-
-    for name, instance, seed, model in _model_instances(study, study_module.load_models(dataset)):
-        path = _cache_path(cache_dir, name, instance)
-        if os.path.isfile(path) and not recompute:
-            frames.append(pd.read_csv(path))
-            continue
-        print(f'{study}: simulating {name} instance {instance} (seed {seed}), {n_runs} runs', flush=True)
-        _set_mode(name, model)
-        runs = []
-        for run in range(n_runs):
-            dataset_sim = _generate(study_module, model, dataset, seed=run)
-            runs.append(_participant_counts(spec.counts(dataset_sim, bins), participants).assign(run=run))
-        df = pd.concat(runs, ignore_index=True).assign(model=name, instance=instance, seed=seed)
-        df.to_csv(path, index=False)
+    for name, instance in sorted(stamps, key=lambda key: (SIMULATED_MODELS.index(key[0]), key[1])):
+        df = cached_counts(name, instance)
+        if df is None:
+            runs = None if resimulate else _load_simulation(_simulation_path(study, n_runs, name, instance), dataset,
+                                                            None if keep_simulations else stamps[name, instance])
+            if runs is None:
+                runs = simulate(name, instance)
+            df = pd.concat([_participant_counts(spec.counts(run, bins), participants).assign(run=index)
+                            for index, run in enumerate(runs)], ignore_index=True)
+            df = df.assign(model=name, instance=instance, seed=seeds[name, instance])
+            df.to_csv(_cache_path(cache_dir, name, instance), index=False)
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
 
@@ -789,11 +1099,11 @@ def _draw(ax, violins: dict, dots: pd.DataFrame, models: list[str], jitter: pd.S
         x = positions[model]
         if np.ptp(values) > 0:
             body = ax.violinplot(values, positions=[x], widths=0.8, showextrema=False)['bodies'][0]
-            body.set_facecolor(COLORS[model])
-            body.set_zorder(VIOLIN_ZORDER.get(model, 1))
-            body.set_edgecolor('none')
-            body.set_alpha(0.3)
-        ax.hlines(np.median(values), x - 0.3, x + 0.3, color=COLORS[model], linewidth=1.6, zorder=4)
+            body.set_facecolor(to_rgba(COLORS[model], 0.3))
+            body.set_edgecolor('black')   # outline: tells the violin apart from the participant lines behind it
+            body.set_linewidth(0.4)
+            body.set_zorder(ZORDER['violins'])
+        ax.hlines(np.median(values), x - 0.3, x + 0.3, color=COLORS[model], linewidth=1.6, zorder=ZORDER['medians'])
 
     columns = [model for model in MODEL_ORDER if model in dots.columns and model in positions]
     offsets = jitter.reindex(dots.index).fillna(0.)
@@ -803,11 +1113,11 @@ def _draw(ax, violins: dict, dots: pd.DataFrame, models: list[str], jitter: pd.S
         paired = dots[[model, partner]].dropna()
         x = np.array([positions[model], positions[partner]])[None, :] + offsets.reindex(paired.index).to_numpy()[:, None]
         ax.plot(x.T, paired.to_numpy().T, color='#9a9a9a', linewidth=0.35, alpha=0.3,
-                zorder=LINK_ZORDER.get(model, 2))
+                zorder=ZORDER['lines'])
     for model in columns:
         values = dots[model].dropna()
         ax.scatter(positions[model] + offsets.reindex(values.index).to_numpy(), values, s=dot_size,
-                   color=COLORS[model], alpha=0.75, linewidths=0, zorder=3)
+                   color=COLORS[model], alpha=0.75, linewidths=0, zorder=ZORDER['dots'])
 
 
 def _score_text(scores: pd.DataFrame, panel: str, statistic: str, models: list[str]) -> dict:
@@ -843,98 +1153,138 @@ CAPTION = ('Violins: participants × runs × instances (Real: participants). Dot
            '/ SD(Real), mean over instances, lower is better.')
 
 
+CELL_WIDTH, CELL_HEIGHT, SECTION_HEADER = 1.7, 1.5, 0.75   # inches
+
+
+def _scores_line(scores: pd.DataFrame, panel: str, models: list[str]) -> str:
+    return '   '.join(f'{model} {_format(value)}' for model, value in _score_text(scores, panel, 'all', models).items())
+
+
+def _sections(panels: list[Panel]) -> list[tuple[str, list[Panel]]]:
+    """(name, panels) per figure section, in the order of CATEGORIES: the single statistics together ('summary'),
+    then one section per grid (stable within a category)."""
+    scalars = [panel for panel in panels if not panel.is_grid]
+    grids = sorted([panel for panel in panels if panel.is_grid], key=lambda panel: CATEGORIES.index(panel.category))
+    return ([('summary', scalars)] if scalars else []) + [(panel.name, [panel]) for panel in grids]
+
+
 def plot_discrete(df: pd.DataFrame, panels: list[Panel], scores: pd.DataFrame, study: str, output_dir: str,
                   clean: bool = False):
-    """One figure with the single statistics, one per grid. With *clean*, each also without titles, axis labels,
-    scores and caption (<name>_clean)."""
+    """One figure with every panel (ppc.png/.pdf) and one per section (sections/ppc_<section>.png/.pdf): the single
+    statistics together, then one section per grid, ordered summary statistics, learning, choosing (Panel.category);
+    cells of the same size. Annotated: each model's nRMSE per cell, per category (section title; a single statistic's
+    cell is its category) and the mean over categories (figure title; the score of the model evaluation). With
+    *clean*, also without titles, labels, scores and caption (<name>_clean)."""
     models = [model for model in MODEL_ORDER if (df['model'] == model).any()]
     run_values = {}   # model -> per (participant, run, instance) values of every statistic
     for model in models:
         rows = df[df['model'] == model]
-        run_values[model] = pd.DataFrame({stat: _values(rows, stat, panel.min_count).to_numpy()
-                                          for panel in panels for stat in panel.stats})
+        run_values[model] = pd.DataFrame({'participant_id': rows['participant_id'].to_numpy(),
+                                          **{stat: _values(rows, stat, panel.min_count).to_numpy()
+                                             for panel in panels for stat in panel.stats}})
     dots = {model: _pooled(df[df['model'] == model], panels) for model in models}
     participants = dots['Real'].index
     jitter = pd.Series(np.random.default_rng(0).uniform(-0.12, 0.12, len(participants)), index=participants)
 
-    def draw_stat(ax, stat):
-        _draw(ax, {model: values[stat].to_numpy() for model, values in run_values.items()},
-              pd.DataFrame({model: values[stat] for model, values in dots.items()}), models, jitter)
+    def draw_stat(ax, stat, panel):
+        """Only the participants with a real value in this cell (a simulated participant lands in almost every cell
+        over the runs); without the `panel.hide_top` highest real values."""
+        real = dots['Real'][stat].dropna()
+        present = real.drop(real.nlargest(panel.hide_top).index).index
+        _draw(ax, {model: values.loc[values['participant_id'].isin(present), stat].to_numpy()
+                   for model, values in run_values.items()},
+              pd.DataFrame({model: values[stat] for model, values in dots.items()}).reindex(present), models, jitter,
+              dot_size=4)
 
-    for annotated in ((True, False) if clean else (True,)):
-        suffix = '' if annotated else '_clean'
-        scalars = [panel for panel in panels if not panel.is_grid]
-        if scalars:
-            n_cols = min(4, len(scalars))
-            n_rows = int(np.ceil(len(scalars) / n_cols))
-            fig, axes = plt.subplots(n_rows, n_cols, figsize=(3.3 * n_cols, 3.1 * n_rows + 0.6), squeeze=False)
-            for ax, panel in zip(axes.flat, scalars):
-                draw_stat(ax, panel.name)
-                _add_headroom(ax)
+    def draw_scalars(subfig, scalars: list[Panel], n_cols: int, annotated: bool):
+        axes = subfig.subplots(int(np.ceil(len(scalars) / n_cols)), n_cols, squeeze=False)
+        for ax, scalar in zip(axes.flat, scalars):
+            draw_stat(ax, scalar.name, scalar)
+            _add_headroom(ax, fraction=0.2)
+            _style(ax, models, show_xticks=True)
+            if annotated:
+                _annotate_scores(ax, scores, scalar.name, scalar.name, models, fontsize=5.5)
+                ax.set_title(scalar.title, fontsize=8)
+        for ax in axes.flat[len(scalars):]:
+            ax.set_visible(False)
+        if annotated:
+            subfig.suptitle('Summary statistics (nRMSE per panel above the violins)', fontsize=9, fontweight='bold')
+
+    def draw_grid(subfig, panel: Panel, n_cols: int, annotated: bool):
+        n_rows = len(panel.row_labels)
+        axes = subfig.subplots(n_rows, n_cols, sharey=True, squeeze=False)
+        for row in range(n_rows):
+            for col in range(n_cols):
+                ax = axes[row, col]
+                if col >= len(panel.col_labels):
+                    ax.set_visible(False)
+                    continue
+                draw_stat(ax, panel.stat(row, col), panel)
+                _style(ax, models, show_xticks=row == n_rows - 1)
                 if annotated:
-                    _annotate_scores(ax, scores, panel.name, panel.name, models)
-                    ax.set_title(panel.title, fontsize=9)
-                _style(ax, models, show_xticks=True)
-            for ax in axes.flat[len(scalars):]:
-                ax.set_visible(False)
-            if annotated:
-                fig.suptitle(f'{study}: posterior predictive checks', fontsize=10)
-                fig.text(0.5, 0.0, CAPTION, ha='center', va='top', fontsize=6.5, color='#555555', wrap=True)
-            fig.tight_layout()
-            _save(fig, os.path.join(output_dir, f'ppc_scalars{suffix}'))
+                    _annotate_scores(ax, scores, panel.name, panel.stat(row, col), models, fontsize=5)
+                    if row == 0:
+                        ax.set_title(panel.col_labels[col], fontsize=7.5)
+                    if col == 0 and panel.row_labels[row]:
+                        ax.set_ylabel(panel.row_labels[row], fontsize=7.5)
+        _add_headroom(axes[0, 0], fraction=0.2)   # shared y-axis: once for all cells
+        if annotated:
+            subfig.suptitle(f'{panel.title}\nnRMSE, mean over cells: {_scores_line(scores, panel.name, models)}',
+                            fontsize=9, fontweight='bold')
+            if panel.xlabel:
+                subfig.supxlabel(panel.xlabel, fontsize=8)
+            if panel.ylabel:
+                subfig.supylabel(panel.ylabel, fontsize=8)
 
-        for panel in panels:
-            if not panel.is_grid:
-                continue
-            n_rows, n_cols = len(panel.row_labels), len(panel.col_labels)
-            fig, axes = plt.subplots(n_rows, n_cols, figsize=(1.7 * n_cols + 1.0, 1.5 * n_rows + 1.3),
-                                     sharey=True, squeeze=False)
-            for row in range(n_rows):
-                for col in range(n_cols):
-                    ax = axes[row, col]
-                    draw_stat(ax, panel.stat(row, col))
-                    _style(ax, models, show_xticks=row == n_rows - 1)
-                    if annotated and row == 0:
-                        ax.set_title(panel.col_labels[col], fontsize=8)
-                    if annotated and col == 0 and panel.row_labels[row]:
-                        ax.set_ylabel(panel.row_labels[row], fontsize=8)
-            _add_headroom(axes[0, 0], fraction=0.2)   # shared y-axis: once for all cells
-            if annotated:
-                for row in range(n_rows):
-                    for col in range(n_cols):
-                        _annotate_scores(axes[row, col], scores, panel.name, panel.stat(row, col), models, fontsize=5.5)
-                if panel.xlabel:
-                    fig.supxlabel(panel.xlabel, fontsize=9)
-                if panel.ylabel:
-                    fig.supylabel(panel.ylabel, fontsize=9)
-                overall = _score_text(scores, panel.name, 'all', models)
-                fig.suptitle(f'{study}: {panel.title}\nnRMSE per cell above the violins; mean over cells — '
-                             + '   '.join(f'{model} {_format(value)}' for model, value in overall.items()), fontsize=9)
-                fig.text(0.5, 0.0, CAPTION, ha='center', va='top', fontsize=6.5, color='#555555', wrap=True)
-            fig.tight_layout()
-            _save(fig, os.path.join(output_dir, f'ppc_{panel.name}{suffix}'))
+    def figure(sections: list[tuple[str, list[Panel]]], path: str, title: str, annotated: bool):
+        grid_cols = [len(section[0].col_labels) for name, section in sections if name != 'summary']
+        scalar_counts = [len(section) for name, section in sections if name == 'summary']
+        n_cols = max(grid_cols + [min(count, 4) for count in scalar_counts])
+        n_rows = [int(np.ceil(len(section) / n_cols)) if name == 'summary' else len(section[0].row_labels)
+                  for name, section in sections]
+        heights = [rows * CELL_HEIGHT + SECTION_HEADER for rows in n_rows]
+        fig = plt.figure(figsize=(n_cols * CELL_WIDTH + 1.2, sum(heights) + 0.8), layout='constrained')
+        subfigs = fig.subfigures(len(sections), 1, height_ratios=heights, squeeze=False)[:, 0]
+        for subfig, (name, section) in zip(subfigs, sections):
+            if name == 'summary':
+                draw_scalars(subfig, section, n_cols, annotated)
+            else:
+                draw_grid(subfig, section[0], n_cols, annotated)
+        if annotated:
+            fig.suptitle(title, fontsize=11)
+            fig.text(0.5, 0.0, CAPTION, ha='center', va='top', fontsize=6.5, color='#555555', wrap=True)
+        _save(fig, path + ('' if annotated else '_clean'))
+
+    sections = _sections(panels)
+    section_dir = os.path.join(output_dir, 'sections')
+    os.makedirs(section_dir, exist_ok=True)
+    for name in os.listdir(section_dir):   # sections of earlier panel sets
+        os.remove(os.path.join(section_dir, name))
+    for annotated in ((True, False) if clean else (True,)):
+        figure(sections, os.path.join(output_dir, 'ppc'), f'{study}: posterior predictive checks\n'
+               f'nRMSE, mean over categories (reported): {_scores_line(scores, "all", models)}', annotated)
+        for section in sections:
+            figure([section], os.path.join(section_dir, f'ppc_{section[0]}'),
+                   f'{study}: posterior predictive checks', annotated)
 
 
 # -------------------------------------------------------------------------------------------
 # PIPELINE
 # -------------------------------------------------------------------------------------------
 
-def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recompute: bool = False) -> pd.DataFrame:
+def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recount: bool = False,
+                             resimulate: bool = False, keep_simulations: bool = False) -> pd.DataFrame:
     """Simulate (or load the cache), score and plot one study; returns the scores per (model, panel, statistic)."""
     output_dir = results_path(study, 'posterior_predictive')
     os.makedirs(output_dir, exist_ok=True)
 
     spec = STUDY_SPECS[study]
-    path_bins = os.path.join(output_dir, 'ppc_bins.json')
-    if os.path.isfile(path_bins) and not recompute:
-        with open(path_bins) as file:
-            bins = json.load(file)
-    else:
-        bins = spec.bins(load_study_module(study).load_dataset())
-        with open(path_bins, 'w') as file:
-            json.dump(bins, file, indent=2)
+    dataset = load_study_module(study).load_dataset()
+    bins = spec.bins(dataset)   # from the real data, so always current
+    with open(os.path.join(output_dir, 'ppc_bins.json'), 'w') as file:
+        json.dump(bins, file, indent=2)
     panels = spec.panels(bins)
-    df = simulate_counts(study, spec, bins, n_runs, recompute)
+    df = simulate_counts(study, spec, dataset, bins, panels, n_runs, recount, resimulate, keep_simulations)
     scores_instances = score_discrete(df, panels)
     value = 'nrmse'
     participants = pd.concat([
@@ -971,8 +1321,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Posterior predictive checks of every fitted model.')
     parser.add_argument('studies', nargs='+', help=f"study names or 'all' ({', '.join(STUDIES)})")
     parser.add_argument('--n_runs', type=int, default=N_RUNS, help='runs per model instance, seeds 0..n_runs-1')
-    parser.add_argument('--recompute', action='store_true', help='ignore the cached simulations and bins')
+    parser.add_argument('--recount', action='store_true', help='count the statistics again from the saved simulations')
+    parser.add_argument('--resimulate', action='store_true', help='simulate again even if the checkpoints are unchanged')
+    parser.add_argument('--keep_simulations', action='store_true',
+                        help='re-use the saved simulations even if a checkpoint is newer (refit after a small change)')
     args = parser.parse_args()
 
     for study in (STUDIES if args.studies == ['all'] else args.studies):
-        run_posterior_predictive(study, n_runs=args.n_runs, recompute=args.recompute)
+        run_posterior_predictive(study, n_runs=args.n_runs, recount=args.recount, resimulate=args.resimulate,
+                                 keep_simulations=args.keep_simulations)

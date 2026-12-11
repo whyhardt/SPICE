@@ -751,7 +751,7 @@ All share the response model above (free per participant: $\lambda$, $\sigma_{\t
 
 **Bounds** (the paper's): $\lambda \in [10^{-4}, 0.59]$ (sigmoid), $\sigma_{\text{resp}} \in [1°, 60°]$ and the movement s.d. $\in [0.5°, 40°]$ (log scale; $\kappa_{\text{move}}$ from the circular s.d. by solving $I_1(\kappa)/I_0(\kappa) = e^{-\text{sd}^2/2}$), $\alpha \in [0.05, 0.95]$, $\varepsilon_w \in [10^{-4}, 0.5]$ (initially 0.05).
 
-**Fitting** (`foucault2026.py --train`). Maximum likelihood on the training blocks. Full-batch L-BFGS (strong Wolfe line search) over all participants at once (their parameters are independent), 10 starts (the paper's initial values + 9 uniform on the raw sigmoid scale); each participant keeps its best start. $\alpha$ is profiled on the paper's 37-point grid from 0.05 to 0.95 (one fit per grid value with $\alpha$ fixed): the likelihood is jagged in $\alpha$ because the prediction error wraps at 180°, and gradient steps miss narrow optima.
+**Fitting** (`foucault2026.py --train_benchmark`). Maximum likelihood on the training blocks. Full-batch L-BFGS (strong Wolfe line search) over all participants at once (their parameters are independent), 10 starts (the paper's initial values + 9 uniform on the raw sigmoid scale); each participant keeps its best start. $\alpha$ is profiled on the paper's 37-point grid from 0.05 to 0.95 (one fit per grid value with $\alpha$ fixed): the likelihood is jagged in $\alpha$ because the prediction error wraps at 180°, and gradient steps miss narrow optima.
 
 **Deviations from the paper.**
 - L-BFGS over all participants instead of Powell per participant; 10 instead of 5 starts.

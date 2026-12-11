@@ -4,8 +4,9 @@ One call fits one grid point of one study for all requested seeds, either
 - of the GRU baseline (--kind gru: lr x scheduler x embedding_size x hidden_size x dropout), or
 - of the study's benchmark model (--kind benchmark: lr x scheduler).
 
-Each study is set up like its run script (weinhardt2026/studies/<study>/<study>.py): same data loading,
-test split, loss, benchmark constructor and GRU inputs; every GRU gets a participant embedding of size
+Each study is set up from its benchmarking_<study>.py: data loading (get_dataset), test split, loss, benchmark
+constructor and GRU inputs, as registered in utils/studies.py (braun2018 additionally truncates outlier-length
+blocks to mean + 2 SD trials); every GRU gets a participant embedding of size
 --embedding_size (a grid dimension); everything trains on the GPU
 with the test set passed to training() (the lr scheduler steps on the test loss). Model selection
 happens on the test loss (see run_benchmark_grid_search.py).
@@ -25,6 +26,8 @@ Usage (from the repository root):
 import sys
 import argparse
 import json
+import os
+import re
 import random
 import time
 import traceback
@@ -66,7 +69,7 @@ class StudySetup:
 
 
 # -------------------------------------------------------------------------------------------
-# PER-STUDY SETUPS (mirroring weinhardt2026/studies/<study>/<study>.py)
+# PER-STUDY SETUPS (mirroring weinhardt2026/studies/<study>/benchmarking_<study>.py and utils/studies.py)
 # -------------------------------------------------------------------------------------------
 
 def setup_braun2018(path_data: str = 'weinhardt2026/studies/braun2018/data/braun2018.csv') -> StudySetup:
@@ -111,7 +114,7 @@ def setup_bruckner2025(path_data: str = 'weinhardt2026/studies/bruckner2025/data
 
 def setup_foucault2026(environment: str, path_data: str = None) -> StudySetup:
     """One environment ('changepoint' or 'randomwalk'). Location only (stage 1 of the SPICE model); the benchmarks
-    are fitted as in the paper (maximum likelihood, foucault2026.py --train): no grid."""
+    are fitted as in the paper (maximum likelihood, foucault2026.py --train_benchmark): no grid."""
     from weinhardt2026.studies.foucault2026.spice_foucault2026 import location_log_likelihood, location_mixture_nll
     from weinhardt2026.studies.foucault2026.benchmarking_foucault2026 import (
         PROFILE_GRIDS, BayesianObserverModel, CaughtResponseGRU, TEST_BLOCKS, get_dataset,
@@ -306,6 +309,39 @@ def fit_one(setup: StudySetup, args: argparse.Namespace, seed: int) -> tuple[tor
         'duration_sec': duration,
     }
     return model, metrics
+
+
+GRID_POINT = re.compile(r'_lr(?P<lr>[\d.e-]+)_sc(?P<scheduler>[01])'
+                        r'(?:_es(?P<embedding_size>\d+)_hs(?P<hidden_size>\d+)_do(?P<dropout>[\d.]+))?_rs\d+\.pkl$')
+# the benchmarks fitted by gradient descent (cross entropy) share one fixed configuration, no grid: Adam, lr 0.01, no
+# lr scheduler, 1000 epochs (each seed from its own random start, randomize_parameters)
+BENCHMARK_CONFIG = dict(lr=0.01, scheduler=0)
+
+
+def fit_final(study: str, kind: str, seed: int, epochs: int = 1000, init_std: float = 0.5) -> str:
+    """Refit one seed of a study's final benchmark or GRU (the study scripts' --train_benchmark / --train_gru) and save
+    it to the study's params/ (utils/final_models.py). The benchmark is fitted with BENCHMARK_CONFIG; the GRU at the
+    grid point read from the names of its final checkpoints. Returns the checkpoint path."""
+    from weinhardt2026.utils.final_models import final_checkpoints
+    from weinhardt2026.utils.studies import study_path
+    if kind == 'benchmark':
+        args = argparse.Namespace(kind=kind, epochs=epochs, init_std=init_std, embedding_size=None, hidden_size=None,
+                                  dropout=None, **BENCHMARK_CONFIG)
+    else:
+        match = GRID_POINT.search(os.path.basename(final_checkpoints(study, kind)[0]))
+        if match is None:
+            raise ValueError(f'{study}: no grid point in the name of the final {kind} checkpoints')
+        args = argparse.Namespace(
+            kind=kind, lr=float(match['lr']), scheduler=int(match['scheduler']), epochs=epochs, init_std=None,
+            embedding_size=int(match['embedding_size']), hidden_size=int(match['hidden_size']),
+            dropout=float(match['dropout']),
+        )
+    model, metrics = fit_one(STUDIES[study](), args, seed)
+    name = run_name(kind, study, args.lr, args.scheduler, seed, args.embedding_size, args.hidden_size, args.dropout)
+    path = study_path(study, 'params', f'{name}.pkl')
+    torch.save(model.cpu().state_dict(), path)
+    print(f"[{study}] {name}: train={metrics['train_loss']:.5f} test={metrics['test_loss']:.5f} -> {path}")
+    return path
 
 
 def main() -> None:

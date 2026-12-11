@@ -1,8 +1,9 @@
 # Grid searches
 
 Two grid searches pick the training hyperparameters of the paper's models. Both read checkpoints by
-file name, so fits must follow the conventions below. Models are trained with the study runner
-`weinhardt2026/studies/<study>/<study>.py` (or the cluster scripts in `slurm_jobs/`).
+file name, so fits must follow the conventions below. SPICE is trained with
+`weinhardt2026/run.py` (`slurm_jobs/grid_search.sh`), the benchmarks and GRUs with `benchmark_grid_search.py`; the
+study runner `weinhardt2026/studies/<study>/<study>.py` only loads and evaluates the final models of one seed.
 
 ## SPICE — `run_spice_grid_search.py`
 

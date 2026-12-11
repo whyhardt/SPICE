@@ -48,7 +48,7 @@ SPICE/
 │
 ├── weinhardt2026/                      # Paper-specific code (fitting, benchmarking, analyses)
 │   ├── run.py                          # Main entry point for training
-│   ├── studies/                        # Self-contained study directories (see docs/studies.md); per study: <study>.py (fit/load + quick evaluation),
+│   ├── studies/                        # Self-contained study directories (see docs/studies.md); per study: <study>.py (load one seed + quick evaluation),
 │   │                                   #   spice_/benchmarking_/simulation_<study>.py, data/, params/ (final models), results/<item>/
 │   ├── analysis/                       # Paper runners, each writing CSV + figures (see docs/analyses.md):
 │   │                                   #   discovery/ (equation discovery for every study), evaluation/ (model evaluation, PPC),

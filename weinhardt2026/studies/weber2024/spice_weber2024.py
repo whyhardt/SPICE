@@ -9,7 +9,8 @@ key is held, so every frame is a choice among three moves: -1 degree, stay, +1 d
 Data (data_raw/data_processing.py, data/weber2024.csv): one trial (outer step T) per beam, its frames
 on the within-trial axis W (padded to the longest beam, cut at MAX_FRAMES = 60). The action of a frame is the move that brought the shield
 there (the key state), its target the next frame's move (`prepare_dataset`), so the prediction of the move from frame
-f to f+1 sees everything up to frame f. The last frame of a block's last scored beam has no target.
+f to f+1 sees everything up to frame f. The model runs at FRAMES_PER_BIN = 2 frames per step (100 ms, `bin_frames`):
+every second frame of a beam, with the net move since the previous step as its action; "frame" below means step. The last frame of a block's last scored beam has no target.
 
 Variables (angles in degrees; wrap maps a difference to [-180, 180)):
     s_f         shield position at frame f (additional input 'shield'); x_t the beam (additional input 'laser')
@@ -63,6 +64,10 @@ AI = {name: AI_START + index for index, name in enumerate(ADDITIONAL_INPUTS)}
 # Beams are cut at 60 frames (3 s; 99th percentile 58, longest 90): bounds the within-trial loop that torch.compile
 # unrolls (W = 90 took > 13 min to compile); the cut frames are mostly a held key or a resting shield
 MAX_FRAMES = 60
+# Time resolution of the model (2026-12-11): one step per FRAMES_PER_BIN frames (100 ms) halves the within-trial loop
+# (W = 30); a key press changes within 1.3 % of the bins (8.8 % of the bins with a move), dated to 100 ms then
+FRAMES_PER_BIN = 2
+FRAMES_PER_SECOND = 20
 
 DATA_KWARGS = dict(
     df_participant_id='participant', df_experiment_id='experiment', df_block='block',
@@ -113,10 +118,43 @@ def next_step_targets(xs: torch.Tensor, n_actions: int) -> torch.Tensor:
     return ys.reshape(B, T, W, n_actions)
 
 
+def bin_frames(xs: torch.Tensor, frames_per_bin: int) -> torch.Tensor:
+    """Every frames_per_bin-th frame of each beam (frames 0, k, 2k, ... since the onset), with the net move since the
+    session's previous kept frame as its action: the sign of the summed moves (-1, stay, +1), so a short press within
+    a bin still counts as a move. A beam's last frames up to the next onset fall into the onset's bin.
+
+    xs: (B, T, W, F) frames with NaN padding; returns (B, T, ceil(W / frames_per_bin), F).
+    """
+    if frames_per_bin == 1:
+        return xs
+    B, T, W, F = xs.shape
+    actions = xs[..., :N_ACTIONS].reshape(B, T * W, N_ACTIONS)
+    valid = ~torch.isnan(actions).any(dim=-1)
+    order = torch.argsort((~valid).int(), dim=1, stable=True)                  # valid frames first, in time order
+    moves = (actions.nan_to_num(0.).argmax(dim=-1) - STAY).float() * valid     # -1, 0, +1; 0 on padding
+    moves_compact = moves.gather(1, order)
+    kept = (torch.arange(W).expand(B, T, W) % frames_per_bin == 0).reshape(B, T * W) & valid
+    kept_compact = kept.gather(1, order)
+
+    # net move of each kept frame: cumulative moves at the frame minus those at the previous kept frame
+    cumulative = moves_compact.cumsum(dim=1)
+    position = torch.arange(T * W).expand(B, -1)
+    last_kept = torch.where(kept_compact, position, -1).cummax(dim=1).values
+    previous_kept = torch.cat((torch.full_like(last_kept[:, :1], -1), last_kept[:, :-1]), dim=1)
+    net = cumulative - torch.where(previous_kept >= 0, cumulative.gather(1, previous_kept.clamp(min=0)), 0.)
+    net_actions = torch.nn.functional.one_hot(net.sign().long() + STAY, N_ACTIONS).float()
+
+    binned = xs.clone().reshape(B, T * W, F)
+    binned_actions = binned[..., :N_ACTIONS].clone()
+    binned_actions.scatter_(1, order.unsqueeze(-1).expand(-1, -1, N_ACTIONS), net_actions)
+    binned[..., :N_ACTIONS] = torch.where(valid.unsqueeze(-1), binned_actions, binned[..., :N_ACTIONS])
+    return binned.reshape(B, T, W, F)[:, :, ::frames_per_bin].contiguous()
+
+
 def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
-    """Beams cut at MAX_FRAMES frames; targets: the next frame's move (csv_to_dataset's within-trial targets are the
-    next trial's first action)."""
-    xs = dataset.xs[:, :, :MAX_FRAMES]
+    """Beams cut at MAX_FRAMES frames and binned to FRAMES_PER_BIN frames per step (`bin_frames`); targets: the next
+    step's move (csv_to_dataset's within-trial targets are the next trial's first action)."""
+    xs = bin_frames(dataset.xs[:, :, :MAX_FRAMES], FRAMES_PER_BIN)
     return SpiceDataset(xs, next_step_targets(xs, N_ACTIONS), n_reward_features=0)
 
 

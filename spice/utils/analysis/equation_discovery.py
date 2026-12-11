@@ -30,9 +30,14 @@ Written to --output-dir:
     figure_equation_matrix                     reduced equation matrix (M1, M2, ...)
     figure_mechanism_correlations, .csv        phi between the mechanisms; per pair: carriers, co-occurrence, phi, q
     figure_mechanism_dendrogram, mechanisms.csv  joint-support tree; per mechanism: joint support, merge distances
+    figure_mechanism_dynamics, mechanism_dynamics.csv  per mechanism its typical equation as a function: return maps
+        with fixed points (stateful modules) or input -> h curves (stateless); see ``mechanism_dynamics``
     figure_mechanism_betas_<criterion>[_<group>_vs_<reference>], betas_structural_mechanisms_<criterion>[...].csv
     figure_all_betas_<criterion>[...] (highest significant node per branch; empty without any),
         betas_structural_all_levels_<criterion>[...].csv (every node)
+    with <= `backdrop_max_mechanisms` mechanisms (default 2): figure_backdrop, backdrop.csv, backdrop_correlations.csv,
+        figure_backdrop_dynamics, backdrop_dynamics.csv: the mechanisms together with the single terms outside them;
+        see ``mechanism_backdrop``
     caches: equation_matrices.pkl (coefficients per seed), seed_clusters.pkl (groups per seed)
 
 Usage:
@@ -285,9 +290,15 @@ def format_coefficient(value):
     return f'{value:.2f}'.replace('-', '−')
 
 
-def sort_cores(cores, module_order):
-    """Mechanisms in figure order (M1, M2, ...): by module in `module_order` (the model's), then by joint support."""
-    return sorted(cores, key=lambda c: (module_order.index(c['module']), -c['support']))
+def sort_cores(cores, module_order, matrices_per_seed, votes):
+    """Mechanisms in figure order (M1, M2, ...): by module in `module_order` (the model's), then by carriers
+    (participants carrying all terms in >= `votes` seeds, descending), joint support breaking ties."""
+    if not cores:
+        return []
+    carriers = mechanism_presence(cores, matrices_per_seed, votes).sum(axis=0)
+    order = sorted(range(len(cores)), key=lambda i: (module_order.index(cores[i]['module']), -carriers[i],
+                                                     -cores[i]['support']))
+    return [cores[i] for i in order]
 
 
 def mechanism_codes(cores):
@@ -409,7 +420,7 @@ def plot_equation_matrix(modules, library, matrices_per_seed, cores, votes, outp
     if not cores:
         print(f'No recurring mechanisms; skipped {output_path}')
         return
-    cores = sort_cores(cores, modules)
+    cores = sort_cores(cores, modules, matrices_per_seed, votes)
     codes = mechanism_codes(cores)
     presence = mechanism_presence(cores, matrices_per_seed, votes)
     equations = [full_equation(c['module'], presence[:, i] > 0, matrices_per_seed, votes) for i, c in enumerate(cores)]
@@ -505,7 +516,7 @@ def plot_mechanism_correlations(modules, cores, matrices_per_seed, votes, output
     if len(cores) < 2:
         print(f'Fewer than two recurring mechanisms; skipped {output_path}')
         return
-    cores = sort_cores(cores, modules)
+    cores = sort_cores(cores, modules, matrices_per_seed, votes)
     codes = mechanism_codes(cores)
     module_of = [c['module'] for c in cores]
     phi, counts, q = mechanism_cooccurrence(mechanism_presence(cores, matrices_per_seed, votes))
@@ -672,19 +683,24 @@ def recurring_mechanisms(matrices_per_seed, votes=6, cache_path=None, n_jobs=8, 
     modules = list(matrices_per_seed[0])
     seed_results = cluster_seeds(matrices_per_seed, cache_path, n_jobs, **clustering)
     seed_sets = [{(m, g) for m in modules for g in result[m]['groups']} for result in seed_results]
-    cores = sort_cores(core_mechanisms(seed_sets, votes), modules)
+    cores = core_mechanisms(seed_sets, votes)
     if cores:
         carriers = mechanism_presence(cores, matrices_per_seed, votes).sum(axis=0)
         cores = [c for c, n in zip(cores, carriers) if n >= clustering.get('min_carriers', 5)]
-    return seed_results, seed_sets, cores
+    return seed_results, seed_sets, sort_cores(cores, modules, matrices_per_seed, votes)
 
 
 def equation_discovery(matrices_per_seed, output_dir, votes=6, n_jobs=8, criteria=(), data=None,
-                       participant_col='participant', min_count=5, alpha=0.05, clean=False, **clustering):
-    """The whole analysis on the seeds' coefficient matrices (``seed_matrices``): mechanisms, their figures and,
+                       participant_col='participant', min_count=5, alpha=0.05, clean=False, dynamics_levels=None,
+                       dynamics_fixed=None, backdrop_max_mechanisms=2, **clustering):
+    """The whole analysis on the seeds' coefficient matrices (``seed_matrices``): mechanisms, their figures (the
+    mechanisms' dynamics at the input levels `dynamics_levels` / `dynamics_fixed`, see ``mechanism_dynamics``) and,
     for every criterion in `criteria` (keyword arguments of ``analysis_mechanism_betas``, e.g.
     ``dict(criterion_col='reward')``), their beta effects on `data` (CSV path or DataFrame). With `clean`, every
-    figure is also saved without annotations. Returns the mechanisms."""
+    figure is also saved without annotations. With at most `backdrop_max_mechanisms` mechanisms, also their backdrop
+    (``mechanism_backdrop``: the mechanisms with every single term outside them). Returns the mechanisms."""
+    from spice.utils.analysis.mechanism_backdrop import mechanism_backdrop        # both import this module
+    from spice.utils.analysis.mechanism_dynamics import plot_mechanism_dynamics
     os.makedirs(output_dir, exist_ok=True)
     modules = list(matrices_per_seed[0])
     library = {m: matrices_per_seed[0][m]['terms'] for m in modules}
@@ -698,13 +714,21 @@ def equation_discovery(matrices_per_seed, output_dir, votes=6, n_jobs=8, criteri
     table = plot_mechanism_dendrogram(modules, seed_sets, seed_results, cores, votes,
                                       os.path.join(output_dir, 'figure_mechanism_dendrogram'), clean)
     table.to_csv(os.path.join(output_dir, 'mechanisms.csv'), index=False)
+    if cores:
+        plot_mechanism_dynamics(matrices_per_seed, cores, mechanism_codes(cores), votes,
+                                os.path.join(output_dir, 'figure_mechanism_dynamics'), dynamics_levels, dynamics_fixed,
+                                clean).to_csv(os.path.join(output_dir, 'mechanism_dynamics.csv'), index=False)
 
     mechanisms = [(c['module'], c['core']) for c in cores]
     shared = dict(votes=votes, participant_col=participant_col, min_count=min_count, alpha=alpha, clean=clean)
+    beta_tables = []
     for criterion in criteria:
-        analysis_mechanism_betas(matrices_per_seed, mechanisms, data, output_dir, prefix='mechanisms',
-                                 figure_prefix='figure_mechanism_betas', **shared, **criterion)
+        beta_tables.append(analysis_mechanism_betas(matrices_per_seed, mechanisms, data, output_dir, prefix='mechanisms',
+                                                    figure_prefix='figure_mechanism_betas', **shared, **criterion))
         analysis_all_level_betas(matrices_per_seed, mechanisms, data, output_dir, **shared, **criterion)
+    if len(cores) <= backdrop_max_mechanisms:
+        mechanism_backdrop(matrices_per_seed, cores, mechanism_codes(cores), votes, output_dir, beta_tables,
+                           dynamics_levels, dynamics_fixed, clean, clustering.get('min_carriers', 5))
     return cores
 
 

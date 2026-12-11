@@ -16,8 +16,9 @@ from spice import SpiceConfig, BaseModel, SpiceDataset
 #   value_negotiation_given    -- the participant's own negotiation categories
 #   value_grooming_received    -- the partner's preparation and grooming acts
 #   value_grooming_given       -- the participant's own preparation and grooming acts
-# The grooming logit is the sum of the four states. Rank and role are not inputs: on held-out
-# dyads they added no predictive information beyond the act sequence.
+# The grooming logit is the sum of the four states. Rank, role and ape embeddings are not inputs:
+# on held-out dyads they added no predictive information beyond the act sequence, also not for a
+# turn-taking or dyad-level target (results/setup_checks/README.md).
 # -------------------------------------------------------------------------------------------
 
 N_ACTIONS = 2  # [not groom, groom]
