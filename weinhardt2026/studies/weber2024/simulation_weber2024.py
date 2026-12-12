@@ -22,11 +22,16 @@ Statistics (`frame_table`, `statistics`), per session and pooled:
 Simulation interface for the paper analyses (utils/study_models.py; run_posterior_predictive.py): `load_dataset`,
 `load_models` (the registered final models) and `generate` (one rollout of every session in the dataset's layout).
 
-Models: the GRU (params/gru_weber2024_lr0.01_sc0_es8_hs32_do0.1_rs<seed>.pkl) and, with --spice, SPICE-RNN and SPICE-EQ of the
-checkpoint's best member (highest SPICE-EQ training log likelihood), run frame by frame.
+Models: the final GRU of --seed (params/gru_weber2024_<grid point>_rs<seed>.pkl, utils/final_models.py) and, with
+--spice, SPICE-RNN and SPICE-EQ of each checkpoint's best member (highest SPICE-EQ training log likelihood), run frame by
+frame.
+
+One run per test session (one sample per frame, every test session in one batch, each with its own beam pattern);
+the statistics are over the test sessions, the example trajectory is test session 0.
 
 Usage (from the SPICE root): python weinhardt2026/studies/weber2024/simulation_weber2024.py [--seed 0]
-    [--data <frame csv>] [--test_blocks 3,5,9,12] [--spice <checkpoint>] [--results <folder>]
+    [--data <frame csv>] [--test_blocks 3,5,9,12] [--spice <checkpoint> ...] [--rnn_only]
+    [--results <folder>]
     Writes <folder>/rollout.csv and rollout.pdf/.png (default results/rollout/).
 """
 
@@ -41,21 +46,22 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
+from tqdm import tqdm
 
 from spice import SpiceDataset
 from spice.utils.convert_dataset import split_data_along_blockdim
-from spice.utils.plotting import MODEL_COLORS
+from spice.utils.plotting import MODEL_COLORS, shade_colors
 from weinhardt2026.studies.weber2024 import spice_weber2024 as spice_module
 from weinhardt2026.studies.weber2024.benchmarking_weber2024 import (
     PATH_DATA, TEST_BLOCKS, FrameGRU, compact_order, get_dataset, load_dataset as load_frame_dataset,
 )
 from weinhardt2026.studies.weber2024.spice_weber2024 import AI, FRAMES_PER_BIN, N_ACTIONS, STAY, next_step_targets
+from weinhardt2026.utils.final_models import load_gru, seed_checkpoint
 from weinhardt2026.utils.studies import DEVICE, load_spice
 from weinhardt2026.utils.study_models import load_registered_models
 
 CATCH_HALF_WIDTH = 10.
 ERROR_BINS = np.array([0., 10., 20., 30., 45., 60., 90., 180.])
-PARAMS_DIR = 'weinhardt2026/studies/weber2024/params'
 RESULTS_DIR = 'weinhardt2026/studies/weber2024/results/rollout'
 REAL_COLOR = 'black'
 
@@ -105,7 +111,7 @@ def expand_sessions(frames: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu')) -> tuple[torch.Tensor, torch.Tensor]:
+def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu'), desc: str = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Autonomous frame-by-frame rollout; returns the real frames (B, L, F) with the simulated key states (actions),
     shield and laser_caught in place of the real ones (NaN beyond each session's length), and the model's belief per
     frame (B, L; SPICE only, else None)."""
@@ -120,7 +126,7 @@ def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch
     caught = frames[:, 0, AI['laser_caught']].clone()
     state = None
     beliefs = torch.full((B, L), float('nan'), device=device) if isinstance(model, SpiceMember) else None
-    for step in range(L):
+    for step in tqdm(range(L), desc=desc, mininterval=5., disable=desc is None):
         row = frames[:, step].nan_to_num(0.).clone()
         laser = row[:, AI['laser']]
         onset = row[:, AI['frame']] == 0
@@ -272,9 +278,9 @@ def results_frame(results: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def plot(results: dict, tables: dict, path: str, sources: dict, title: str):
-    """Real vs simulated: distributions, curves and scalar statistics on the test blocks, an example block from the
-    training blocks (tables).
+def plot(results: dict, tables: dict, path: str, sources: dict, title: str, example_title: str):
+    """Real vs simulated: distributions, curves and scalar statistics on the test blocks, an example block (tables,
+    session 0; example_title names it).
     sources: name -> colour, 'data' first."""
     figure = plt.figure(figsize=(16, 15))
     grid = figure.add_gridspec(3, 3, height_ratios=(1, 1, 1.1))
@@ -316,7 +322,7 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str):
     axis.invert_yaxis()
     axis.legend(frameon=False, fontsize=7, loc='lower right')
 
-    # example: the first training session's first 1200 frames (tables: the training split)
+    # example: session 0's first 1200 frames
     axis = axes[1, 2]
     for source, color in sources.items():
         session = tables[source][tables[source]['session'] == 0].iloc[:1200]
@@ -331,7 +337,7 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str):
     onsets = session['frame'] == 0
     axis.scatter(np.flatnonzero(onsets) / 20., session.loc[onsets, 'laser'], s=6, color='0.5', label='beam')
     axis.plot(np.arange(len(session)) / 20., session['true_mean'], color='0.5', lw=0.8, ls=':', label='hidden mean')
-    axis.set(title='Example block (training, session 0)', xlabel='seconds', ylabel='degrees')
+    axis.set(title=example_title, xlabel='seconds', ylabel='degrees')
     axis.legend(frameon=False, fontsize=7)
 
     # key presses of the same example window, one subplot per source: the move into each frame (-1, 0, +1), grey lines
@@ -374,21 +380,27 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str):
     plt.close(figure)
 
 
-def rollout_models(seed: int, hidden_size: int, path_spice: str, dataset_train, device, rnn_only: bool = False) -> dict:
-    """name -> rollout model: the GRU and, given a checkpoint, SPICE-RNN and SPICE-EQ of its best member (highest
-    SPICE-EQ training log likelihood per frame); rnn_only (a stage-1 checkpoint): SPICE-RNN alone, its best member by
-    the SPICE-RNN training log likelihood."""
-    n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
-    gru = FrameGRU(n_participants=n_participants, hidden_size=hidden_size)
-    gru.load_state_dict(torch.load(f'{PARAMS_DIR}/gru_weber2024_lr0.01_sc0_es8_hs{hidden_size}_do0.1_rs{seed}.pkl', map_location='cpu'))
-    models = {'GRU': gru.to(device).eval()}
-    if path_spice is not None:
-        estimator = load_spice(path_spice, spice_module, dataset_train)
+def rollout_models(seed: int, paths_spice: list, dataset_train, device, rnn_only: bool = False) -> dict:
+    """name -> rollout model: the final GRU of `seed` and, per checkpoint, SPICE-RNN and SPICE-EQ of its best member
+    (highest SPICE-EQ training log likelihood per frame); rnn_only (stage-1 checkpoints): SPICE-RNN alone, its best
+    member by the SPICE-RNN training log likelihood. With several checkpoints the SPICE names carry the seed (rs<seed>)."""
+    models = {'GRU': load_gru(seed_checkpoint('weber2024', 'gru', seed), FrameGRU).to(device).eval()}
+    for path in paths_spice:
+        suffix = f' rs{os.path.basename(path).split("_rs")[1].split("_")[0].removesuffix(".pkl")}' if len(paths_spice) > 1 else ''
+        estimator = load_spice(path, spice_module, dataset_train)
         member = best_member(estimator, dataset_train, use_sindy=not rnn_only)
-        models['SPICE-RNN'] = SpiceMember(estimator, member, use_sindy=False)
+        models[f'SPICE-RNN{suffix}'] = SpiceMember(estimator, member, use_sindy=False)
         if not rnn_only:
-            models['SPICE-EQ'] = SpiceMember(estimator, member, use_sindy=True)
+            models[f'SPICE-EQ{suffix}'] = SpiceMember(estimator, member, use_sindy=True)
     return models
+
+
+def model_colors(names: list) -> dict:
+    """MODEL_COLORS; several SPICE models (one per checkpoint) in blue-green shades."""
+    spice = [name for name in names if name.startswith('SPICE')]
+    if len(spice) <= len({name.split(' ')[0] for name in spice}):
+        return {name: MODEL_COLORS[name.split(' ')[0]] for name in names}
+    return {**{name: MODEL_COLORS[name] for name in names if name not in spice}, **dict(zip(spice, shade_colors(len(spice))))}
 
 
 @torch.no_grad()
@@ -400,42 +412,38 @@ def best_member(estimator, dataset, use_sindy: bool = True) -> int:
     return int(np.argmax([member[~torch.isnan(member)].mean().item() for member in scores]))
 
 
-def main(seed: int, hidden_size: int, path_data: str, test_blocks: tuple, path_spice: str, results_dir: str,
+def main(seed: int, path_data: str, test_blocks: tuple, paths_spice: list, results_dir: str,
          rnn_only: bool = False):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if path_data == PATH_DATA:
-        dataset_train, dataset_test = get_dataset(test_blocks)
+        dataset_train, dataset_test = get_dataset(test_blocks=test_blocks)
     else:
         dataset_train, dataset_test = split_data_along_blockdim(load_frame_dataset(path_data, path_cache=None), list(test_blocks))
-    models = rollout_models(seed, hidden_size, path_spice, dataset_train, device, rnn_only)
+    models = rollout_models(seed, paths_spice, dataset_train, device, rnn_only)
 
-    results, example_tables = {}, {}
-    for split, dataset in (('test', dataset_test), ('train', dataset_train)):
-        tables = {'data': frame_table(compact_sessions(dataset.xs)[0])}
-        for name, model in models.items():
-            tables[name] = frame_table(*rollout(model, dataset.xs, seed=seed, device=device))
-        results[split] = {source: statistics(table) for source, table in tables.items()}
-        if split == 'train':
-            example_tables = tables
+    tables = {'data': frame_table(compact_sessions(dataset_test.xs)[0])}
+    for name, model in models.items():
+        tables[name] = frame_table(*rollout(model, dataset_test.xs, seed=seed, device=device, desc=name))
+    results = {'test': {source: statistics(table) for source, table in tables.items()}}
 
     os.makedirs(results_dir, exist_ok=True)
     frame = results_frame(results)
     frame.to_csv(os.path.join(results_dir, 'rollout.csv'), index=False)
-    sources = {'data': REAL_COLOR, **{name: MODEL_COLORS[name] for name in models}}
-    plot(results, example_tables, os.path.join(results_dir, 'rollout'), sources,
-         f'weber2024: autonomous rollouts vs data (test blocks {", ".join(map(str, test_blocks))}; {os.path.basename(path_data)})')
+    sources = {'data': REAL_COLOR, **model_colors(list(models))}
+    plot(results, tables, os.path.join(results_dir, 'rollout'), sources,
+         f'weber2024: autonomous rollouts vs data (test blocks {", ".join(map(str, test_blocks))}; one run; '
+         f'{os.path.basename(path_data)})', 'Example block (test, session 0)')
     print(frame[frame['bin'] == ''].pivot_table(index=['statistic'], columns=['split', 'source'], values='value').round(3))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--hidden_size', type=int, default=32)
+    parser.add_argument('--seed', type=int, default=0, help='GRU seed and sampling seed of the rollouts')
     parser.add_argument('--data', default=PATH_DATA, help='frame CSV (e.g. data/weber2024_proto.csv)')
     parser.add_argument('--test_blocks', default=','.join(map(str, TEST_BLOCKS)))
-    parser.add_argument('--spice', default=None, help='SPICE checkpoint to roll out next to the GRU')
+    parser.add_argument('--spice', nargs='*', default=[], help='SPICE checkpoints to roll out next to the GRU')
     parser.add_argument('--results', default=RESULTS_DIR, help='output folder')
-    parser.add_argument('--rnn_only', action='store_true', help='stage-1 SPICE checkpoint: roll out SPICE-RNN only')
+    parser.add_argument('--rnn_only', action='store_true', help='stage-1 SPICE checkpoints: roll out SPICE-RNN only')
     args = parser.parse_args()
-    main(args.seed, args.hidden_size, args.data, tuple(int(block) for block in args.test_blocks.split(',')),
+    main(args.seed, args.data, tuple(int(block) for block in args.test_blocks.split(',')),
          args.spice, args.results, args.rnn_only)

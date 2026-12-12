@@ -1,3 +1,4 @@
+import gc
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
@@ -1604,21 +1605,44 @@ class BaseModel(nn.Module):
             Dict of bool masks (E, P, X, T) per module: removed terms
         """
         was_training, use_sindy = self.training, self.use_sindy
-        xs, ys = xs.to(self.device), ys.to(self.device)
         valid = ~torch.isnan(ys).any(-1)  # (B, T, W)
+        n_sessions = xs.shape[0]
 
         coefficients = {module: self.sindy_coefficients[module] for module in self.get_modules()}
         requires_grad = {module: c.requires_grad for module, c in coefficients.items()}
         for c in coefficients.values():
             c.requires_grad_(True)
-            c.grad = None
 
         self.eval(use_sindy=True)
-        logits = self(xs)[0]  # (E, B, T, W, A)
-        if softmax_outputs:
-            logits = logits - logits.mean(dim=-1, keepdim=True)
-        projection = torch.randn(logits.shape, generator=torch.Generator().manual_seed(seed)).to(self.device)
-        (projection * logits * valid.unsqueeze(0).unsqueeze(-1)).sum().backward()
+        # The projected sum is a sum over sessions: its gradient is accumulated over session batches.
+        # All sessions in one batch first; the batch is halved on out-of-memory.
+        batch_size, projection = n_sessions, None
+        while True:
+            out_of_memory = False
+            for c in coefficients.values():
+                c.grad = None
+            try:
+                for start in range(0, n_sessions, batch_size):
+                    end = min(start + batch_size, n_sessions)
+                    logits = self(xs[start:end].to(self.device))[0]  # (E, b, T, W, A)
+                    if softmax_outputs:
+                        logits = logits - logits.mean(dim=-1, keepdim=True)
+                    if projection is None:
+                        shape = (logits.shape[0], n_sessions, *logits.shape[2:])
+                        projection = torch.randn(shape, generator=torch.Generator().manual_seed(seed))
+                    mask = valid[start:end].to(self.device).unsqueeze(0).unsqueeze(-1)
+                    (projection[:, start:end].to(self.device) * logits * mask).sum().backward()
+                    del logits
+                break
+            except torch.cuda.OutOfMemoryError:
+                if batch_size <= 1:
+                    raise
+                out_of_memory = True
+            if out_of_memory:  # outside the except block: the traceback holds the tensors
+                self.state = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                batch_size = max(1, batch_size // 2)
 
         influence = {module: c.grad.abs() * self.sindy_coefficients_presence[module].float() for module, c in coefficients.items()}
         scale = torch.stack([g.amax(dim=-1) for g in influence.values()]).amax(dim=0).clamp(min=1e-30)  # (E, P, X)
