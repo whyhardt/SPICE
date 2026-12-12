@@ -47,6 +47,7 @@ if __name__=='__main__':
     # SINDy training parameters
     parser.add_argument('--sindy_skip_refit', action='store_false', help='Refits the SINDy coefficients in Stage 2 training (default: True)')
     parser.add_argument('--shooting_steps', type=int, default=100, help='Multi-step shooting horizon for Stage 2 SINDy refit (1=one-step-ahead, default: 100)')
+    parser.add_argument('--sindy_refit_epochs', type=int, default=1000, help='SGD epochs of Stage 2.2 (coefficient estimation, default: 1000)')
     parser.add_argument('--sindy_weight', type=float, default=0., help='Weight for SINDy regularization during RNN training')
     parser.add_argument('--sindy_alpha', type=float, default=5e-4, help='Degree-weighted coefficient penalty strength (ridge alpha)')
     parser.add_argument('--polynomial_degree', type=int, default=2, help='Polynomial degree of the SINDy candidate library')
@@ -246,6 +247,7 @@ if __name__=='__main__':
         sindy_ensemble_pruning=args.pruning_test,
         sindy_pruning_terms=args.pruning_terms,
         sindy_shooting_steps=args.shooting_steps,
+        sindy_refit_epochs=args.sindy_refit_epochs,
         sindy_ridge=True,
 
         # other parameters

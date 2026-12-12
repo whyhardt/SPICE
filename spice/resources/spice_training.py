@@ -950,6 +950,7 @@ def _run_sindy_training(
     sindy_pruning_terms: int = None,
     shooting_steps: int = 20,
     sindy_ridge: bool = True,
+    epochs_refit: int = None,
     verbose: bool = True,
     ):
 
@@ -986,6 +987,7 @@ def _run_sindy_training(
         sindy_ensemble_pruning: CI test alpha level for Stage 2.1
         sindy_threshold_pruning: Minimum effect size delta for Stage 2.1
         shooting_steps: Rollout horizon K for Stage 2.2. (default: 20)
+        epochs_refit: SGD epochs of Stage 2.2 (default None: epochs)
         verbose: Print progress
 
     Returns:
@@ -1199,6 +1201,7 @@ def _run_sindy_training(
         B = xs_train.shape[1]
 
     K = shooting_steps
+    epochs_refit = epochs if epochs_refit is None else epochs_refit
 
     # Build shooting windows (shared by ridge evaluation and SGD)
     if K > 1:
@@ -1240,7 +1243,7 @@ def _run_sindy_training(
     if sindy_ridge:
         ridge_success = _ridge_solve_sindy(model, xs_train, ys_train)
         if ridge_success:
-            sgd_epochs = min(1000, epochs)
+            sgd_epochs = min(1000, epochs_refit)
             # Evaluate ridge solution with K-step shooting loss
             model.fit_sindy = False
             model.train(use_sindy=True)
@@ -1283,7 +1286,7 @@ def _run_sindy_training(
                 print(f"Ridge regression {ridge_fail_reason}. Falling back to full SGD...")
 
     if not ridge_success:
-        sgd_epochs = epochs
+        sgd_epochs = epochs_refit
 
     # ── SGD shooting (refinement after ridge, or full fallback) ──
     sgd_lr_init = lr_base if ridge_success else lr_warmup
@@ -1731,6 +1734,7 @@ def fit_spice(
     sindy_refit: bool = True,
     sindy_ridge: bool = True,
     sindy_shooting_steps: int = 20,
+    sindy_refit_epochs: int = 1000,
 
     verbose: bool = True,
     keep_log: bool = False,
@@ -1789,6 +1793,7 @@ def fit_spice(
         sindy_reconditioning_epochs: Number of pure SINDy SGD epochs after each
             ridge recalibration to warm-start the optimizer. Uses one-shot
             gradient seeding on the first epoch. (default: 3, 0 to disable)
+        sindy_refit_epochs: SGD epochs of Stage 2.2 (coefficient estimation). (default: 1000)
         sindy_shooting_steps: Number of consecutive trials to roll out in SINDy
             mode during Stage 2 coefficient fitting before computing loss.
             1 = one-step-ahead. Values > 1 enable multi-step shooting which
@@ -1971,6 +1976,7 @@ def fit_spice(
             sindy_pruning_terms=sindy_pruning_terms,
             shooting_steps=sindy_shooting_steps,
             sindy_ridge=sindy_ridge,
+            epochs_refit=sindy_refit_epochs,
             verbose=verbose,
         )
 
