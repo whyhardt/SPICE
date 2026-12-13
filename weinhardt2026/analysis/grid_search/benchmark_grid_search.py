@@ -210,9 +210,10 @@ def setup_kolff2025() -> StudySetup:
 
 def setup_weber2024(path_data: str = None) -> StudySetup:
     """Frame resolution: FrameGRU on the next move [-1, stay, +1] of every frame (frame_nll), all training sessions in one batch
-    (a session holds ~10,000 frames; ~18 GB of GPU memory); no benchmark at frame resolution yet."""
+    (a session holds ~10,000 frames; ~18 GB of GPU memory). The benchmark is fitted by maximum likelihood
+    (weber2024.py --train_benchmark): no grid."""
     from weinhardt2026.studies.weber2024.spice_weber2024 import frame_nll
-    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, FrameGRU, get_dataset
+    from weinhardt2026.studies.weber2024.benchmarking_weber2024 import TEST_BLOCKS, FrameGRU, fit_benchmark, get_dataset
 
     dataset_train, dataset_test = get_dataset(path_data=path_data, test_blocks=TEST_BLOCKS)
     n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
@@ -223,6 +224,7 @@ def setup_weber2024(path_data: str = None) -> StudySetup:
         make_gru=lambda hidden_size, dropout, embedding_size: FrameGRU(
             n_participants=n_participants, hidden_size=hidden_size, embedding_size=embedding_size, dropout=dropout,
         ),
+        fit_benchmark=lambda seed: fit_benchmark(dataset_train, n_participants, seed=seed),
         loss_fn=frame_nll,
         batch_size=None,
     )

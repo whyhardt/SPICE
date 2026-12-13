@@ -23,19 +23,24 @@ categorical log likelihood of the next frame's move (`log_likelihood`, `frame_nl
 target are not scored. Per beam: the sum over the beam's frames.
 
 SPICE model (one trial per beam; the beam-level modules update on the beam's onset frame only, action_mask = onset;
-the frame-level module on every valid frame, action_mask = mask_valid_steps). Items are the three moves
-[-1, stay, +1]; the beam-level states use only the first item. Variables as above, and mu_t the model's belief about
+the frame-level modules on valid frames, split by the key state). Items are the three moves [-1, stay, +1]; the
+beam-level states use only the first item. Variables as above, and mu_t the model's belief about
 the hidden mean (set to the shield at a block's first onset: blocks start at a catch), delta_t = wrap(x_t - mu_t) its
 prediction error. Modules:
     1. learning_rate (discovered, per beam, state carried across beams): inputs |delta_t|, caught_t, volatility,
        stochasticity; alpha_t = sigmoid(state).
     2. belief_update (hard-coded delta rule on the circle, per beam): mu_t+1 = mu_t + alpha_t wrap(x_t - mu_t); the
        aim of every frame of the beam.
-    3. move (discovered, per frame, items -1 and +1, state carried across frames and beams): inputs
+    The moves (items -1 and +1, per frame) in two regimes of the item's key, each a discovered module with its own
+    state carried across frames and beams; a module updates an item only on the frames of its regime and holds it
+    otherwise (action masks), and the item's logit is the state of the regime it is in:
+    3. move_start (the item's key is not held: the shield rests or moves the other way, m_f != a): inputs
        distance = a wrap(mu_t+1 - s_f) / 180 (the distance to the aim seen from the item's move a: > 0 if the move
-       approaches the aim), move_continue (the shield is moving in the item's direction, m_f = a) and move_other (it is
-       moving in the opposite direction, m_f = -a); move_continue*move_other is always 0 and not in the library.
-The states of the items -1 and +1 are the logits of these moves; stay is anchored at logit 0 (softmax in the loss).
+       approaches the aim) and move_other (the shield moves in the opposite direction, m_f = -a).
+    4. move_continue (the item's key is held, m_f = a): inputs distance and press_duration (the frames the key has
+       been held in the current press, / PRESS_SCALE frames, at most 1).
+Stay is anchored at logit 0 (softmax in the loss). The press count ('press_steps', steps per item) is bookkeeping of
+the observed key states, not a module: +1 per step the item's key stays held, 0 otherwise (`count_press_steps`).
 """
 
 import pandas as pd
@@ -165,11 +170,12 @@ def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
 # Prediction errors and distances on the circle are at most 180 degrees: divided by this they lie in [0, 1]
 ANGLE_SCALE = 180.
 
-# Binary indicator control signals (x^2 = x)
-BINARY_SIGNALS = {'caught', 'volatility', 'stochasticity', 'move_continue', 'move_other'}
+# Press durations are counted in frames up to this (1 s): participants rarely stop a press before ~8 frames, then stop
+# at a roughly constant rate (~15 % per step); divided by this and capped, the input lies in [0, 1]
+PRESS_SCALE = 20.
 
-# Mutually exclusive indicators (their product is always 0)
-EXCLUSIVE_SIGNALS = {('move_continue', 'move_other')}
+# Binary indicator control signals (x^2 = x)
+BINARY_SIGNALS = {'caught', 'volatility', 'stochasticity', 'move_other'}
 
 # Items: the moves [-1, stay, +1]
 DIRECTIONS = (-1., 0., 1.)
@@ -182,10 +188,34 @@ def belief_update(belief, learning_rate, outcome):
     return (belief + learning_rate * wrap_degrees(outcome - belief)) % 360.
 
 
+def press_duration(press_steps: torch.Tensor) -> torch.Tensor:
+    """Steps a key has been held -> frames / PRESS_SCALE, capped at 1."""
+    return (press_steps * FRAMES_PER_BIN / PRESS_SCALE).clamp(max=1.)
+
+
+def count_press_steps(previous: torch.Tensor, actions: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """Steps each item's key has been held, per step of a trial: +1 while the step's move is the item's, 0 otherwise;
+    padded steps keep the count.
+
+    Args:
+        previous: (1, E, B, I) count before the trial
+        actions: (W, E, B, I) one-hot moves of the trial's steps
+        valid: (W, E, B, 1) the step holds data
+    Returns:
+        (W, E, B, I)
+    """
+    counts, count = [], previous[0]
+    for step in range(actions.shape[0]):
+        count = torch.where(valid[step], (count + 1.) * actions[step], count)
+        counts.append(count)
+    return torch.stack(counts)
+
+
 CONFIG = SpiceConfig(
     discovered_modules={
         'learning_rate': ('|prediction_error|', 'caught', 'volatility', 'stochasticity'),
-        'move': ('distance', 'move_continue', 'move_other'),
+        'move_start': ('distance', 'move_other'),
+        'move_continue': ('distance', 'press_duration'),
     },
     fixed_modules={
         'belief_update': (belief_update, ('belief', 'learning_rate', 'outcome')),
@@ -194,7 +224,9 @@ CONFIG = SpiceConfig(
         'learning_rate_value': 0,   # alpha = sigmoid(value), initially 0.5
         'belief': 0,                # degrees; set to the block's first shield on its first onset
         'started': 0,               # 0 before a block's first onset, then 1
-        'move_value': 0,            # logits of the moves; stay (item 1) stays 0
+        'move_start_value': 0,      # logits of the moves while their key is not held; stay (item 1) stays 0
+        'move_continue_value': 0,   # logits of the moves while their key is held
+        'press_steps': 0,           # steps each item's key has been held in the current press (count_press_steps)
     },
     additional_inputs=ADDITIONAL_INPUTS,
 )
@@ -210,16 +242,13 @@ class SpiceModel(BaseModel):
         self.preprocess_coefficients()
 
     def preprocess_coefficients(self):
-        """Zero out squared binary indicators (x^2 = x duplicates the linear term) and products of mutually exclusive
-        indicators (always 0)."""
+        """Zero out squared binary indicators (x^2 = x duplicates the linear term)."""
         candidate_terms = self.get_candidate_terms()
         for module in self.get_modules():
             binary_signals = [s for s in self.spice_config.discovered_modules[module] if s in BINARY_SIGNALS]
             for index_term, term in enumerate(candidate_terms[module]):
                 factors = term.split('*')
-                squared = any(signal + '^2' in factors for signal in binary_signals)
-                exclusive = any(first in factors and second in factors for first, second in EXCLUSIVE_SIGNALS)
-                if squared or exclusive:
+                if any(signal + '^2' in factors for signal in binary_signals):
                     self.sindy_coefficients_presence[module][..., index_term] = 0
                     self.sindy_coefficients_prior_mask[module][..., index_term] = 0
 
@@ -286,15 +315,27 @@ class SpiceModel(BaseModel):
         )
         distance = wrap_degrees(self.state['belief'][-1:, ..., :1] - shield)       # (W, E, B, 1)
 
-        # 3. moves on every frame: the distance to the aim seen from each move, continuing or reversing the key
+        # 3./4. moves on every frame, split by the item's key: not held (start a press: the distance to the aim seen
+        # from the move, the shield moving the other way) or held (continue it: the distance, how long it is held)
+        held = actions[trial].bool() & valid & move_items                         # m_f = a, (W, E, B, 3)
+        not_held = ~actions[trial].bool() & valid & move_items
+        press_steps = count_press_steps(self.state['press_steps'][-1:], actions[trial], valid)
+        self.state['press_steps'] = press_steps
         self.call_module(
-            key_module='move',
-            key_state='move_value',
-            action_mask=valid & move_items,
-            inputs=(directions * distance / ANGLE_SCALE, actions[trial], actions[trial].flip(-1)),
+            key_module='move_start',
+            key_state='move_start_value',
+            action_mask=not_held,
+            inputs=(directions * distance / ANGLE_SCALE, actions[trial].flip(-1)),
             **embeddings,
         )
-        return self.state['move_value']
+        self.call_module(
+            key_module='move_continue',
+            key_state='move_continue_value',
+            action_mask=held,
+            inputs=(directions * distance / ANGLE_SCALE, press_duration(press_steps)),
+            **embeddings,
+        )
+        return torch.where(held, self.state['move_continue_value'], self.state['move_start_value'])
 
 
 # Hooks read by weinhardt2026/run.py

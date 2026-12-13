@@ -22,7 +22,8 @@ Statistics (`frame_table`, `statistics`), per session and pooled:
 Simulation interface for the paper analyses (utils/study_models.py; run_posterior_predictive.py): `load_dataset`,
 `load_models` (the registered final models) and `generate` (one rollout of every session in the dataset's layout).
 
-Models: the final GRU of --seed (params/gru_weber2024_<grid point>_rs<seed>.pkl, utils/final_models.py) and, with
+Models: the final GRU of --seed (params/gru_weber2024_<grid point>_rs<seed>.pkl, utils/final_models.py), the benchmark
+of --seed (params/benchmark_weber2024_change_point_rs<seed>.pkl, if fitted: weber2024.py --train_benchmark) and, with
 --spice, SPICE-RNN and SPICE-EQ of each checkpoint's best member (highest SPICE-EQ training log likelihood), run frame by
 frame.
 
@@ -53,9 +54,9 @@ from spice.utils.convert_dataset import split_data_along_blockdim
 from spice.utils.plotting import MODEL_COLORS, shade_colors
 from weinhardt2026.studies.weber2024 import spice_weber2024 as spice_module
 from weinhardt2026.studies.weber2024.benchmarking_weber2024 import (
-    PATH_DATA, TEST_BLOCKS, FrameGRU, compact_order, get_dataset, load_dataset as load_frame_dataset,
+    PATH_DATA, TEST_BLOCKS, ChangePointMoveModel, FrameGRU, compact_order, get_dataset, load_dataset as load_frame_dataset,
 )
-from weinhardt2026.studies.weber2024.spice_weber2024 import AI, FRAMES_PER_BIN, N_ACTIONS, STAY, next_step_targets
+from weinhardt2026.studies.weber2024.spice_weber2024 import AI, FRAMES_PER_BIN, FRAMES_PER_SECOND, N_ACTIONS, STAY, next_step_targets
 from weinhardt2026.utils.final_models import load_gru, seed_checkpoint
 from weinhardt2026.utils.studies import DEVICE, load_spice
 from weinhardt2026.utils.study_models import load_registered_models
@@ -64,6 +65,8 @@ CATCH_HALF_WIDTH = 10.
 ERROR_BINS = np.array([0., 10., 20., 30., 45., 60., 90., 180.])
 RESULTS_DIR = 'weinhardt2026/studies/weber2024/results/rollout'
 REAL_COLOR = 'black'
+EXAMPLE_STEPS = 600         # steps (FRAMES_PER_BIN frames each) of the example window: 60 s
+SECONDS_PER_STEP = FRAMES_PER_BIN / FRAMES_PER_SECOND
 
 
 def wrap(angle):
@@ -88,7 +91,13 @@ class SpiceMember:
     def __call__(self, frame: torch.Tensor, state=None):
         self.model.eval(use_sindy=self.use_sindy)        # the members of one estimator share its model
         logits, state = self.model(frame.to(self.model.device), state)
-        self.belief = state['belief'][-1, self.member, :, 0]      # the aim of the frame's logits, (B,)
+        probabilities = torch.softmax(logits[self.member, :, 0, 0], dim=-1)
+        self.traces = {                                            # per session, (B,): read by `rollout`
+            'belief': state['belief'][-1, self.member, :, 0],      # the aim of the frame's logits
+            'learning_rate': torch.sigmoid(state['learning_rate_value'][-1, self.member, :, 0]),   # alpha of the beam
+            'p_minus': probabilities[:, 0],                        # P(-1) and P(+1) of the move out of the frame
+            'p_plus': probabilities[:, 2],
+        }
         return logits[self.member], state
 
 
@@ -111,10 +120,10 @@ def expand_sessions(frames: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu'), desc: str = None) -> tuple[torch.Tensor, torch.Tensor]:
+def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu'), desc: str = None) -> tuple[torch.Tensor, dict]:
     """Autonomous frame-by-frame rollout; returns the real frames (B, L, F) with the simulated key states (actions),
-    shield and laser_caught in place of the real ones (NaN beyond each session's length), and the model's belief per
-    frame (B, L; SPICE only, else None)."""
+    shield and laser_caught in place of the real ones (NaN beyond each session's length), and the model's traces per
+    frame (SPICE only, else None): name -> (B, L) for belief, learning_rate, p_minus and p_plus (`SpiceMember`)."""
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, lengths = compact_sessions(xs)
     frames, lengths = frames.to(device), lengths.to(device)
@@ -125,7 +134,7 @@ def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch
     move = frames[:, 0, :N_ACTIONS].argmax(dim=-1)
     caught = frames[:, 0, AI['laser_caught']].clone()
     state = None
-    beliefs = torch.full((B, L), float('nan'), device=device) if isinstance(model, SpiceMember) else None
+    traces = None
     for step in tqdm(range(L), desc=desc, mininterval=5., disable=desc is None):
         row = frames[:, step].nan_to_num(0.).clone()
         laser = row[:, AI['laser']]
@@ -139,17 +148,21 @@ def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch
         logits, state = model(row[:, None, None], state)
         if logits.dim() == 5:                   # utils.study_models.EnsembleMember: (1, B, 1, 1, A)
             logits = logits[0]
-        if beliefs is not None:
-            beliefs[:, step] = model.belief
+        if isinstance(model, SpiceMember):
+            if traces is None:
+                traces = {name: torch.full((B, L), float('nan'), device=device) for name in model.traces}
+            for name, value in model.traces.items():
+                traces[name][:, step] = value
         move = torch.multinomial(torch.softmax(logits[:, 0, 0], dim=-1), 1, generator=generator)[:, 0]
         shield = (shield + FRAMES_PER_BIN * (move - STAY).float()) % 360.
 
     beyond = torch.arange(L, device=device)[None] >= lengths[:, None]
     simulated[beyond] = float('nan')
-    if beliefs is not None:
-        beliefs[beyond] = float('nan')
-        beliefs = beliefs.cpu()
-    return simulated.cpu(), beliefs
+    if traces is not None:
+        for name, value in traces.items():
+            value[beyond] = float('nan')
+        traces = {name: value.cpu() for name, value in traces.items()}
+    return simulated.cpu(), traces
 
 
 # -------------------------------------------------------------------------------------------
@@ -181,9 +194,12 @@ def generate(model, dataset: SpiceDataset) -> SpiceDataset:
 # STATISTICS
 # -------------------------------------------------------------------------------------------
 
-def frame_table(frames: torch.Tensor, beliefs: torch.Tensor = None) -> pd.DataFrame:
+TRACES = ('belief', 'learning_rate', 'p_minus', 'p_plus')
+
+
+def frame_table(frames: torch.Tensor, traces: dict = None) -> pd.DataFrame:
     """(B, L, F) compacted frames -> one row per frame with the move out of the frame ('move_out', -1/0/+1; NaN on a
-    session's last frame), the beam number within the session and the model's belief (B, L; NaN if not given)."""
+    session's last frame), the beam number within the session and the model's traces (`rollout`; NaN if not given)."""
     tables = []
     for session, session_frames in enumerate(frames.numpy()):
         valid = ~np.isnan(session_frames[:, 0])
@@ -198,7 +214,7 @@ def frame_table(frames: torch.Tensor, beliefs: torch.Tensor = None) -> pd.DataFr
             'true_mean': session_frames[:, AI['trueMean']],
             'move_in': move_in,
             'move_out': np.r_[move_in[1:], np.nan],
-            'belief': beliefs[session].numpy()[valid] if beliefs is not None else np.nan,
+            **{name: traces[name][session].numpy()[valid] if traces is not None else np.nan for name in TRACES},
         })
         table['beam'] = (table['frame'] == 0).cumsum() - 1
         tables.append(table)
@@ -227,7 +243,7 @@ def statistics(table: pd.DataFrame) -> tuple[dict, dict]:
     sessions = table['session'].to_numpy()
     run_id = np.cumsum(np.r_[True, (moves[1:] != moves[:-1]) | (sessions[1:] != sessions[:-1])])
     runs = pd.Series(moves).groupby(run_id).agg(['first', 'size'])
-    durations = runs.loc[runs['first'] != 0, 'size']
+    durations = runs.loc[runs['first'] != 0, 'size'] * FRAMES_PER_BIN        # steps -> frames
 
     direction_to_beam = np.sign(wrap(table['laser'] - table['shield']))
     toward = (np.sign(table.loc[starts, 'move_out']) == direction_to_beam[starts]).mean()
@@ -282,8 +298,15 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str, exam
     """Real vs simulated: distributions, curves and scalar statistics on the test blocks, an example block (tables,
     session 0; example_title names it).
     sources: name -> colour, 'data' first."""
-    figure = plt.figure(figsize=(16, 15))
-    grid = figure.add_gridspec(3, 3, height_ratios=(1, 1, 1.1))
+    # rows of the example's key presses: one per source, and a learning-rate row below every SPICE source
+    layout = []
+    for source in sources:
+        layout.append((source, 'moves', 1.))
+        if tables[source]['learning_rate'].notna().any():
+            layout.append((source, 'learning_rate', 0.45))
+    height_example = 0.75 * sum(height for _, _, height in layout)
+    figure = plt.figure(figsize=(16, 10 + height_example))
+    grid = figure.add_gridspec(3, 3, height_ratios=(5, 5, height_example))
     axes = np.array([[figure.add_subplot(grid[row, column]) for column in range(3)] for row in range(2)])
     curves = {source: results['test'][source][1] for source in sources}
 
@@ -322,53 +345,67 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str, exam
     axis.invert_yaxis()
     axis.legend(frameon=False, fontsize=7, loc='lower right')
 
-    # example: session 0's first 1200 frames
+    # example: session 0's first EXAMPLE_STEPS steps
     axis = axes[1, 2]
     for source, color in sources.items():
-        session = tables[source][tables[source]['session'] == 0].iloc[:1200]
+        session = tables[source][tables[source]['session'] == 0].iloc[:EXAMPLE_STEPS]
         shield = session['shield'].to_numpy().copy()
         shield[np.r_[False, np.abs(np.diff(shield)) > 180.]] = np.nan          # break the line where it wraps
-        axis.plot(np.arange(len(session)) / 20., shield, color=color, lw=1.2, label=f'shield ({source})')
+        axis.plot(np.arange(len(session)) * SECONDS_PER_STEP, shield, color=color, lw=1.2, label=f'shield ({source})')
         if session['belief'].notna().any():
             belief = session['belief'].to_numpy().copy()
             belief[np.r_[False, np.abs(np.diff(belief)) > 180.]] = np.nan
-            axis.plot(np.arange(len(session)) / 20., belief, color=color, lw=1., ls='--', label=f'belief ({source})')
-    session = tables['data'][tables['data']['session'] == 0].iloc[:1200]
+            axis.plot(np.arange(len(session)) * SECONDS_PER_STEP, belief, color=color, lw=1., ls='--', label=f'belief ({source})')
+    session = tables['data'][tables['data']['session'] == 0].iloc[:EXAMPLE_STEPS]
     onsets = session['frame'] == 0
-    axis.scatter(np.flatnonzero(onsets) / 20., session.loc[onsets, 'laser'], s=6, color='0.5', label='beam')
-    axis.plot(np.arange(len(session)) / 20., session['true_mean'], color='0.5', lw=0.8, ls=':', label='hidden mean')
+    axis.scatter(np.flatnonzero(onsets) * SECONDS_PER_STEP, session.loc[onsets, 'laser'], s=6, color='0.5', label='beam')
+    axis.plot(np.arange(len(session)) * SECONDS_PER_STEP, session['true_mean'], color='0.5', lw=0.8, ls=':', label='hidden mean')
     axis.set(title=example_title, xlabel='seconds', ylabel='degrees')
     axis.legend(frameon=False, fontsize=7)
 
     # key presses of the same example window, one subplot per source: the move into each frame (-1, 0, +1), grey lines
-    # at the beam onsets, ticks at the lower edge for the beams caught (within CATCH_HALF_WIDTH of the shield at the onset)
-    rows = grid[2, :].subgridspec(len(sources), 1, hspace=0.15)
-    for index_source, (source, color) in enumerate(sources.items()):
-        axis = figure.add_subplot(rows[index_source])
-        session = tables[source][tables[source]['session'] == 0].iloc[:1200]
-        seconds = np.arange(len(session)) / 20.
+    # at the beam onsets, ticks at the lower edge for the beams caught (within CATCH_HALF_WIDTH of the shield at the
+    # onset); for SPICE also the move probabilities (shaded: P(+1) up, P(-1) down) and, in a row below, the learning rate
+    rows = grid[2, :].subgridspec(len(layout), 1, hspace=0.15, height_ratios=[height for _, _, height in layout])
+    axes_rows = []
+    for index_row, (source, kind, _) in enumerate(layout):
+        color = sources[source]
+        axis = figure.add_subplot(rows[index_row], sharex=axes_rows[0] if axes_rows else None)
+        axes_rows.append(axis)
+        session = tables[source][tables[source]['session'] == 0].iloc[:EXAMPLE_STEPS]
+        seconds = np.arange(len(session)) * SECONDS_PER_STEP
         onsets = (session['frame'] == 0).to_numpy()
-        caught = onsets & (wrap(session['laser'] - session['shield']).abs() <= CATCH_HALF_WIDTH).to_numpy()
         for onset in seconds[onsets]:
             axis.axvline(onset, color='0.9', lw=0.5, zorder=0)
-        axis.step(seconds, session['move_in'].to_numpy(), where='post', color=color, lw=1.)
-        axis.scatter(seconds[caught], np.full(caught.sum(), -1.45), marker='|', s=40, color=color, clip_on=False)
-        axis.set(ylim=(-1.5, 1.2), yticks=[-1, 0, 1], xlim=(0, len(session) / 20.))
-        # the shield (dotted) and, for SPICE, the belief (dashed) on a right-hand degree axis
-        axis_degrees = axis.twinx()
-        for column, style in (('shield', ':'), ('belief', '--')):
-            if session[column].notna().any():
-                position = session[column].to_numpy().copy()
-                position[np.r_[False, np.abs(np.diff(position)) > 180.]] = np.nan
-                axis_degrees.plot(seconds, position, color=color, lw=0.9, ls=style)
-        axis_degrees.set_ylabel('degrees', fontsize=8)
-        axis_degrees.tick_params(labelsize=7)
-        axis.set_ylabel(source, rotation=0, ha='right', va='center')
-        if index_source == 0:
+        if kind == 'learning_rate':
+            axis.step(seconds, session['learning_rate'].to_numpy(), where='post', color=color, lw=1.)
+            axis.set(ylim=(0, 1), yticks=[0, 0.5, 1])
+            axis.set_ylabel('alpha', rotation=0, ha='right', va='center', fontsize=8)
+            axis.tick_params(labelsize=7)
+        else:
+            if session['p_plus'].notna().any():
+                axis.fill_between(seconds, 0, session['p_plus'].to_numpy(), step='post', color=color, alpha=0.3, lw=0)
+                axis.fill_between(seconds, 0, -session['p_minus'].to_numpy(), step='post', color=color, alpha=0.3, lw=0)
+            caught = onsets & (wrap(session['laser'] - session['shield']).abs() <= CATCH_HALF_WIDTH).to_numpy()
+            axis.step(seconds, session['move_in'].to_numpy(), where='post', color=color, lw=1.)
+            axis.scatter(seconds[caught], np.full(caught.sum(), -1.45), marker='|', s=40, color=color, clip_on=False)
+            axis.set(ylim=(-1.5, 1.2), yticks=[-1, 0, 1])
+            # the shield (dotted) and, for SPICE, the belief (dashed) on a right-hand degree axis
+            axis_degrees = axis.twinx()
+            for column, style in (('shield', ':'), ('belief', '--')):
+                if session[column].notna().any():
+                    position = session[column].to_numpy().copy()
+                    position[np.r_[False, np.abs(np.diff(position)) > 180.]] = np.nan
+                    axis_degrees.plot(seconds, position, color=color, lw=0.9, ls=style)
+            axis_degrees.set_ylabel('degrees', fontsize=8)
+            axis_degrees.tick_params(labelsize=7)
+            axis.set_ylabel(source, rotation=0, ha='right', va='center')
+        axis.set_xlim(0, len(session) * SECONDS_PER_STEP)
+        if index_row == 0:
             axis.set_title('Key presses in the example block (move -1 / 0 / +1 per frame; grey lines: beam onsets; '
-                           'ticks: beams caught;\n'
+                           'ticks: beams caught;\nSPICE: shaded P(+1) up and P(-1) down, learning rate alpha below; '
                            'right axis: shield dotted, SPICE belief dashed)')
-        if index_source < len(sources) - 1:
+        if index_row < len(layout) - 1:
             axis.tick_params(labelbottom=False)
         else:
             axis.set_xlabel('seconds')
@@ -380,13 +417,26 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str, exam
     plt.close(figure)
 
 
+def checkpoint_labels(paths: list) -> list:
+    """Per checkpoint, the name parts (split at '_') that not all checkpoints share; '' for a single checkpoint."""
+    parts = [os.path.basename(path).removesuffix('.pkl').split('_') for path in paths]
+    shared = set.intersection(*map(set, parts)) if len(parts) > 1 else set(parts[0]) if parts else set()
+    return [' '.join(part for part in name if part not in shared) for name in parts]
+
+
 def rollout_models(seed: int, paths_spice: list, dataset_train, device, rnn_only: bool = False) -> dict:
-    """name -> rollout model: the final GRU of `seed` and, per checkpoint, SPICE-RNN and SPICE-EQ of its best member
+    """name -> rollout model: the final GRU and the benchmark of `seed` (if fitted) and, per checkpoint, SPICE-RNN and SPICE-EQ of its best member
     (highest SPICE-EQ training log likelihood per frame); rnn_only (stage-1 checkpoints): SPICE-RNN alone, its best
-    member by the SPICE-RNN training log likelihood. With several checkpoints the SPICE names carry the seed (rs<seed>)."""
+    member by the SPICE-RNN training log likelihood. With several checkpoints the SPICE names carry what tells the
+    checkpoints apart (`checkpoint_labels`: e.g. rs1, or gp0.001)."""
     models = {'GRU': load_gru(seed_checkpoint('weber2024', 'gru', seed), FrameGRU).to(device).eval()}
-    for path in paths_spice:
-        suffix = f' rs{os.path.basename(path).split("_rs")[1].split("_")[0].removesuffix(".pkl")}' if len(paths_spice) > 1 else ''
+    path_benchmark = seed_checkpoint('weber2024', 'benchmark', seed)
+    if path_benchmark is not None:
+        benchmark = ChangePointMoveModel(dataset_train.n_participants)
+        benchmark.load_state_dict(torch.load(path_benchmark, map_location='cpu'))
+        models['Benchmark'] = benchmark.to(device).eval()
+    for path, label in zip(paths_spice, checkpoint_labels(paths_spice)):
+        suffix = f' {label}' if label else ''
         estimator = load_spice(path, spice_module, dataset_train)
         member = best_member(estimator, dataset_train, use_sindy=not rnn_only)
         models[f'SPICE-RNN{suffix}'] = SpiceMember(estimator, member, use_sindy=False)

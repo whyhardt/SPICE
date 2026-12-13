@@ -1,8 +1,7 @@
 """The paper's studies: registry, data and model loading, and per-session scores.
 
 ``STUDIES`` holds per study its label, test blocks, ``csv_to_dataset`` arguments and the
-loaders of its benchmark and GRU checkpoints (path, n_participants, n_actions -> model; benchmark None: the study has
-no benchmark, weber2024 at frame resolution);
+loaders of its benchmark and GRU checkpoints (path, n_participants, n_actions -> model);
 ``GROUP_STUDIES`` the studies fitted with one group model (kolff2025).
 
 A study is usually its own directory ``weinhardt2026/studies/<study>/`` with ``data/<study>.csv``, the modules
@@ -171,8 +170,8 @@ STUDIES = {
                      "df_choice": "move", "df_feedback": None, "df_trial": "step", "df_time": "frame",
                      "additional_inputs": ["shield", "laser", "frame", "laser_caught", "volatility", "stochasticity",
                                            "trueMean", "ideal_location"]},
-        # logits of the next move [-1, stay, +1] per frame (spice_weber2024.log_likelihood); no frame-level benchmark yet
-        benchmark=None,
+        # logits of the next move [-1, stay, +1] per frame (spice_weber2024.log_likelihood)
+        benchmark=_benchmark('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'ChangePointMoveModel'),
         gru=_gru('weinhardt2026.studies.weber2024.benchmarking_weber2024', 'FrameGRU'),
     ),
     'foucault2026_changepoint': _foucault2026('changepoint', 'change_point', 'Circular Predictive Inference,\nchange point (Foucault 2026)'),

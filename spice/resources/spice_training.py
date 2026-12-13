@@ -1951,6 +1951,7 @@ def fit_spice(
                 'model': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
                 'sindy_coefficients_presence': model.sindy_coefficients_presence,
+                'sindy_coefficients_prior_mask': model.sindy_coefficients_prior_mask,
             }, stage1_path)
             if verbose:
                 print(f"\nStage 1 model saved to: {stage1_path}")        

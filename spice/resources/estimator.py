@@ -394,11 +394,12 @@ class SpiceEstimator(BaseEstimator):
             **self.kwargs_spice_class,
             )
         
-        for module in self.get_modules():
-            self.model.setup_sindy_coefficients(key_module=module, polynomial_degree=self.model.sindy_specs[module]['polynomial_degree'])
+        # the model built above holds its theory-driven prior mask (set in its __init__, e.g. preprocess_coefficients); a
+        # mask saved with the checkpoint can only narrow it further (checkpoints saved before the mask was kept in
+        # them carry none, or an all-ones one)
         self.model.sindy_coefficients_presence = loaded_parameters['sindy_coefficients_presence']
-        if 'sindy_coefficients_prior_mask' in loaded_parameters:
-            self.model.sindy_coefficients_prior_mask = loaded_parameters['sindy_coefficients_prior_mask']
+        for module, saved_mask in loaded_parameters.get('sindy_coefficients_prior_mask', {}).items():
+            self.model.sindy_coefficients_prior_mask[module] &= saved_mask.to(self.model.sindy_coefficients_prior_mask[module].device)
 
         self.model.load_state_dict(loaded_parameters['model'])
         self.model.init_state(batch_size=self.model.n_participants)

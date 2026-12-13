@@ -848,7 +848,7 @@ STUDIES = tuple(STUDY_SPECS)
 
 def _seeds(study: str, kind: str) -> list[int]:
     """Seeds of the final checkpoints of `kind`; [0] for a single fit without checkpoints (kolff2025's benchmark);
-    [] for a study without a benchmark (weber2024)."""
+    [] for a study without a benchmark."""
     from weinhardt2026.utils.studies import STUDIES as REGISTRY
     if kind == 'Benchmark' and study in REGISTRY and REGISTRY[study]['benchmark'] is None:
         return []
