@@ -40,6 +40,10 @@ if __name__=='__main__':
     parser.add_argument('--rnn_l2_lambda', type=float, default=0., help='L2 Reg of the RNN parameters')
     parser.add_argument('--feature_penalty', type=float, default=1e-4, help='L2 weight decay on the group-level RNN weights (features, readout incl. bias)')
     parser.add_argument('--gate_penalty', type=float, default=1e-2, help='L1 penalty on the individual-level gates of the RNN modules')
+    parser.add_argument('--gate_norm', type=str, default='l1', choices=('l1', 'log'), help="Norm of the gate penalty: 'l1' or 'log' (concentrated gates)")
+    parser.add_argument('--dictionary_penalty', type=float, default=0., help='Log penalty on the group-level feature weights, replacing their feature_penalty L2 (0 = disabled)')
+    parser.add_argument('--no_module_gate', action='store_true', help='No individual-level module gates (fixed to 1): modules switch off via their feature gates only')
+    parser.add_argument('--dictionary_bias', action='store_true', help='The dictionary penalty covers the feature biases as well (they leave feature_penalty L2)')
     parser.add_argument('--loss_kwargs', type=json.loads, default='{"label_smoothing": 0.01}', help='Learning rate')
     parser.add_argument('--ensemble', type=int, default=10, help='Number of independent members in the ensemble setup')
     parser.add_argument('--embedding', type=int, default=8, help='Embedding size of participants')
@@ -231,6 +235,10 @@ if __name__=='__main__':
         l2_rnn=args.rnn_l2_lambda,
         feature_penalty=args.feature_penalty,
         gate_penalty=args.gate_penalty,
+        gate_norm=args.gate_norm,
+        dictionary_penalty=args.dictionary_penalty,
+        dictionary_bias=args.dictionary_bias,
+        module_gate=not args.no_module_gate,
         dropout=0.1,
         embedding_size=args.embedding,
         bootstrap=args.bootstrap,

@@ -53,7 +53,12 @@ class SpiceModel(BaseModel):
 
         # leave_threshold: stateless (reset each trial), a function of the block's effort condition only
         self.setup_module(key_module='leave_threshold', include_state=False)
-        
+
+        # no bias in the value modules (no RNN feature bias, no SINDy constant; 2026-12-15): their constants were
+        # only identified as a sum with the leave threshold's, which keeps its bias (the base leave rate)
+        for module in ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice'):
+            self.setup_module(key_module=module, include_bias=False)
+
         self.preprocess_coefficients()
         
     def preprocess_coefficients(self):

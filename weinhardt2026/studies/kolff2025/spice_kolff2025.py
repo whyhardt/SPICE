@@ -16,9 +16,12 @@ from spice import SpiceConfig, BaseModel, SpiceDataset
 #   value_negotiation_given    -- the participant's own negotiation categories
 #   value_grooming_received    -- the partner's preparation and grooming acts
 #   value_grooming_given       -- the participant's own preparation and grooming acts
-# The grooming logit is the sum of the four states. Rank, role and ape embeddings are not inputs:
-# on held-out dyads they added no predictive information beyond the act sequence, also not for a
-# turn-taking or dyad-level target (results/setup_checks/README.md).
+# The grooming logit is the sum of the four states and a groom bias (SpiceConfig.constants, from the
+# embedding; shared by SPICE-RNN and SPICE-EQ, one parameter). The modules have no bias themselves (no RNN
+# feature bias, no SINDy constant; 2026-12-15): their constants all add into the groom logit, so only their
+# sum is identified, and without any of them the grooming_given module collapsed. Rank, role and ape
+# embeddings are not inputs: on held-out dyads they added no predictive information beyond the act
+# sequence, also not for a turn-taking or dyad-level target (results/setup_checks/README.md).
 # -------------------------------------------------------------------------------------------
 
 N_ACTIONS = 2  # [not groom, groom]
@@ -52,6 +55,7 @@ CONFIG = SpiceConfig(
         'value_grooming_received': 0,
         'value_grooming_given': 0,
     },
+    constants={'groom_bias': None},
     additional_inputs=(
         'partner_grooming_solicitation',
         'partner_self_reposition',
@@ -121,7 +125,8 @@ ESTIMATOR_KWARGS = {'n_actions': N_ACTIONS, 'n_items': N_ACTIONS}   # ys carries
 
 
 class SpiceModel(BaseModel):
-    """Negotiation and grooming states, each split by who acted, read out as P(participant grooms next)."""
+    """Negotiation and grooming states, each split by who acted, plus a groom bias, read out as
+    P(participant grooms next)."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -131,6 +136,9 @@ class SpiceModel(BaseModel):
             embedding_size=self.embedding_size,
             dropout=self.dropout,
         )
+
+        for module in self.spice_config.discovered_modules:
+            self.setup_module(key_module=module, include_bias=False)
 
         self.preprocess_coefficients()
 
@@ -162,6 +170,9 @@ class SpiceModel(BaseModel):
         index_groom = 1
         mask_groom = torch.zeros_like(spice_signals.logits[0])
         mask_groom[..., index_groom] = 1
+
+        # [1, E, B, 1] -> on the groom logit only; not grooming stays at logit 0
+        groom_bias = self.call_module(key_module='groom_bias', participant_embedding=participant_embedding)[0] * mask_groom
 
         for trial in spice_signals.trials:
 
@@ -220,6 +231,7 @@ class SpiceModel(BaseModel):
             )
 
             spice_signals.logits[trial] = \
+                + groom_bias \
                 + self.state['value_negotiation_received'] \
                 + self.state['value_negotiation_given'] \
                 + self.state['value_grooming_received'] \

@@ -25,7 +25,9 @@ $$h_{t+1} = h_t + \Delta t \cdot \gamma_p \cdot w_n^\top (y_t \odot g_p)$$
 - **Action masks.** `call_module(..., action_mask=M)` updates only items with $M_i = 1$; all other items keep their state. Splitting a mechanism into, for example, a *chosen* and a *not-chosen* module is done through complementary masks rather than through the RNN inputs (externalized gating).
 - **Memory-state initial values** are fixed constants in the config, or learnable per participant when the config sets `None`.
 
-The participant embedding is the only source of individual differences in the RNN. It enters only through the gates, not as an input feature. Dropout (0.1) is applied to the group-level features and the feature gates, but not to the module gate.
+- **Module constants.** A module's constant is the feature bias $b_f$ together with the SINDy term $1$; both are kept or removed together (`setup_module(..., include_bias=False)`). Which modules have one is decided per study (Section 3; rules and evidence in `weinhardt2026/results/module_biases/README.md`).
+
+The participant embedding is the only source of individual differences in the RNN. It enters only through the gates, not as an input feature. Dropout (0.1) is applied to the group-level features $y_t$, not to the gates. During training only, Gaussian noise ($\sigma = 10^{-3}$, `OUTPUT_NOISE`) is added to every module's output state. Without a constant, a module maps a state of exactly 0 to 0. A state stuck at an exact 0 hides the module's slope from the loss, and backpropagation through long runs of such trials can overflow. The noise keeps states off the exact 0.
 
 ### 1.2. SINDy Library and Structural Pruning
 
@@ -90,6 +92,8 @@ Five studies use one shared RL architecture: synthetic, dezfouli2019, eckstein20
 - **Choice value** (`value_choice`) captures perseveration. It is a single module for all items that receives the choice indicator $c_{t,i} \in \{0, 1\}$ as input, so one equation covers both chosen and unchosen items.
 
 **Memory states:** all initialized at 0.
+
+**Constants.** The reward-value and choice modules have no constant (`include_bias=False`). Constants on the action-masked reward value act like a choice kernel and trade against the choice module. The choice module updates all items, so its constant shifts every logit equally. The working-memory modules keep their constants. In dezfouli2019, removing the WM-unchosen constant cost 0.05 held-out likelihood.
 
 **Logit computation:** the states are summed:
 $$\text{logits}_t = V^{\text{wm}}_t + V^{\text{reward}}_t + V^{\text{choice}}_t$$
@@ -284,6 +288,7 @@ The shared RL architecture (Section 1.4) with these deviations:
 - **Leave threshold.** A stateless module (reset every trial, harvest item only) on the round's effort condition, `leave_threshold` $= f(\texttt{is\_msit}, \texttt{is\_high})$. With two binary inputs, its library reduces to
   $$\theta = b_0 + b_1\,\texttt{is\_msit} + b_2\,\texttt{is\_high} + b_3\,\texttt{is\_msit}\cdot\texttt{is\_high},$$
   the four per-condition thresholds of the benchmark's factorial design (Bustamante et al., 2023, Eqs. 2–5): $b_0$ is the threshold for low-effort key pressing, $b_1$ the shift for the cognitive travel task, $b_2$ the extra cost of high-effort travel, and $b_3$ how that extra cost differs between cognitive and physical effort. Through the participant embedding, every participant has their own effort costs; terms without support are pruned like any other.
+- **Constants.** Only the leave threshold has a constant ($b_0$, the base threshold); the value modules have none, because their constants would only be identified as a sum with $b_0$.
 
 $$\text{logits}_t = \big[V^{\text{wm}}_t + V^{\text{reward}}_t + V^{\text{choice}}_t - \theta_t, \; 0\big]$$
 
@@ -334,7 +339,7 @@ The full shared RL architecture (Section 1.4) over 4 arms, with one addition:
 |-----------|----------------|---------------|-------------|-----------------|-------------|
 | `bias_attention` | `is_adjacent`, `is_opposite` | `bias_attention` (initial: 0) | all items | True | Spatial attention bias by circular distance to the chosen arm |
 
-`is_adjacent` and `is_opposite` are binary indicators of each arm's circular distance to the chosen arm (distance 1 and distance 2 for 4 arms). They are mutually exclusive, so their product term is pruned along with their squares.
+`is_adjacent` and `is_opposite` are binary indicators of each arm's circular distance to the chosen arm (distance 1 and distance 2 for 4 arms). They are mutually exclusive, so their product term is pruned along with their squares. Like the choice module, `bias_attention` updates all items and has no constant; only the two working-memory modules keep theirs.
 
 $$\text{logits}_t = V^{\text{wm}}_t + V^{\text{reward}}_t + V^{\text{choice}}_t + B^{\text{attention}}_t$$
 
@@ -380,7 +385,7 @@ $$p(a_{t+1}) = \text{softmax}\big(\beta \, (Q + c)\big)$$
 
 #### SPICE Model (`studies/dezfouli2019/spice_dezfouli2019.py`)
 
-The full shared RL architecture (Section 1.4) without deviations: 5 submodules on 3 memory states, with binary rewards.
+The full shared RL architecture (Section 1.4) without deviations: 5 submodules on 3 memory states, with binary rewards. Constants only in the two working-memory modules.
 
 #### Benchmark Model: Generalized Q-Learning (GQL)
 
@@ -436,7 +441,8 @@ The shared RL architecture (Section 1.4) with these deviations:
 |-----------|----------------|---------------|-----------------|-------------|
 | `perception_certainty` | $\lvert\Delta c\rvert$ | — (output passed through a sigmoid) | False | Perceptual certainty from contrast difference magnitude |
 
-- **Certainty as an extra input.** Both reward modules additionally receive the current certainty $\text{cert}_t$ (`value_reward_chosen`: $r_t$, $\text{cert}_t$; `value_reward_not_chosen`: $\text{cert}_t$). The choice module receives the item-space choice indicator $c^{\text{item}}_t$ together with $\text{cert}_t$ and the next trial's certainty $\text{cert}_{t+1}$.
+- **Uncertainty as an extra input.** Both reward modules additionally receive the current uncertainty $u_t = 1 - \text{cert}_t$ (`value_reward_chosen`: $r_t$, $u_t$; `value_reward_not_chosen`: $u_t$). The choice module receives the item-space choice indicator $c^{\text{item}}_t$ together with $u_t$ and the next trial's uncertainty $u_{t+1}$. Certainty has a median of 0.999, so as an input it acted as a second constant. The uncertainty is near 0 on most trials and only moves on hard ones. The value modules have no constant; the perception module keeps its constant.
+- **The decision-time mapping uses the certainty** (below), not the uncertainty.
 
 **Key design feature: item-space/action-space decoupling.** The model represents values in item space (low-contrast, high-contrast) rather than action space (left, right), because the stimulus-to-position mapping changes every trial:
 1. Actions are remapped from position space to item space using the sign of the contrast difference: when $\Delta c \leq 0$, left=low and right=high; when $\Delta c > 0$, left=high and right=low.
@@ -523,9 +529,11 @@ The model predicts whether the focal ape's next act is grooming. A target exists
 
 Control signals are one-hot indicators of the category each ape performs at the current event (all zero if it does not act). An ape performs at most one category per event, so products of two categories of the same module are structurally zero and pruned, as are squared indicators. Each module updates its own state, which it uses in its update; all four write only the `groom` item. Rank and role are not inputs: on held-out dyads they added no predictive information beyond the act sequence.
 
-**Logit computation:** $\text{logit}^{\text{groom}}_t = \sum_{m} \text{value}_{m,t}$, $\text{logit}^{\text{not groom}}_t = 0$.
+**Logit computation:** $\text{logit}^{\text{groom}}_t = \sum_{m} \text{value}_{m,t} + b_{\text{groom}}$, $\text{logit}^{\text{not groom}}_t = 0$.
 
-**SINDy library degree:** 1 (linear: per module $\{1, \text{value}_m, 3 \text{ act indicators}\}$, 20 candidate terms in total).
+**Constants.** The four modules have no constant. Their constants all add into the groom logit, so only their sum is identified; one shared constant $b_{\text{groom}}$ (`SpiceConfig.constants`, counted as one parameter) replaces them. Without any constant, the `grooming_given` module closes in most ensemble members and the fit collapses.
+
+**SINDy library degree:** 1 (linear: per module $\{\text{value}_m, 3 \text{ act indicators}\}$, 16 candidate terms in total, plus the shared constant).
 
 **Group model.** One model is fitted for all apes (`n_participants=1`). With about 110 targets per ape, individual models (participant embeddings, and per-ape benchmarks alike) overfit and fail on held-out dyads. Gate and feature penalties are off: in a group model the gates are global constants and duplicate SINDy's sparsity.
 

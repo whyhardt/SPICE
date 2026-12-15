@@ -108,11 +108,13 @@ Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. F
 ```
 x_t   = concat(controls[t], h_in)                                   # h_in = h if include_state else 0
 y     = dropout(GELU(W_feature @ x_t + b_feature))                  # group-level features, proj_size = 8 + input_size + embedding_size
-g     = dropout(hard_gate(W_context @ e))                           # feature gates in [0, 1]^proj_size (individual level)
+g     = hard_gate(W_context @ e)                                    # feature gates in [0, 1]^proj_size (individual level, no dropout)
 gamma = hard_gate(w_module_gate @ e)                                # module gate in [0, 1] (individual level, no dropout)
 n     = gamma * (W_n @ (y * g))
 h     = h + dt * n                                                  # residual update (stateless modules: h_in = 0, so h = n)
+h     = h + N(0, OUTPUT_NOISE)                                      # training only
 ```
+The gates get no dropout: dropping a gate output switches off a feature that the gate penalty is trying to keep sparse, so it works against sparsity. `OUTPUT_NOISE` (`model.py`, `1e-3`) is added to every module's output state in training only (not in evaluation, Stage 2's trajectories or the saved model). Without it, a module without a constant (`include_bias=False`) maps an exactly-0 state to 0. For example, a stateless writer with closed gates writes 0, and a bias-free stateful reader then holds it at 0 for the rest of the session. The module's slope at 0 is then invisible to the loss and can grow above 1, and backpropagation through a long run of such trials overflows to inf/NaN (seen on dezfouli2019 without the WM-unchosen constant). The noise keeps states off the exact 0, so an unstable slope shows up in the loss.
 `hard_gate(x) = hardsigmoid(x)` in the forward pass (exact 0/1 possible) with a straight-through `sigmoid'(x)` gradient, so closed gates can reopen. The embedding enters **only** through the gates, never as a feature input. `W_feature`, `b_feature`, `W_n` are the group-level weights shared by all participants (penalized by `feature_penalty`); the gates are penalized by `gate_penalty` (L1, accumulated in `model.gate_loss`).
 
 ### Known Inert Code
@@ -509,6 +511,7 @@ When designing `BaseModel` subclasses for SPICE, the architecture determines how
 - **Pruning compares raw coefficients with the threshold** (default 0.05), so module input and output scales decide what survives. Scale inputs into $[-1, 1]$; if a module's output is added in small units (e.g. an anchor of a few pixels in screen units), multiply it by a scale in the forward pass (bruckner2025's `ANCHOR_SCALE`), else all its terms are pruned
 - **A logit that runs into the state clip dominates the stage-2 trajectory loss** (stage 2 fits the RNN states by MSE): scale the module's input so the state stays bounded (bruckner2025's `PERSEVERATION_SCALE`)
 - **`n_experiments` adds one coefficient set per experiment slot.** When conditions are module inputs, pass `n_experiments=1` (`ESTIMATOR_KWARGS` of the SPICE module); otherwise unused slots inflate the parameter count and coefficients are fitted per condition
+- **NaN in Stage 1 after removing a module constant**: a bias-free module maps an exact-0 state to 0; `OUTPUT_NOISE` guards this in training (see [`EnsembleRNNModule` architecture](#basemodel-spiceresourcesmodelpy)). If it recurs, look for a stateless writer with closed gates feeding a bias-free stateful module before blaming the learning rate
 - **Parameter counts include constants**: report `count_parameters()`, not `count_sindy_coefficients()`, for AIC/BIC
 - **Continuous likelihoods are densities**: their NLL level depends on the units (≈3 per trial for positions or angles vs ≈0.4 cross-entropy), so compare only differences between models. The penalties compete with the loss's gradients, not its level, so the defaults still apply
 - **`sindy_refit=False`** skips Stage 2 entirely — coefficients returned are whatever Stage 1's joint training converged to, not a dedicated refit

@@ -277,6 +277,7 @@ def _run_batch_training(
     sindy_weight: float = 0.,
     sindy_alpha: float = 0.,
     gate_penalty: float = 0.,
+    dictionary_penalty: float = 0.,
     n_steps: int = None,
     loss_fn: callable = cross_entropy_loss,
     loss_fn_kwargs: dict = {},
@@ -340,6 +341,11 @@ def _run_batch_training(
             if gate_penalty > 0:
                 loss_step = loss_step + gate_penalty * model.gate_loss
                 loss_reported += gate_penalty * model.gate_loss.item()
+
+            if dictionary_penalty > 0:
+                dictionary_loss = dictionary_penalty * model.compute_dictionary_penalty()
+                loss_step = loss_step + dictionary_loss
+                loss_reported += dictionary_loss.item()
                 
             # backpropagation
             optimizer.zero_grad()
@@ -1380,6 +1386,7 @@ def _run_joint_training(
     sindy_weight: float = 0,
     sindy_alpha: float = 0,
     gate_penalty: float = 0,
+    dictionary_penalty: float = 0.,
     sindy_pruning_frequency: int = None,
     sindy_threshold_pruning: float = None,
     sindy_ensemble_pruning: float = None,
@@ -1484,6 +1491,7 @@ def _run_joint_training(
                         sindy_weight=sindy_weight_epoch,
                         sindy_alpha=sindy_alpha,
                         gate_penalty=gate_penalty,
+                        dictionary_penalty=dictionary_penalty,
                         loss_fn=loss_fn,
                         loss_fn_kwargs=loss_fn_kwargs,
                         mask_missing_targets=mask_missing_targets,
@@ -1726,6 +1734,7 @@ def fit_spice(
     sindy_weight: float = 0.,
     sindy_alpha: float = 0.,
     gate_penalty: float = 0.,
+    dictionary_penalty: float = 0.,
     sindy_pruning_frequency: int = 1,
     sindy_threshold_pruning: float = None,
     sindy_ensemble_pruning: float = None,
@@ -1782,6 +1791,7 @@ def fit_spice(
         sindy_weight: λ_sindy regularization strength
         sindy_alpha: Degree-weighted L1 penalty strength
         gate_penalty: L1 penalty on the individual-level gates sigmoid(U @ embedding) of the RNN modules (0 = disabled)
+        dictionary_penalty: Log penalty on the group-level feature weights of the RNN modules (0 = disabled)
         sindy_threshold_pruning: Minimum |coefficient| for a member to count as
             supporting a term in the ensemble ratio test. When
             sindy_ensemble_pruning is None, falls back to per-member hard
@@ -1913,6 +1923,7 @@ def fit_spice(
                     sindy_weight=sindy_weight,
                     sindy_alpha=sindy_alpha,
                     gate_penalty=gate_penalty,
+                    dictionary_penalty=dictionary_penalty,
                     sindy_threshold_pruning=sindy_threshold_pruning,
                     sindy_pruning_frequency=sindy_pruning_frequency,
                     sindy_ensemble_pruning=sindy_ensemble_pruning,
@@ -1952,6 +1963,7 @@ def fit_spice(
                 'optimizer': optimizer.state_dict(),
                 'sindy_coefficients_presence': model.sindy_coefficients_presence,
                 'sindy_coefficients_prior_mask': model.sindy_coefficients_prior_mask,
+                'module_gate': {name: rnn_module.use_module_gate for name, rnn_module in model.submodules_rnn.items()},
             }, stage1_path)
             if verbose:
                 print(f"\nStage 1 model saved to: {stage1_path}")        

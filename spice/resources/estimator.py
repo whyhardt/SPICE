@@ -54,6 +54,10 @@ class SpiceEstimator(BaseEstimator):
         l2_rnn: Optional[float] = 0,
         feature_penalty: Optional[float] = 1e-4,  # L2 weight decay on the RNN modules' group-level weights
         gate_penalty: Optional[float] = 1e-2,  # L1 on the RNN modules' individual-level gates
+        gate_norm: Optional[str] = 'l1',  # norm of the gate penalty: 'l1' or 'log' (concentrated gates)
+        dictionary_penalty: Optional[float] = 0.,  # log penalty on the shared feature weights (0 = L2 via feature_penalty)
+        dictionary_bias: Optional[bool] = False,  # the dictionary penalty covers the feature biases as well
+        module_gate: Optional[bool] = True,  # individual-level module gates (False: only the feature gates switch)
         dropout: Optional[float] = 0.1,
         loss_fn: Optional[callable] = cross_entropy_loss,
         loss_fn_kwargs: Optional[dict] = {'label_smoothing': 0.01},
@@ -112,6 +116,15 @@ class SpiceEstimator(BaseEstimator):
                 behaviorally equivalent ones (e.g. constant drives equal for all options).
             gate_penalty: L1 penalty on the individual-level gates sigmoid(U @ embedding) in Stage 1;
                 gates near 0 switch features (and with all of them the module) off per individual.
+            gate_norm: Norm of the gate penalty: 'l1' (indifferent to how an effect is split over gates) or
+                'log' (normalized log(1 + g/0.1): one open gate is cheaper than several half-open ones).
+            dictionary_penalty: Strength of a normalized log penalty on the group-level feature weights
+                (inputs and state -> features, the shared dictionary), which then leave feature_penalty's L2;
+                concentrates every feature on few inputs. 0 = disabled (L2 via feature_penalty).
+            dictionary_bias: With dictionary_penalty > 0, the feature biases get the log penalty as well (and leave
+                feature_penalty's L2): an offset is then carried by few features (and modules), not spread.
+            module_gate: Individual-level module gates. False fixes them to 1 and drops them from the gate penalty:
+                a module is then switched off by closing all its feature gates, at no extra cost per module.
             dropout: Dropout rate in GRU modules.
             loss_fn: Behavioral loss function (prediction, target) -> scalar.
             use_sindy: Enable SINDy integration.
@@ -164,6 +177,7 @@ class SpiceEstimator(BaseEstimator):
         self.sindy_weight = sindy_weight
         self.sindy_alpha = sindy_alpha
         self.gate_penalty = gate_penalty
+        self.dictionary_penalty = dictionary_penalty
         self.sindy_library_polynomial_degree = sindy_library_polynomial_degree
         self.sindy_pruning_frequency = sindy_pruning_frequency
         self.sindy_threshold_pruning = sindy_threshold_pruning
@@ -213,10 +227,14 @@ class SpiceEstimator(BaseEstimator):
 
         self.feature_penalty = feature_penalty
         self.set_use_sindy(use_sindy)
-        
+        self.model.set_regularization(gate_norm=gate_norm, module_gate=module_gate,
+                                      dictionary_bias=dictionary_bias and dictionary_penalty > 0)
+
         # group-level weights of the RNN modules (shared features and readout) get the additional feature_penalty;
-        # the individual-level gates (weight_context, embeddings) stay in rnn_params
-        group_level_names = ('weight_feature', 'bias_feature', 'weight_n', 'bias_n')
+        # the individual-level gates (weight_context, embeddings) stay in rnn_params; with a dictionary penalty
+        # the feature weights get the log penalty instead (spice_training) and stay in rnn_params as well
+        dictionary_names = (('weight_feature',) + (('bias_feature',) if dictionary_bias else ())) if dictionary_penalty > 0 else ()
+        group_level_names = tuple(name for name in ('weight_feature', 'bias_feature', 'weight_n', 'bias_n') if name not in dictionary_names)
         sindy_params = []
         rnn_params = []
         rnn_group_params = []
@@ -276,6 +294,7 @@ class SpiceEstimator(BaseEstimator):
             sindy_weight=self.sindy_weight,
             sindy_alpha=self.sindy_alpha,
             gate_penalty=self.gate_penalty,
+            dictionary_penalty=self.dictionary_penalty,
             sindy_pruning_frequency=self.sindy_pruning_frequency,
             sindy_threshold_pruning=self.sindy_threshold_pruning,
             sindy_ensemble_pruning=self.sindy_ensemble_pruning,
@@ -402,6 +421,9 @@ class SpiceEstimator(BaseEstimator):
             self.model.sindy_coefficients_prior_mask[module] &= saved_mask.to(self.model.sindy_coefficients_prior_mask[module].device)
 
         self.model.load_state_dict(loaded_parameters['model'])
+        # checkpoints saved before the module gate could be switched off carry none: module gates on
+        for name, use_module_gate in loaded_parameters.get('module_gate', {}).items():
+            self.model.submodules_rnn[name].use_module_gate = use_module_gate
         self.model.init_state(batch_size=self.model.n_participants)
 
         self.model = self.model.to(self.model.device)
@@ -421,6 +443,8 @@ class SpiceEstimator(BaseEstimator):
             'optimizer': self.rnn_optimizer.state_dict(),
             'sindy_coefficients_presence': self.model.sindy_coefficients_presence,
             'sindy_coefficients_prior_mask': self.model.sindy_coefficients_prior_mask,
+            # module gates switched off (set_regularization(module_gate=False)) are not in the state dict
+            'module_gate': {name: rnn_module.use_module_gate for name, rnn_module in self.model.submodules_rnn.items()},
             }
         torch.save(state_dict, path_rnn)
         

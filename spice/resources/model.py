@@ -13,6 +13,23 @@ from .spice_utils import SpiceConfig, SpiceSignals
 # shape-generic compiled graph per train/eval mode (~2 cache entries total).
 torch._dynamo.config.force_parameter_static_shapes = False
 
+# Penalty norms of Stage 1: 'l1' (linear: indifferent to how an effect is split over several gates/weights) or
+# 'log' (concave: one large value is cheaper than several small ones -> concentrated gates/weights)
+PENALTY_NORMS = ('l1', 'log')
+LOG_PENALTY_EPS = 0.1
+
+# Standard deviation of the noise on every RNN module's output state in training (not in evaluation, Stage 2 or the
+# saved model). A module without a constant (include_bias=False) maps an exactly-0 state to 0, e.g. after a stateless
+# module with closed gates wrote an exact 0; its slope at 0 then never shows in the forward pass and is left
+# unconstrained, and the gradient through long chains of such states can overflow (inf * 0 = NaN). The noise keeps
+# states off an exact 0 in training, so an unstable slope there shows in the predictions and the loss constrains it.
+OUTPUT_NOISE = 1e-3
+
+
+def log_penalty(x: torch.Tensor, eps: float = LOG_PENALTY_EPS) -> torch.Tensor:
+    """Concave sparsity penalty log(1 + |x|/eps), normalized to cost 1 at |x| = 1 (as L1 does)."""
+    return torch.log1p(x.abs() / eps) / np.log1p(1. / eps)
+
 
 class EnsembleLinear(nn.Module):
     """Linear layer with independent parameters per ensemble member.
@@ -124,6 +141,7 @@ class EnsembleRNNModule(nn.Module):
         self.dt = dt
         self.include_state = include_state
         self.include_bias = include_bias
+        self.use_module_gate = True  # False: the module gate is fixed to 1, only the feature gates switch (set_regularization)
 
         # Linear projection: (E, proj_size, input_size)
         self.weight_context = nn.Parameter(torch.empty(ensemble_size, proj_size, embedding_size))
@@ -162,8 +180,10 @@ class EnsembleRNNModule(nn.Module):
         h = state[-1].contiguous().reshape(E, B * I, 1) if self.include_state and state is not None else torch.zeros(E, B * I, 1, device=inputs.device)
 
         # context computation -> individual mechanism activation
-        context = self.dropout(self.compute_gates(embedding))
-        module_gate = self.compute_module_gate(embedding)      # (E, B*I, 1); no dropout: would switch the whole module off at random
+        # no dropout on the gates (the embedding and the group-level features keep theirs)
+        context = self.compute_gates(embedding)
+        # (E, B*I, 1); no dropout: would switch the whole module off at random
+        module_gate = self.compute_module_gate(embedding) if self.use_module_gate else torch.ones_like(embedding[..., :1])
         
         # GRU cell over within-trial timesteps
         outputs = []
@@ -191,6 +211,8 @@ class EnsembleRNNModule(nn.Module):
 
             # New hidden state: bounded + learnable rescaling
             h = h + self.dt * n
+            if self.training:
+                h = h + OUTPUT_NOISE * torch.randn_like(h)
             # h_bounded = torch.nn.functional.tanh(h + n)     # (E, B*I, 1) in [-1, 1]
             # h = h_bounded * self.weight_out_scale           # (E, B*I, 1) rescaled by (E, 1, 1)
             
@@ -348,6 +370,7 @@ class BaseModel(nn.Module):
         self._modules_gate_penalized = set()
         self.sindy_loss_fit = torch.tensor(0, requires_grad=True, device=device, dtype=torch.float32)
         self.state = None
+        self.gate_norm = 'l1'  # Stage 1 penalty norm on the individual-level gates (set_regularization)
         self.init_state()  # initial memory state
 
         # gradient checkpointing of the trials a model runs through run_trial (set by fit_spice for Stage 1)
@@ -591,6 +614,37 @@ class BaseModel(nn.Module):
         # embeddings a learned linear layer fuses them in call_module().
         if self.total_embedding_size > embedding_size:
             self.embedding_fusion = EnsembleEmbeddingFusion(self.ensemble_size, self.total_embedding_size, target_embedding_size)
+
+    def set_regularization(self, gate_norm: str = 'l1', dictionary_bias: bool = False, module_gate: bool = True):
+        """Stage 1 regularization of the individual-level gates and the shared dictionary, set after the modules exist.
+
+        Args:
+            gate_norm: penalty norm on the module and feature gates, 'l1' or 'log' (concentrated gates)
+            dictionary_bias: the dictionary penalty covers the feature biases as well (concentrated offsets)
+            module_gate: the individual-level module gate; False fixes it to 1 (closing all feature gates still
+                switches a module off) and drops it from the gate penalty
+        """
+        assert gate_norm in PENALTY_NORMS, f'gate_norm must be one of {PENALTY_NORMS}, not {gate_norm!r}'
+        self.gate_norm = gate_norm
+        self.dictionary_bias = dictionary_bias
+        for rnn_module in self.submodules_rnn.values():
+            rnn_module.use_module_gate = module_gate
+
+    def dictionary_parameters(self, rnn_module) -> List[torch.Tensor]:
+        """The shared dictionary of one module: its feature weights, and its feature biases with dictionary_bias
+        (a module without bias, include_bias=False, has none)."""
+        parameters = [rnn_module.weight_feature]
+        if getattr(self, 'dictionary_bias', False) and rnn_module.include_bias:
+            parameters.append(rnn_module.bias_feature)
+        return parameters
+
+    def compute_dictionary_penalty(self) -> torch.Tensor:
+        """Log penalty on the shared dictionary (feature weights: inputs and state -> features; with dictionary_bias
+        also the feature biases), mean over its parameters, averaged over modules; concentrates every feature on few
+        inputs (and, with the biases, offsets on few features)."""
+        penalties = [log_penalty(torch.cat([p.flatten() for p in self.dictionary_parameters(rnn_module)])).mean()
+                     for rnn_module in self.submodules_rnn.values()]
+        return torch.stack(penalties).mean()
 
     def setup_modules_from_config(self, dropout: float = None):
         if dropout is None:
@@ -890,13 +944,18 @@ class BaseModel(nn.Module):
         """
         W, E, B, I = inputs.shape[:4]
         if not self.use_sindy or self.ridge_mode:
-            # L1 on the individual-level gates (time-invariant -> once per forward pass and module);
-            # gates are non-negative, so their mean is the L1 norm
+            # penalty on the individual-level gates (time-invariant -> once per forward pass and module);
+            # gates are non-negative, so for 'l1' their mean is the L1 norm
             rnn_module = self.submodules_rnn[key_module]
             if self.training and rnn_module.embedding_size > 0 and key_module not in self._modules_gate_penalized:
                 gates = rnn_module.compute_gates(embedding[0, :, :, 0])  # (E, B, n_features)
-                module_gate = rnn_module.compute_module_gate(embedding[0, :, :, 0])  # (E, B, 1)
-                self.gate_loss = self.gate_loss + (gates.mean() + module_gate.mean()) / len(self.submodules_rnn)
+                if self.gate_norm == 'log':
+                    gates = log_penalty(gates)
+                gate_loss = gates.mean()
+                if rnn_module.use_module_gate:
+                    module_gate = rnn_module.compute_module_gate(embedding[0, :, :, 0])  # (E, B, 1)
+                    gate_loss = gate_loss + (log_penalty(module_gate) if self.gate_norm == 'log' else module_gate).mean()
+                self.gate_loss = self.gate_loss + gate_loss / len(self.submodules_rnn)
                 self._modules_gate_penalized.add(key_module)
 
             # Get RNN module prediction

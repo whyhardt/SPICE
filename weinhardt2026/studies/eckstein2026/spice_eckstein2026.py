@@ -42,6 +42,11 @@ class SpiceModel(BaseModel):
         )
         
         self.setup_module(key_module='value_wm_reward_chosen', include_state=False)
+        # no bias in the value and attention modules (no RNN feature bias, no SINDy constant; 2026-12-15): value_choice
+        # and bias_attention update all items, so a constant shifts all four equally; on the action-masked reward value
+        # a constant mimics a choice kernel next to the choice module. The working-memory modules keep their bias
+        for module in ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice', 'bias_attention'):
+            self.setup_module(key_module=module, include_bias=False)
 
         self.preprocess_coefficients()
 

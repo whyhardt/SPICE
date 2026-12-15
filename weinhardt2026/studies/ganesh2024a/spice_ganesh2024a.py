@@ -9,9 +9,9 @@ CONFIG = SpiceConfig(
         'perception_certainty': ['contr_diff[t]'],
         # 'value_wm_reward_chosen': ['reward[t]', 'certainty[t]'],
         # 'value_wm_reward_not_chosen': ['certainty[t]'],
-        'value_reward_chosen': ['reward[t]', 'certainty[t]'],
-        'value_reward_not_chosen': ['certainty[t]'],
-        'value_choice': ['choice[t]', 'certainty[t]', 'certainty_next[t+1]'],
+        'value_reward_chosen': ['reward[t]', 'uncertainty[t]'],
+        'value_reward_not_chosen': ['uncertainty[t]'],
+        'value_choice': ['choice[t]', 'uncertainty[t]', 'uncertainty_next[t+1]'],
         # 'value_choice_chosen': ['certainty[t]', 'certainty_next[t+1]'],
         # 'value_choice_not_chosen': ['certainty[t]', 'certainty_next[t+1]'],
     },
@@ -24,7 +24,7 @@ CONFIG = SpiceConfig(
 )
 
 
-# Binary indicator control signals (x^2 = x): reward is 0/1.
+# Binary indicator control signals (x^2 = x for 0/1): their squares are masked.
 BINARY_SIGNALS = {'reward[t]', 'choice[t]'}
 
 
@@ -48,7 +48,17 @@ def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
 
 
 class SpiceModel(BaseModel):
-    
+    """Perception certainty, reward values (chosen / not chosen) and a choice value in item space (low, high).
+
+    The value modules get the uncertainty 1 - certainty (certainty has median 0.999: as an input it acted as a second
+    bias); the item-to-action mixing at decision time uses the certainty. The value modules have no bias (no RNN
+    feature bias, no SINDy constant; 2026-12-15): constants of modules adding into one logit are only identified as a
+    sum, and a reward-agnostic shift of the chosen item is left to the choice module (choice[t]). The perception keeps
+    its bias.
+    """
+
+    unbiased_modules = ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice')
+
     def __init__(self, deterministic_perception=False, **kwargs):
         super().__init__(**kwargs)
         
@@ -60,7 +70,8 @@ class SpiceModel(BaseModel):
         
         # perception: signed contr_diff → sigmoid
         self.setup_module(key_module='perception_certainty', include_state=False)
-        # self.setup_module(key_module='value_wm_reward_chosen', include_state=False)
+        for module in self.unbiased_modules:
+            self.setup_module(key_module=module, include_bias=False)
 
         self.preprocess_coefficients()
         
@@ -144,7 +155,7 @@ class SpiceModel(BaseModel):
                 action_mask=action_contrast[trial],
                 inputs=(
                     reward_scalar[trial],
-                    certainty_current,
+                    1 - certainty_current,
                 ),
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embeddings,
@@ -154,7 +165,7 @@ class SpiceModel(BaseModel):
                 key_module='value_reward_not_chosen',
                 key_state='value_reward',
                 action_mask=1 - action_contrast[trial],
-                inputs=(certainty_current,),
+                inputs=(1 - certainty_current,),
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embeddings,
             )
@@ -173,8 +184,8 @@ class SpiceModel(BaseModel):
                 key_state='value_choice',
                 inputs=(
                     action_contrast[trial],
-                    certainty_current,
-                    certainty_next,
+                    1 - certainty_current,
+                    1 - certainty_next,
                 ),
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embeddings,

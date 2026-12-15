@@ -59,13 +59,14 @@ LEVELS = {
     },
     'ganesh2024a': {
         'perception_certainty': dict(input='contr_diff[t]', range=(0., .45), xlabel='|Δ| = |contrast difference|'),
-        'value_reward_chosen': [({'reward[t]': 1, 'certainty[t]': 1}, 'reward, certain (κ = 1)'),
-                                ({'reward[t]': 1, 'certainty[t]': .5}, 'reward, uncertain (κ = .5)'),
-                                ({'reward[t]': 0, 'certainty[t]': 1}, 'no reward, certain (κ = 1)')],
-        'value_reward_not_chosen': [({'certainty[t]': 1}, 'certain (κ = 1)'), ({'certainty[t]': .5}, 'uncertain (κ = .5)')],
-        'value_choice': [({'choice[t]': 1, 'certainty[t]': 1, 'certainty_next[t+1]': 1}, 'chosen, certain'),
-                         ({'choice[t]': 1, 'certainty[t]': .5, 'certainty_next[t+1]': .5}, 'chosen, uncertain (κ = .5)'),
-                         ({'choice[t]': 0, 'certainty[t]': 1, 'certainty_next[t+1]': 1}, 'not chosen, certain')],
+        # the value modules get the uncertainty u = 1 - κ
+        'value_reward_chosen': [({'reward[t]': 1, 'uncertainty[t]': 0}, 'reward, certain (κ = 1)'),
+                                ({'reward[t]': 1, 'uncertainty[t]': .5}, 'reward, uncertain (κ = .5)'),
+                                ({'reward[t]': 0, 'uncertainty[t]': 0}, 'no reward, certain (κ = 1)')],
+        'value_reward_not_chosen': [({'uncertainty[t]': 0}, 'certain (κ = 1)'), ({'uncertainty[t]': .5}, 'uncertain (κ = .5)')],
+        'value_choice': [({'choice[t]': 1, 'uncertainty[t]': 0, 'uncertainty_next[t+1]': 0}, 'chosen, certain'),
+                         ({'choice[t]': 1, 'uncertainty[t]': .5, 'uncertainty_next[t+1]': .5}, 'chosen, uncertain (κ = .5)'),
+                         ({'choice[t]': 0, 'uncertainty[t]': 0, 'uncertainty_next[t+1]': 0}, 'not chosen, certain')],
     },
     'bruckner2025': {
         # δ = |PE| / 0.5 (clipped to 1), c caught, helicopter hidden (v = 0)

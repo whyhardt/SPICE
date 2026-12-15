@@ -62,7 +62,12 @@ class SpiceModel(BaseModel):
         )
                 
         self.setup_module(key_module='value_wm_reward_chosen', include_state=False)
-                
+
+        # no bias in the value modules (no RNN feature bias, no SINDy constant; 2026-12-15): on action-masked states
+        # their constants mimic a choice kernel next to the choice module; the working-memory modules keep their bias
+        for module in ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice'):
+            self.setup_module(key_module=module, include_bias=False)
+
         self.preprocess_coefficients()
 
     def preprocess_coefficients(self):
