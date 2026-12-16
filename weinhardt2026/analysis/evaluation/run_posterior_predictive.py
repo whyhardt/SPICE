@@ -57,6 +57,7 @@ import hashlib
 import io
 import json
 import sys
+import zipfile
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable
@@ -918,6 +919,21 @@ def _checkpoint_stamps(study: str) -> dict[tuple[str, int], str]:
 
 
 NAN_CODE = -128   # int8 code of NaN in the saved simulations
+# a saved file that cannot be read (e.g. left empty by a job killed while writing): treated as missing
+UNREADABLE = (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile)
+
+
+def _write_atomic(path: str, write: Callable[[str], None]):
+    """write(temporary path), then rename to `path`: a killed job leaves no partial file under the final name.
+    The temporary name keeps the extension (savez and to_csv choose the format by it)."""
+    directory, name = os.path.split(path)
+    temporary = os.path.join(directory, f'.tmp{os.getpid()}_{name}')
+    try:
+        write(temporary)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 def _encode(values: np.ndarray) -> np.ndarray:
@@ -945,18 +961,22 @@ def _save_simulation(path: str, dataset: SpiceDataset, runs: list[SpiceDataset],
     arrays = {f'xs_{column}': _encode(np.stack([xs[..., column] for xs in runs_xs])) for column in changed}
     arrays['ys'] = _encode(np.stack([run.ys.cpu().numpy() for run in runs]))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    np.savez_compressed(path, columns=np.array(changed, dtype=int), stamp=np.array(stamp), **arrays)
+    _write_atomic(path, lambda temporary: np.savez_compressed(temporary, columns=np.array(changed, dtype=int),
+                                                               stamp=np.array(stamp), **arrays))
 
 
 def _load_simulation(path: str, dataset: SpiceDataset, stamp: str | None) -> list[SpiceDataset] | None:
     """The saved runs as datasets; None if missing or simulated with another checkpoint (`stamp` None: any)."""
     if not os.path.isfile(path):
         return None
-    with np.load(path) as saved:
-        if stamp is not None and str(saved['stamp']) != stamp:
-            return None
-        columns = {int(column): _decode(saved[f'xs_{column}']) for column in saved['columns']}
-        ys = _decode(saved['ys'])
+    try:
+        with np.load(path) as saved:
+            if stamp is not None and str(saved['stamp']) != stamp:
+                return None
+            columns = {int(column): _decode(saved[f'xs_{column}']) for column in saved['columns']}
+            ys = _decode(saved['ys'])
+    except UNREADABLE:
+        return None
     runs = []
     for run in range(len(ys)):
         xs = dataset.xs.clone()
@@ -998,10 +1018,13 @@ def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: di
         if recount or resimulate or not os.path.isfile(path) or not os.path.isfile(simulation) \
                 or os.path.getmtime(path) < os.path.getmtime(simulation):
             return None
-        with np.load(simulation) as saved:
-            if not keep_simulations and str(saved['stamp']) != stamps[name, instance]:
-                return None
-        df = pd.read_csv(path)
+        try:
+            with np.load(simulation) as saved:
+                if not keep_simulations and str(saved['stamp']) != stamps[name, instance]:
+                    return None
+            df = pd.read_csv(path)
+        except UNREADABLE:
+            return None
         return df if set(columns) <= set(df.columns) else None
 
     def simulate(name: str, instance: int) -> list[SpiceDataset]:
@@ -1028,7 +1051,7 @@ def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: di
             df = pd.concat([_participant_counts(spec.counts(run, bins), participants).assign(run=index)
                             for index, run in enumerate(runs)], ignore_index=True)
             df = df.assign(model=name, instance=instance, seed=seeds[name, instance])
-            df.to_csv(_cache_path(cache_dir, name, instance), index=False)
+            _write_atomic(_cache_path(cache_dir, name, instance), lambda temporary: df.to_csv(temporary, index=False))
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
 
