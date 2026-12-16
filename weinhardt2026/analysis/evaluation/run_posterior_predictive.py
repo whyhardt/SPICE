@@ -968,7 +968,8 @@ def _load_simulation(path: str, dataset: SpiceDataset, stamp: str | None) -> lis
 
 
 def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: dict, panels: list[Panel], n_runs: int,
-                    recount: bool, resimulate: bool, keep_simulations: bool = False) -> pd.DataFrame:
+                    recount: bool, resimulate: bool, keep_simulations: bool = False,
+                    only_seeds: list[int] | None = None) -> pd.DataFrame:
     """Per (model, instance, seed, run, participant) counts of every statistic, Real included (instance 0, run 0).
 
     Two layers per (model, instance):
@@ -978,6 +979,8 @@ def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: di
         cache_runs<N>_bins<hash>/   the counts of these runs for these bins; re-used if newer than the simulation and
                                     holding every statistic of `panels`, counted again with `recount` (needed for a
                                     changed definition under the same statistic name).
+    `only_seeds`: only the instances whose checkpoint seed is listed (one cluster job per seed; scored afterwards by a
+    run without it, which re-uses both layers).
     """
     study_module = load_study_module(study)
     participants = dataset.xs[:, :, 0, -1].nan_to_num(-1).max(dim=1).values.long().numpy()
@@ -1014,6 +1017,8 @@ def simulate_counts(study: str, spec: StudySpec, dataset: SpiceDataset, bins: di
 
     frames = [_participant_counts(spec.counts(dataset, bins), participants).assign(model='Real', instance=0, seed=0, run=0)]
     for name, instance in sorted(stamps, key=lambda key: (SIMULATED_MODELS.index(key[0]), key[1])):
+        if only_seeds is not None and seeds[name, instance] not in only_seeds:
+            continue
         df = cached_counts(name, instance)
         if df is None:
             runs = None if resimulate else _load_simulation(_simulation_path(study, n_runs, name, instance), dataset,
@@ -1273,8 +1278,18 @@ def plot_discrete(df: pd.DataFrame, panels: list[Panel], scores: pd.DataFrame, s
 # -------------------------------------------------------------------------------------------
 
 def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recount: bool = False,
-                             resimulate: bool = False, keep_simulations: bool = False) -> pd.DataFrame:
-    """Simulate (or load the cache), score and plot one study; returns the scores per (model, panel, statistic)."""
+                             resimulate: bool = False, keep_simulations: bool = False,
+                             only_seeds: list[int] | None = None) -> pd.DataFrame | None:
+    """Simulate (or load the cache), score and plot one study; returns the scores per (model, panel, statistic).
+    With `only_seeds`: simulate and count only the instances of these checkpoint seeds, no scores or figure (None)."""
+    if only_seeds is not None:
+        spec, dataset = STUDY_SPECS[study], load_study_module(study).load_dataset()
+        bins = spec.bins(dataset)
+        simulate_counts(study, spec, dataset, bins, spec.panels(bins), n_runs, recount, resimulate, keep_simulations,
+                        only_seeds)
+        print(f'{study}: seeds {only_seeds} simulated; score with a run without --seeds')
+        return None
+
     output_dir = results_path(study, 'posterior_predictive')
     os.makedirs(output_dir, exist_ok=True)
 
@@ -1325,8 +1340,11 @@ if __name__ == '__main__':
     parser.add_argument('--resimulate', action='store_true', help='simulate again even if the checkpoints are unchanged')
     parser.add_argument('--keep_simulations', action='store_true',
                         help='re-use the saved simulations even if a checkpoint is newer (refit after a small change)')
+    parser.add_argument('--seeds', type=int, nargs='+', default=None,
+                        help='only simulate the instances of these checkpoint seeds (no scores or figure; one job '
+                             'per seed, then score with a run without --seeds)')
     args = parser.parse_args()
 
     for study in (STUDIES if args.studies == ['all'] else args.studies):
         run_posterior_predictive(study, n_runs=args.n_runs, recount=args.recount, resimulate=args.resimulate,
-                                 keep_simulations=args.keep_simulations)
+                                 keep_simulations=args.keep_simulations, only_seeds=args.seeds)
