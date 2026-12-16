@@ -375,6 +375,9 @@ if __name__ == '__main__':
         scores = scores[scores['study'].isin(args.studies)]
     else:
         scores = pd.concat([score_study(study, args.data_dir, args.runs_dir) for study in args.studies], ignore_index=True)
+        if path_scores.exists():   # keep the scores of the other studies
+            existing = pd.read_csv(path_scores)
+            scores = pd.concat([existing[~existing['study'].isin(args.studies)], scores], ignore_index=True)
         scores.to_csv(path_scores, index=False)
 
     matrix = confusion_matrix(scores)
