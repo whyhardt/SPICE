@@ -7,6 +7,12 @@ from spice import SpiceConfig, BaseModel
 # carries a value; the repeat item stays at 0 as the anchor. Since only the logit difference
 # switch - repeat is identifiable under a softmax, the switch value alone describes the dynamics of
 # switching (as EVC(switch) - EVC(repeat) in the benchmark).
+#
+# The switch logit is the sum of the three states and a switch bias (SpiceConfig.constants, from the participant
+# embedding; 2026-12-15). The stateless reward and fatigue modules have no constant (no RNN feature bias, no SINDy
+# constant): their constants are pure offsets of the switch logit, so only their sum is identified, and the switch
+# bias replaces them. The stateful task_switch module keeps its constant: added every trial, it accumulates in the
+# state and is no offset.
 
 
 BINARY_SIGNALS = {'switch'}
@@ -27,6 +33,7 @@ CONFIG = SpiceConfig(
         'value_fatigue': 0,
     },
     additional_inputs=('difference', 'current', 'other'),
+    constants={'switch_bias': None},
 )
 
 
@@ -39,9 +46,9 @@ class SpiceModel(BaseModel):
 
         self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants, embedding_size=self.embedding_size, dropout=self.dropout)
 
-        self.setup_module(key_module='reward_switch', input_size=1, dropout=self.dropout, include_state=False)
+        self.setup_module(key_module='reward_switch', input_size=1, dropout=self.dropout, include_state=False, include_bias=False)
         self.setup_module(key_module='task_switch', input_size=1, dropout=self.dropout)
-        self.setup_module(key_module='fatigue_switch', input_size=1, dropout=self.dropout, include_state=False)
+        self.setup_module(key_module='fatigue_switch', input_size=1, dropout=self.dropout, include_state=False, include_bias=False)
 
         self.preprocess_coefficients()
 
@@ -81,6 +88,9 @@ class SpiceModel(BaseModel):
 
         participant_embedding = self.participant_embedding(spice_signals.participant_ids)
 
+        # [1, E, B, 1] -> on the switch logit only; repeat stays at logit 0
+        switch_bias = self.call_module(key_module='switch_bias', participant_embedding=participant_embedding)[0] * switch_mask
+
         for trial in spice_signals.trials:
 
             # reward difference of switching vs. repeating
@@ -114,7 +124,8 @@ class SpiceModel(BaseModel):
             )
 
             spice_signals.logits[trial] = (
-                self.state['value_reward']
+                switch_bias
+                + self.state['value_reward']
                 + self.state['value_control']
                 + self.state['value_fatigue']
                 )

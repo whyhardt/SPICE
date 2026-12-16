@@ -121,8 +121,9 @@ The test blocks are set in `slurm_jobs/grid_search.sh` (`TEST_BLOCKS`) and in ea
 
 **Module constants** (2026-12-15; rules and evidence: [results/module_biases/README.md](../weinhardt2026/results/module_biases/README.md)). A module's constant (RNN feature bias + SINDy `'1'`) is dropped with `setup_module(..., include_bias=False)` in the study's spice file:
 - **No constant on the value modules** (`value_reward_chosen`, `value_reward_not_chosen`, `value_choice`) of `dezfouli2019`, `eckstein2026`, `ganesh2024a` and `bustamante2023`, and on eckstein2026's `bias_attention`. Their constants are only identified together with the choice module's.
-- **Constants kept:** the working-memory modules of dezfouli2019 and eckstein2026 (in dezfouli2019, removing the WM-unchosen constant cost 0.05 held-out likelihood), `perception_certainty`, `leave_threshold`, and every module of `braun2018`, `bruckner2025`, `foucault2026` and `weber2024` (base rates, or part of discovered mechanisms in braun2018).
+- **Constants kept:** the working-memory modules of dezfouli2019 and eckstein2026 (in dezfouli2019, removing the WM-unchosen constant cost 0.05 held-out likelihood), `perception_certainty`, `leave_threshold`, and braun2018's `task_switch`, and every module of `bruckner2025`, `foucault2026` and `weber2024` (base rates).
 - **`kolff2025`:** no module constants, one shared `groom_bias` instead.
+- **`braun2018`:** the stateless `reward_switch` and `fatigue_switch` have no constant; one shared `switch_bias` replaces them. The stateful `task_switch` keeps its constant.
 
 ---
 

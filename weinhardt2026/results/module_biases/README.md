@@ -17,8 +17,10 @@ backend is unchanged by this decision.
 3. **Several constants that only add into one logit become one shared constant**: kolff2025's four module
    constants become one `groom_bias` (`SpiceConfig.constants`).
 
-braun2018 is outside rule 3 on purpose: its three constants add into one logit, but each appears in a significant
-discovered mechanism (below), so they stay.
+braun2018 follows rule 3 for its two stateless modules (`reward_switch`, `fatigue_switch`): their constants become
+one shared `switch_bias`. The stateful `task_switch` keeps its constant: added every trial, it accumulates in the state
+and is no offset. (Decided 2026-12-15 after first keeping the final model because the constants appear in
+significant mechanisms, below; only their sum is identified, so which module carried them was partly arbitrary.)
 
 ## Decisions
 
@@ -29,9 +31,10 @@ discovered mechanism (below), so they stay.
 | ganesh2024a | `value_reward_chosen`, `value_reward_not_chosen`, `value_choice` | `perception_certainty` |
 | bustamante2023 | `value_reward_chosen`, `value_reward_not_chosen`, `value_choice` | `leave_threshold` |
 | kolff2025 | all four modules | one shared `groom_bias` constant on the groom logit |
-| braun2018, bruckner2025, foucault2026, weber2024 | — (unchanged) | all |
+| braun2018 | `reward_switch`, `fatigue_switch` | `task_switch`, plus one shared `switch_bias` on the switch logit |
+| bruckner2025, foucault2026, weber2024 | — (unchanged) | all |
 
-The SPICE checkpoints of dezfouli2019, ganesh2024a, bustamante2023 and kolff2025 from before this change are in
+The SPICE checkpoints of dezfouli2019, ganesh2024a, bustamante2023, kolff2025 and braun2018 from before this change are in
 `studies/<study>/params/archive_2026-12-15_module_biases/`. Their rows in `model_evaluation` and the other result
 folders are stale until the 10-seed refits are in. eckstein2026's old checkpoints are still in `params/`.
 
@@ -58,7 +61,7 @@ other module constant is removed.
 | | only `negotiation_given` kept | 0.572 | 1.092 | 15.0 |
 | | only `grooming_given` kept | 0.573 | 1.094 | 16.0 |
 | | one shared `groom_bias` (**adopted**) | 0.571 | 1.093 | 12.0 |
-| braun2018 | final (**kept**) | 0.650 [0.648, 0.650] | 0.894 [0.892, 0.896] | 7.8 |
+| braun2018 | final (constants in all three modules) | 0.650 [0.648, 0.650] | 0.894 [0.892, 0.896] | 7.8 |
 | | all unbiased | 0.637 | 0.924 | 6.0 |
 | | `fatigue_switch` constant dropped | 0.650 | 0.896 | 7.4 |
 | | `task_switch` constant dropped | 0.645 | 0.902 | 7.9 |
@@ -124,10 +127,21 @@ at the same time: dropping gate outputs works against the gate sparsity penalty.
 from 2026-12-15. The archived checkpoints were trained without the noise and with gate dropout. The noise was not
 tested against the noise-free setup on the standard model.
 
-## Not adopted: log gate penalty
+## Not adopted (for now): log gate penalty
 
 A log penalty on the gates (`--gate_norm log --dictionary_penalty 0.01 --dictionary_bias`, without gate dropout)
-was tested at seed 0. It gave the same held-out fit and the same number of terms as L1: foucault2026 change point
-−2.667 (14.6 → 15.0 terms), random walk −3.436 (14.0 → 14.4), bruckner2025 −3.157 (16.5 → 16.3). Only on
-dezfouli2019 did it close more modules, with 0.3 fewer terms and no gain in fit. All studies stay on the default
-L1 gate penalty. The log options remain in the backend (off by default).
+was tested at seed 0. All studies stay on the default L1 gate penalty for the 2026-12-15 refits; the log options
+remain in the backend (off by default).
+- **Continuous studies: no effect.** Same held-out fit and term count as L1: foucault2026 change point −2.667
+  (14.6 → 15.0 terms), random walk −3.436 (14.0 → 14.4), bruckner2025 −3.157 (16.5 → 16.3).
+- **Discrete studies: fewer parameters at equal fit.** With unbiased value modules:
+  - dezfouli2019: held-out 0.7465 vs 0.7475, 8.1 vs 8.4 parameters, BIC equal;
+  - ganesh2024a: 0.6616 vs 0.6611, 11.6 vs 13.5 parameters, BIC 0.982 vs 1.025.
+- **Gate dropout explains only a small part.** ganesh2024a, seed 0, L1 without gate dropout (the new default, with
+  output noise): held-out 0.658, 13.0 parameters, BIC 27,200 in total (L1 with gate dropout 27,762; log ≈ 26,600).
+  About a quarter of the gap to the log run closes; the log penalty's own share is about 1.4 parameters per
+  participant. dezfouli2019 not checked.
+- **Recovery (synthetic, 128 participants, precoded choice model without constants, seed 0).** Log: precision 0.69,
+  recall 0.98; L1: 0.68, 0.97 (`results/parameter_recovery/exploratory_unbiased[_loggates_dictionary_bias]_128p_0_0_rs0/`).
+  Without constants the log penalty no longer misses perseveration next to reward learning (Reward + Choice recall 1.00);
+  with constants it did (0.61). The recovery gain came from removing the constants, not from the log penalty.

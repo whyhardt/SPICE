@@ -237,9 +237,9 @@ The model uses 3 submodules operating on 3 memory states. Only the switch item (
 - $b/B$: block number normalized by the total number of blocks ($B = 12$).
 
 **Logit computation:**
-$$\text{logits}_t = V^{\text{reward}}_t + V^{\text{control}}_t + V^{\text{fatigue}}_t, \qquad \text{logit}_t(\text{repeat}) = 0$$
+$$\text{logits}_t = b_{\text{switch}} + V^{\text{reward}}_t + V^{\text{control}}_t + V^{\text{fatigue}}_t, \qquad \text{logit}_t(\text{repeat}) = 0$$
 
-The reward and fatigue modules are stateless and map their control signals to values instantaneously. Only `value_control` evolves across trials. The constant terms of the three modules add up in the same logit, so only their sum is identifiable.
+The reward and fatigue modules are stateless and map their control signals to values instantaneously. Only `value_control` evolves across trials. The constants of the two stateless modules would be pure offsets of the switch logit, identified only as a sum, so they have none. One shared per-participant constant $b_{\text{switch}}$ (`SpiceConfig.constants`, counted as one parameter) replaces them. The stateful `task_switch` keeps its constant: added on every trial, it accumulates in `value_control` and is no offset.
 
 **SINDy library degree:** 2.
 
