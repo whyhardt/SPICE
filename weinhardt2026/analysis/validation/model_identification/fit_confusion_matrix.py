@@ -1,4 +1,4 @@
-"""Fit one model (SPICE or the benchmark) with one seed to one simulated dataset of generate_datasets.py.
+"""Fit one model (SPICE, the benchmark or the GRU) with one seed to one simulated dataset of generate_datasets.py.
 
 The simulated CSVs are in the study's format, so every fit runs exactly as on the real data, with the
 configuration stored for the dataset in <data_dir>/generators.csv (split, final hyperparameters):
@@ -9,6 +9,7 @@ configuration stored for the dataset in <data_dir>/generators.csv (split, final 
                         training fold (identical for every seed, so one seed suffices); bruckner2025,
                         foucault2026_<environment>: maximum likelihood as by the authors (the setup's
                         fit_benchmark; the seed draws the random starts)
+    --fitter gru        benchmark_grid_search.fit_one with the grid point of the study's final GRUs
 
 SPICE is fit on the cluster (slurm_jobs/confusion_matrix.sh); the benchmarks are fast enough to fit
 locally, all of them with fit_benchmarks.py.
@@ -39,7 +40,7 @@ from weinhardt2026.analysis.validation.model_identification.generate_datasets im
 
 
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/validation/model_identification/runs'
-FITTERS = ('spice', 'benchmark')
+FITTERS = ('spice', 'benchmark', 'gru')
 SPICE_ARGUMENTS = ('pruning_threshold', 'sindy_weight', 'sindy_alpha', 'pruning_test', 'gate_penalty', 'feature_penalty')
 
 
@@ -100,6 +101,23 @@ def fit_benchmark(config: pd.Series, model: Path, seed: int) -> dict:
     return metrics
 
 
+def fit_gru(config: pd.Series, model: Path, seed: int) -> dict:
+    """benchmark_grid_search.fit_one of a GRU at the grid point of the study's final GRUs, on the simulated CSV."""
+    from weinhardt2026.analysis.grid_search.benchmark_grid_search import STUDIES as SETUPS, fit_one
+    setup = SETUPS[config['study']](path_data=str(ROOT / config['data']))
+    args = argparse.Namespace(
+        kind='gru', lr=float(config['gru_lr']), scheduler=int(config['gru_scheduler']), epochs=int(config['gru_epochs']),
+        init_std=None, embedding_size=int(config['gru_embedding_size']), hidden_size=int(config['gru_hidden_size']),
+        dropout=float(config['gru_dropout']),
+    )
+    fitted, metrics = fit_one(setup, args, seed)
+    torch.save(fitted.cpu().state_dict(), model)
+    return metrics
+
+
+FIT_FUNCTIONS = {'spice': fit_spice, 'benchmark': fit_benchmark, 'gru': fit_gru}
+
+
 def fit_run(study: str, generator: str, fitter: str, seed: int,
             data_dir: str = DEFAULT_DATA_DIR, out_dir: str = DEFAULT_OUT_DIR) -> None:
     """Fit `fitter` with `seed` to the dataset simulated by `generator`; skipped if its json exists."""
@@ -113,8 +131,7 @@ def fit_run(study: str, generator: str, fitter: str, seed: int,
         return
 
     print(f'[{study}] fitting {name}')
-    fit = fit_spice if fitter == 'spice' else fit_benchmark
-    metrics = fit(config, out_dir / f'{name}.pkl', seed)
+    metrics = FIT_FUNCTIONS[fitter](config, out_dir / f'{name}.pkl', seed)
 
     hyperparameters = {key: value for key, value in config.items() if key.startswith(f'{fitter}_') and pd.notna(value)}
     result = dict(

@@ -1,6 +1,6 @@
-"""Simulated datasets for the model confusion matrix (SPICE vs. benchmark).
+"""Simulated datasets for the model confusion matrix (SPICE, benchmark, GRU).
 
-Per study and generator (SPICE, benchmark), one dataset is simulated from the generator's median seed:
+Per study and generator (SPICE, benchmark, GRU), one dataset is simulated from the generator's median seed:
 all final seeds (weinhardt2026/utils/final_models.py) are ranked by their training log-likelihood per
 trial and the (lower) median one is taken, as run_benchmark_grid_search.py picks its median run.
 For SPICE, the seeds are scored by their best ensemble member (highest training likelihood), and the
@@ -53,17 +53,22 @@ from spice import SpiceDataset, csv_to_dataset
 
 STUDIES = ('dezfouli2019', 'ganesh2024a', 'eckstein2026', 'bustamante2023', 'braun2018', 'bruckner2025',
            'foucault2026_changepoint', 'foucault2026_randomwalk', 'kolff2025')
-GENERATORS = ('spice', 'benchmark')
+GENERATORS = ('spice', 'benchmark', 'gru')
 DEFAULT_OUT_DIR = 'weinhardt2026/analysis/validation/model_identification/data'
 BENCHMARK_RUNS_DIR = ROOT / 'weinhardt2026' / 'analysis' / 'grid_search' / 'runs'
 ROW = '_row'   # raw row index, carried through csv_to_dataset as an extra additional input
 CLOSED_FORM = 'closed-form fit'   # checkpoint of kolff2025's benchmark
 
 # run.py arguments slurm_jobs/grid_search.sh adds per study, besides the grid
-SPICE_EXTRA_ARGUMENTS = {'kolff2025': '--polynomial_degree 1 --n_participants 1'}
+SPICE_EXTRA_ARGUMENTS = {'kolff2025': '--polynomial_degree 1 --n_participants 1 --embedding 8'}
+# final fits with the dictionary penalty on the feature biases too (run.py --dictionary_bias; not in the model name):
+# all log-penalty fits except dezfouli2019's (fit before grid_search.sh could pass it)
+DICTIONARY_BIAS_STUDIES = ('ganesh2024a', 'bustamante2023', 'braun2018', 'kolff2025', 'bruckner2025',
+                           'foucault2026_changepoint', 'foucault2026_randomwalk')
 
 SPICE_TAGS = re.compile(r'_th(?P<pruning_threshold>[^_]+)_sw(?P<sindy_weight>[^_]+)_al(?P<sindy_alpha>[^_]+)'
-                        r'_er(?P<pruning_test>[^_]+)_gp(?P<gate_penalty>[^_]+)_fp(?P<feature_penalty>[^_]+)_rs\d+\.pkl$')
+                        r'_er(?P<pruning_test>[^_]+)_gp(?P<gate_penalty>[^_]+)_fp(?P<feature_penalty>[^_]+)'
+                        r'(?:_gn(?P<gate_norm>[a-z0-9]+))?(?:_dp(?P<dictionary_penalty>[^_]+))?_rs\d+\.pkl$')
 BENCHMARK_TAGS = re.compile(r'_lr(?P<lr>[^_]+)_sc(?P<scheduler>[01])_rs\d+\.pkl$')
 
 
@@ -419,8 +424,26 @@ def fit_config(study: str) -> dict:
                   test_blocks=','.join(str(block) for block in test_blocks))
 
     path_spice = final_checkpoints(study, 'spice')[0]
-    config.update({f'spice_{name}': float(value) for name, value in SPICE_TAGS.search(os.path.basename(path_spice)).groupdict().items()})
-    config['spice_extra_arguments'] = SPICE_EXTRA_ARGUMENTS.get(study, '')
+    tags = SPICE_TAGS.search(os.path.basename(path_spice)).groupdict()
+    gate_norm, dictionary_penalty = tags.pop('gate_norm'), tags.pop('dictionary_penalty')
+    config.update({f'spice_{name}': float(value) for name, value in tags.items()})
+    extra = SPICE_EXTRA_ARGUMENTS.get(study, '').split()
+    if gate_norm is not None:
+        extra += ['--gate_norm', gate_norm]
+    if dictionary_penalty is not None:
+        extra += ['--dictionary_penalty', dictionary_penalty] + (['--dictionary_bias'] if study in DICTIONARY_BIAS_STUDIES else [])
+    config['spice_extra_arguments'] = ' '.join(extra)
+
+    # GRU: the grid point of its final checkpoints (and the epochs of its grid search run)
+    from weinhardt2026.analysis.grid_search.benchmark_grid_search import GRID_POINT
+    path_gru = final_checkpoints(study, 'gru')[0]
+    point = GRID_POINT.search(os.path.basename(path_gru))
+    config.update(gru_lr=float(point['lr']), gru_scheduler=int(point['scheduler']), gru_epochs=1000,
+                  gru_embedding_size=int(point['embedding_size']), gru_hidden_size=int(point['hidden_size']),
+                  gru_dropout=float(point['dropout']))
+    run = BENCHMARK_RUNS_DIR / study / Path(path_gru).with_suffix('.json').name
+    if run.exists():
+        config['gru_epochs'] = int(json.loads(run.read_text())['epochs'])
 
     if study == 'kolff2025':   # closed-form benchmark: no training hyperparameters
         return config
@@ -474,7 +497,7 @@ def generate_study(study: str, out_dir: str, simulation_seed: int) -> None:
         generators.append(dict(
             study=study, generator=generator, data=os.path.relpath(path.resolve(), ROOT),
             checkpoint=selected['checkpoint'], seed=None if pd.isna(selected['seed']) else int(selected['seed']),
-            member=None if generator == 'benchmark' else int(selected['member']),
+            member=int(selected['member']) if generator == 'spice' else None,
             loglik_train=float(selected['loglik_train']),
             simulation_seed=simulation_seed, **config,
         ))
@@ -487,7 +510,7 @@ def generate_study(study: str, out_dir: str, simulation_seed: int) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description='Simulate one dataset per study from the median seed of SPICE and the benchmark.')
+    parser = argparse.ArgumentParser(description='Simulate one dataset per study from the median seed of SPICE, the benchmark and the GRU.')
     parser.add_argument('--studies', nargs='+', default=list(STUDIES), choices=STUDIES)
     parser.add_argument('--simulation_seed', type=int, default=0, help='seed of the sampled actions, outcomes and response noise')
     parser.add_argument('--out_dir', default=DEFAULT_OUT_DIR)

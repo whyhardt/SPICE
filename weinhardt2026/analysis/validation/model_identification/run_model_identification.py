@@ -1,4 +1,4 @@
-"""Model confusion matrix of SPICE and the benchmark, from the fits of fit_confusion_matrix.py.
+"""Model confusion matrix of SPICE, the benchmark and the GRU, from the fits of fit_confusion_matrix.py.
 
 Every fitted model is scored on the simulated dataset it was fit to, by three criteria:
     loglik  held-out log-likelihood per trial on the test blocks, per participant (discrete: of the chosen
@@ -10,20 +10,21 @@ models, their parameters are shared by all apes. For SPICE, each seed is represe
 with the highest SPICE-EQ training likelihood on that dataset (AIC/BIC: that member's active coefficients);
 SPICE-EQ is compared with the benchmark, and SPICE-RNN (held-out likelihood only) in the same way alongside.
 
-Per study, generator, criterion and unit (participant; kolff2025's AIC/BIC: the pooled data), the model with the better score (mean over
-the fitting seeds) wins. The confusion matrix is P(fitted model wins | generator), the inversion matrix
-P(generator | fitted model wins) (equal priors: both generators simulate the same participants). The seed
-spread pairs the k-th SPICE seed with the k-th benchmark seed (kolff2025's single closed-form benchmark with
-every SPICE seed).
+Per study, generator, criterion and unit (participant; kolff2025's AIC/BIC: the pooled data), the competing fitted
+model with the best score (mean over its seeds) wins: by held-out likelihood SPICE-EQ, the benchmark and the GRU (and
+again with SPICE-RNN in place of SPICE-EQ), by AIC/BIC SPICE-EQ and the benchmark (COMPARISONS). The confusion matrix
+is P(fitted model wins | simulating model), the inversion matrix P(simulating model | fitted model wins) (equal
+priors: every generator simulates the same participants). The seed spread takes the k-th seed of every competing
+model (kolff2025's single closed-form benchmark with every k).
 
 Written to <out_dir>/ (default weinhardt2026/results/model_identification/):
     confusion_scores.csv   per (study, generator, model, seed, criterion, unit): n_trials, score
-    confusion_matrix.csv   per (study, criterion, spice variant, generator): P(SPICE wins) (mean over units and
-                           over seed pairs, with SD), mean score difference SPICE - benchmark, P(generator | winner)
+    confusion_matrix.csv   per (study, criterion, comparison, generator, fitted model): P(fitted model wins) (over
+                           units; mean and SD over seed tuples), P(generator | fitted model wins)
     confusion_matrix_<criterion>.csv   the confusion matrices: rows (study, simulating model), columns (comparison,
-                           fitted model, p / sd): P(fitted model wins | simulating model) and its SD over seed pairs
-    figure_confusion_matrix_<criterion>.png/.pdf   one 2x2 matrix per study (rows: simulating model, columns: fitted
-                           model, diagonal = correct identification); one row of panels per comparison
+                           fitted model, p / sd)
+    figure_confusion_matrix_<criterion>.png/.pdf   one matrix per study and comparison (rows: simulating model,
+                           columns: fitted models)
 
 Usage (from the repository root):
     python weinhardt2026/analysis/validation/model_identification/run_model_identification.py
@@ -91,6 +92,12 @@ def load_benchmark(study: str, path: Path, dataset: SpiceDataset):
         return model
     from weinhardt2026.utils.studies import STUDIES as REGISTRY
     return REGISTRY[study]['benchmark'](str(path), dataset.n_participants, dataset.n_actions)
+
+
+def load_gru_fit(study: str, path: Path, dataset: SpiceDataset):
+    """A GRU fit, loaded like the study's final GRUs (hidden size from the state dict)."""
+    from weinhardt2026.utils.final_models import model_setup
+    return model_setup(study, 'gru')[0](str(path)).eval()
 
 
 def load_spice_member(study: str, path: Path, train: SpiceDataset):
@@ -184,6 +191,10 @@ def score_study(study: str, data_dir: str, runs_dir: str) -> pd.DataFrame:
             add(participant_loglik(study, outputs_train, predict(model, test), train, test), generator, 'Benchmark', path)
             add(participant_information_criteria(study, outputs_train, train, lambda p: np.full(len(p), k)), generator, 'Benchmark', path)
 
+        for path in fit_paths(runs_dir, study, 'gru', generator):
+            model = load_gru_fit(study, path, train)
+            add(participant_loglik(study, predict(model, train), predict(model, test), train, test), generator, 'GRU', path)
+
         for path in fit_paths(runs_dir, study, 'spice', generator):
             member, n_coefficients = load_spice_member(study, path, train)
             for variant in SPICE_VARIANTS:
@@ -205,75 +216,66 @@ def score_study(study: str, data_dir: str, runs_dir: str) -> pd.DataFrame:
 # CONFUSION MATRIX
 # -------------------------------------------------------------------------------------------
 
-def spice_wins(spice: pd.Series, benchmark: pd.Series, criterion: str) -> pd.Series:
-    """Per unit: SPICE scores better than the benchmark (inputs: unit -> score)."""
-    paired = pd.concat([spice.rename('spice'), benchmark.rename('benchmark')], axis=1, join='inner')
-    return paired['spice'] > paired['benchmark'] if HIGHER_IS_BETTER[criterion] else paired['spice'] < paired['benchmark']
-
-
-def confusion_matrix(scores: pd.DataFrame) -> pd.DataFrame:
-    rows = []
-    for (study, criterion, generator), group in scores.groupby(['study', 'criterion', 'generator'], sort=False):
-        benchmark = group[group['model'] == 'Benchmark']
-        benchmark_mean = benchmark.groupby('unit')['score'].mean()
-        benchmark_seeds = sorted(benchmark['seed'].unique())
-        for variant in SPICE_VARIANTS:
-            spice = group[group['model'] == variant]
-            if spice.empty:
-                continue
-            spice_mean = spice.groupby('unit')['score'].mean()
-            wins = spice_wins(spice_mean, benchmark_mean, criterion)
-            difference = (spice_mean - benchmark_mean).dropna()
-
-            # seed pairs: k-th SPICE seed vs. k-th benchmark seed (a single benchmark fit: with every SPICE seed)
-            spice_seeds = sorted(spice['seed'].unique())
-            pairs = zip(spice_seeds, benchmark_seeds if len(benchmark_seeds) > 1 else benchmark_seeds * len(spice_seeds))
-            wins_pairs = [spice_wins(spice[spice['seed'] == s].set_index('unit')['score'],
-                                     benchmark[benchmark['seed'] == b].set_index('unit')['score'], criterion).mean()
-                          for s, b in pairs]
-            rows.append(dict(
-                study=study, criterion=criterion, spice=variant, generator=generator, n_units=len(wins),
-                n_seeds_spice=len(spice_seeds), n_seeds_benchmark=len(benchmark_seeds),
-                p_spice_wins=wins.mean(), p_spice_wins_seeds=np.mean(wins_pairs), p_spice_wins_seeds_sd=np.std(wins_pairs),
-                score_difference=difference.mean(), score_difference_sd=difference.std(),
-            ))
-    matrix = pd.DataFrame(rows)
-
-    # inversion: P(generator | winner), from the counts of both generators
-    wins_spice = matrix['p_spice_wins'] * matrix['n_units']
-    wins_benchmark = (1 - matrix['p_spice_wins']) * matrix['n_units']
-    keys = [matrix[key] for key in ('study', 'criterion', 'spice')]
-    matrix['p_generator_given_spice_wins'] = wins_spice / wins_spice.groupby(keys).transform('sum')
-    matrix['p_generator_given_benchmark_wins'] = wins_benchmark / wins_benchmark.groupby(keys).transform('sum')
-    return matrix
-
-
-GENERATOR_LABELS = {'spice': 'SPICE-EQ', 'benchmark': 'Benchmark'}
+# the fitted models competing per criterion: held-out likelihood for every model (SPICE as SPICE-EQ or SPICE-RNN),
+# AIC/BIC only for the interpretable ones
+COMPARISONS = {
+    'loglik': {'SPICE-EQ, Benchmark, GRU': ('SPICE-EQ', 'Benchmark', 'GRU'),
+               'SPICE-RNN, Benchmark, GRU': ('SPICE-RNN', 'Benchmark', 'GRU')},
+    'aic': {'SPICE-EQ, Benchmark': ('SPICE-EQ', 'Benchmark')},
+    'bic': {'SPICE-EQ, Benchmark': ('SPICE-EQ', 'Benchmark')},
+}
+GENERATOR_LABELS = {'spice': 'SPICE-EQ', 'benchmark': 'Benchmark', 'gru': 'GRU'}
 CRITERION_LABELS = {'loglik': 'held-out log-likelihood per trial', 'aic': 'AIC', 'bic': 'BIC'}
 
 
-def confusion_tables(matrix: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Per criterion: rows (study, simulating model), columns (comparison, fitted model), P(fitted model wins)
-    with its SD over seed pairs ('p' / 'sd')."""
-    tables = {}
-    for criterion in CRITERIA:
-        rows = matrix[matrix['criterion'] == criterion]
-        if rows.empty:
-            continue
-        columns = {}
-        for variant in SPICE_VARIANTS:
-            pair = rows[rows['spice'] == variant]
-            if pair.empty:
+def winners(table: pd.DataFrame, criterion: str) -> pd.Series:
+    """Per unit (index) the winning model (columns: models, values: scores; units with every model only)."""
+    table = table.dropna()
+    return table.idxmax(axis=1) if HIGHER_IS_BETTER[criterion] else table.idxmin(axis=1)
+
+
+def confusion_matrix(scores: pd.DataFrame) -> pd.DataFrame:
+    """Per (study, criterion, comparison, generator, fitted model): P(fitted model wins | generator) over units (scores
+    averaged over seeds), its mean and SD over seed tuples (the k-th seed of every model; a single fit, kolff2025's
+    closed-form benchmark, with every k), and P(generator | fitted model wins) (equal priors)."""
+    rows = []
+    for (study, criterion, generator), group in scores.groupby(['study', 'criterion', 'generator'], sort=False):
+        for comparison, models in COMPARISONS[criterion].items():
+            fits = group[group['model'].isin(models)]
+            if set(fits['model']) != set(models):
                 continue
-            index = pd.MultiIndex.from_arrays([pair['study'], pair['generator'].map(GENERATOR_LABELS)], names=['study', 'simulated'])
-            comparison = f'{variant} vs. Benchmark'
-            columns[(comparison, 'Benchmark', 'p')] = (1 - pair['p_spice_wins']).to_numpy()
-            columns[(comparison, 'Benchmark', 'sd')] = pair['p_spice_wins_seeds_sd'].to_numpy()
-            columns[(comparison, variant, 'p')] = pair['p_spice_wins'].to_numpy()
-            columns[(comparison, variant, 'sd')] = pair['p_spice_wins_seeds_sd'].to_numpy()
-        table = pd.DataFrame(columns, index=index)
+            mean = fits.groupby(['unit', 'model'])['score'].mean().unstack()[list(models)]
+            won = winners(mean, criterion)
+            seeds = {model: sorted(fits.loc[fits['model'] == model, 'seed'].unique()) for model in models}
+            n_tuples = max(len(s) for s in seeds.values())
+            shares = []
+            for k in range(n_tuples):
+                tuple_table = pd.concat({model: fits[(fits['model'] == model) & (fits['seed'] == seeds[model][min(k, len(seeds[model]) - 1)])]
+                                         .set_index('unit')['score'] for model in models}, axis=1)
+                won_k = winners(tuple_table, criterion)
+                shares.append({model: (won_k == model).mean() for model in models})
+            for model in models:
+                share = [entry[model] for entry in shares]
+                rows.append(dict(study=study, criterion=criterion, comparison=comparison, generator=generator, fitted=model,
+                                 n_units=len(won), n_seed_tuples=n_tuples, p_wins=(won == model).mean(),
+                                 p_wins_seeds=np.mean(share), p_wins_seeds_sd=np.std(share)))
+    matrix = pd.DataFrame(rows)
+    counts = matrix['p_wins'] * matrix['n_units']
+    matrix['p_generator_given_wins'] = counts / counts.groupby([matrix[key] for key in ('study', 'criterion', 'comparison', 'fitted')]).transform('sum')
+    return matrix
+
+
+def confusion_tables(matrix: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Per criterion: rows (study, simulating model), columns (comparison, fitted model, 'p' / 'sd'): P(fitted model wins)
+    and its SD over seed tuples."""
+    tables = {}
+    for criterion, rows in matrix.groupby('criterion', sort=False):
+        rows = rows.assign(simulated=rows['generator'].map(GENERATOR_LABELS))
+        p = rows.pivot_table(index=['study', 'simulated'], columns=['comparison', 'fitted'], values='p_wins', sort=False)
+        sd = rows.pivot_table(index=['study', 'simulated'], columns=['comparison', 'fitted'], values='p_wins_seeds_sd', sort=False)
+        table = pd.concat({'p': p, 'sd': sd}, axis=1).reorder_levels([1, 2, 0], axis=1)
         table.columns.names = ['comparison', 'fitted', 'value']
-        tables[criterion] = table
+        tables[criterion] = table.sort_index(axis=1, level=[0], sort_remaining=False)
     return tables
 
 
@@ -282,10 +284,11 @@ def print_tables(tables: dict[str, pd.DataFrame]) -> None:
         cells = table.xs('p', axis=1, level='value').map('{:.2f}'.format) + ' ± ' \
             + table.xs('sd', axis=1, level='value').map('{:.2f}'.format)
         print(f'\n{CRITERION_LABELS[criterion]}: P(fitted model wins | simulating model), per participant '
-              f'(kolff2025 AIC/BIC: pooled data); ± SD over seed pairs')
+              f'(kolff2025 AIC/BIC: pooled data); ± SD over seed tuples')
         print(cells.to_string())
 
 
+COMPARISON_MODELS = {name: models for comparisons in COMPARISONS.values() for name, models in comparisons.items()}
 CMAP = rate_cmap()  # the shared rate colormap (spice.utils.plotting)
 INK_MUTED = '#6b6b6b'
 
@@ -296,35 +299,35 @@ def study_label(study: str) -> str:
 
 
 def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool = False) -> None:
-    """One 2x2 matrix per study and comparison: rows simulating model, columns fitted model (same order). With
+    """One matrix per study and comparison: rows simulating model (SPICE-EQ, Benchmark, GRU), columns the competing
+    fitted models (3x3 held-out likelihood, 3x2 AIC/BIC; diagonal = correct identification where both exist). With
     `clean`, also without values, titles and labels (<path>_clean)."""
     studies = list(dict.fromkeys(table.index.get_level_values('study')))
     comparisons = list(dict.fromkeys(table.columns.get_level_values('comparison')))
     for annotated in ((True, False) if clean else (True,)):
-        fig, axes = plt.subplots(len(comparisons), len(studies), figsize=(1.95 * len(studies) + 1.0, 2.0 * len(comparisons) + 0.9),
+        fig, axes = plt.subplots(len(comparisons), len(studies), figsize=(2.3 * len(studies) + 1.0, 2.5 * len(comparisons) + 0.9),
                                  squeeze=False)
 
         for row, comparison in enumerate(comparisons):
-            spice = comparison.split(' vs. ')[0]
             for col, study in enumerate(studies):
                 ax = axes[row, col]
                 cells = table.loc[study, comparison]
-                simulated = ['SPICE-EQ', 'Benchmark']
-                fitted = [spice, 'Benchmark']
+                simulated = [label for label in GENERATOR_LABELS.values() if label in cells.index]
+                fitted = list(COMPARISON_MODELS[comparison])
                 p = np.array([[cells.loc[s, (f, 'p')] for f in fitted] for s in simulated])
                 sd = np.array([[cells.loc[s, (f, 'sd')] for f in fitted] for s in simulated])
                 image = ax.imshow(p, cmap=CMAP, vmin=0, vmax=1)
-                for i in range(2 if annotated else 0):
-                    for j in range(2):
+                for i in range(len(simulated) if annotated else 0):
+                    for j in range(len(fitted)):
                         ax.text(j, i, f'{p[i, j]:.2f}\n±{sd[i, j]:.2f}', ha='center', va='center', fontsize=7.5,
                                 color=text_color(CMAP, p[i, j]), linespacing=1.15)
-                ax.set_xticks([0, 1], [label.replace('Benchmark', 'Bench.') for label in fitted], fontsize=7.5)
-                ax.set_yticks([0, 1], [label.replace('Benchmark', 'Bench.') for label in simulated], fontsize=7.5)
+                ax.set_xticks(range(len(fitted)), [label.replace('Benchmark', 'Bench.') for label in fitted], fontsize=7.5)
+                ax.set_yticks(range(len(simulated)), [label.replace('Benchmark', 'Bench.') for label in simulated], fontsize=7.5)
                 ax.tick_params(which='both', length=0)
                 for spine in ax.spines.values():
                     spine.set_visible(False)
-                ax.set_xticks([0.5], minor=True)
-                ax.set_yticks([0.5], minor=True)
+                ax.set_xticks(np.arange(len(fitted) - 1) + 0.5, minor=True)
+                ax.set_yticks(np.arange(len(simulated) - 1) + 0.5, minor=True)
                 ax.grid(which='minor', color='white', linewidth=2)
                 if col > 0:
                     ax.set_yticklabels([])
@@ -344,7 +347,7 @@ def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool 
             colorbar.set_label('P(fitted model wins)', fontsize=8)
             fig.suptitle(f'Model recovery by {CRITERION_LABELS[criterion]}: share of participants'
                          + (' (Chimpanzee Grooming: pooled group model, one decision per seed pair)' if criterion != 'loglik' else '')
-                         + '; ± SD over seed pairs', fontsize=9, y=0.995)
+                         + '; ± SD over seed tuples', fontsize=9, y=0.995)
         output = path if annotated else path.with_name(f'{path.name}_clean')
         for extension in ('png', 'pdf'):
             fig.savefig(f'{output}.{extension}', bbox_inches='tight', dpi=200)

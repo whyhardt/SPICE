@@ -192,12 +192,12 @@ def setup_ganesh2024a(path_data: str = 'weinhardt2026/studies/ganesh2024a/data/g
     )
 
 
-def setup_kolff2025() -> StudySetup:
+def setup_kolff2025(path_data: str = None) -> StudySetup:
     # the benchmark (LogisticRegressionModel) is fitted in closed form -> nothing to search
     from weinhardt2026.studies.kolff2025.spice_kolff2025 import LOSS_FN
     from weinhardt2026.studies.kolff2025.benchmarking_kolff2025 import ModelInputGRU, get_dataset
 
-    dataset_train, dataset_test, _ = get_dataset(test_fold=0)
+    dataset_train, dataset_test, _ = get_dataset(test_fold=0) if path_data is None else get_dataset(path_data=path_data, test_fold=0)
 
     return StudySetup(
         dataset_train=dataset_train,
