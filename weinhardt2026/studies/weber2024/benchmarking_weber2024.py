@@ -11,11 +11,11 @@ replaced by a choice among the three moves of every frame.
         data_raw/data_processing.py, column 'ideal_location') and is the aim of every frame of the beam.
     Response (per frame f, softmax over [-1, stay, +1], stay anchored at logit 0): for a move a in {-1, +1},
         z_a = bias + beta_distance * a * wrap(A_t - s_f) / 180 + beta_continue * [m_f = a] + beta_reverse * [m_f = -a]
-              + beta_duration * d_a + beta_duration2 * d_a^2
+              + beta_duration * d_a
         with d_a the move duration of spice_weber2024 (frames the shield has been moving in direction a without a
         break, / MOVE_DURATION_SCALE, at most 1; 0 unless m_f = a): the inputs of spice_weber2024's move module, with
         the learner's aim in place of SPICE's belief. Free per participant: bias, beta_distance, beta_continue,
-        beta_reverse, beta_duration, beta_duration2 (6).
+        beta_reverse, beta_duration (5). Linear in the inputs, like the other benchmarks (no polynomial terms).
 Fitted by maximum likelihood on the training blocks (`fit_benchmark`, weinhardt2026/utils/mle.py). The logits are
 linear in the parameters, so one start per participant suffices. The move count carries over calls in the state (a
 rollout calls the model frame by frame).
@@ -132,7 +132,6 @@ MOVE_PARAMETERS = {
     'beta_continue': (-50., 50., 5.),
     'beta_reverse': (-20., 20., 0.),
     'beta_duration': (-100., 100., 0.),      # per unit of the move duration (spice_weber2024.move_duration)
-    'beta_duration2': (-100., 100., 0.),
 }
 
 
@@ -200,8 +199,7 @@ class ChangePointMoveModel(nn.Module):
                   + self.parameter('beta_distance', participant_ids) * self.directions * distance
                   + self.parameter('beta_continue', participant_ids) * moves
                   + self.parameter('beta_reverse', participant_ids) * moves.flip(-1)
-                  + self.parameter('beta_duration', participant_ids) * duration
-                  + self.parameter('beta_duration2', participant_ids) * duration ** 2)
+                  + self.parameter('beta_duration', participant_ids) * duration)
         return logits * self.directions.abs(), state
 
     def count_parameters(self) -> int:

@@ -9,6 +9,7 @@ from sklearn.base import BaseEstimator
 from typing import Dict, Optional, Tuple, List, Union
 from copy import copy
 
+from .spice_resume import ResumeState
 from .spice_training import fit_spice, cross_entropy_loss
 from .model import BaseModel
 from .spice_utils import SpiceConfig, SpiceDataset
@@ -320,6 +321,7 @@ class SpiceEstimator(BaseEstimator):
         if self.save_path_spice is not None:
             print(f'Saving SPICE model to {self.save_path_spice}...')
             self.save_spice(self.save_path_spice)
+            ResumeState(self.save_path_spice).clear()   # the fit is complete: no resume state needed
    
     def predict(self, conditions: np.ndarray) -> np.ndarray:
         """
