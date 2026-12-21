@@ -37,7 +37,9 @@ Written to --output-dir:
         betas_structural_all_levels_<criterion>[...].csv (every node)
     with <= `backdrop_max_mechanisms` mechanisms (default 2): figure_backdrop, backdrop.csv, backdrop_correlations.csv,
         figure_backdrop_dynamics, backdrop_dynamics.csv: the mechanisms together with the single terms outside them;
-        see ``mechanism_backdrop``
+        see ``mechanism_backdrop``; if some modules have no mechanism, also figure_backdrop_bare[...], backdrop_bare*.csv
+        for those modules alone. With more mechanisms, the backdrop files for the modules without a mechanism only
+        (their single terms and shared equations); none when every module has one
     caches: equation_matrices.pkl (coefficients per seed), seed_clusters.pkl (groups per seed)
 
 Usage:
@@ -698,7 +700,8 @@ def equation_discovery(matrices_per_seed, output_dir, votes=6, n_jobs=8, criteri
     for every criterion in `criteria` (keyword arguments of ``analysis_mechanism_betas``, e.g.
     ``dict(criterion_col='reward')``), their beta effects on `data` (CSV path or DataFrame). With `clean`, every
     figure is also saved without annotations. With at most `backdrop_max_mechanisms` mechanisms, also their backdrop
-    (``mechanism_backdrop``: the mechanisms with every single term outside them). Returns the mechanisms."""
+    (``mechanism_backdrop``: the mechanisms with every single term outside them; plus 'backdrop_bare': the modules
+    without a mechanism alone); with more, the backdrop of the modules without a mechanism. Returns the mechanisms."""
     from spice.utils.analysis.mechanism_backdrop import mechanism_backdrop        # both import this module
     from spice.utils.analysis.mechanism_dynamics import plot_mechanism_dynamics
     os.makedirs(output_dir, exist_ok=True)
@@ -726,9 +729,15 @@ def equation_discovery(matrices_per_seed, output_dir, votes=6, n_jobs=8, criteri
         beta_tables.append(analysis_mechanism_betas(matrices_per_seed, mechanisms, data, output_dir, prefix='mechanisms',
                                                     figure_prefix='figure_mechanism_betas', **shared, **criterion))
         analysis_all_level_betas(matrices_per_seed, mechanisms, data, output_dir, **shared, **criterion)
+    backdrop = dict(levels=dynamics_levels, fixed=dynamics_fixed, clean=clean, min_carriers=clustering.get('min_carriers', 5))
+    bare = [module for module in modules if module not in {core['module'] for core in cores}]
+    bare_matrices = [{module: seed[module] for module in bare} for seed in matrices_per_seed]
     if len(cores) <= backdrop_max_mechanisms:
-        mechanism_backdrop(matrices_per_seed, cores, mechanism_codes(cores), votes, output_dir, beta_tables,
-                           dynamics_levels, dynamics_fixed, clean, clustering.get('min_carriers', 5))
+        mechanism_backdrop(matrices_per_seed, cores, mechanism_codes(cores), votes, output_dir, beta_tables, **backdrop)
+        if bare and len(bare) < len(modules):   # the modules without a mechanism on their own, readable at slide size
+            mechanism_backdrop(bare_matrices, [], [], votes, output_dir, beta_tables, name='backdrop_bare', **backdrop)
+    elif bare:      # the modules without a mechanism: their single terms and shared equations
+        mechanism_backdrop(bare_matrices, [], [], votes, output_dir, beta_tables, **backdrop)
     return cores
 
 

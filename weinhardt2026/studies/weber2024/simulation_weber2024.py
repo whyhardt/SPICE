@@ -33,7 +33,9 @@ the statistics are over the test sessions, the example trajectory is test sessio
 Usage (from the SPICE root): python weinhardt2026/studies/weber2024/simulation_weber2024.py [--seed 0]
     [--data <frame csv>] [--test_blocks 3,5,9,12] [--spice <checkpoint> ...] [--rnn_only]
     [--results <folder>]
-    Writes <folder>/rollout.csv and rollout.pdf/.png (default results/rollout/).
+    Writes <folder>/rollout.csv and rollout.pdf/.png (default results/rollout/), rollout_distributions.pdf/.png
+    (`plot_distributions`) and the example window (`plot_example`): rollout_example_shields and one
+    rollout_example_<model> per model.
 """
 
 import argparse
@@ -63,8 +65,10 @@ from weinhardt2026.utils.study_models import load_registered_models
 
 CATCH_HALF_WIDTH = 10.
 ERROR_BINS = np.array([0., 10., 20., 30., 45., 60., 90., 180.])
+DURATION_BINS = np.array([0., 0.5, 1., 1.5, 2., 3., 10.])   # seconds from a beam's onset to the next
 RESULTS_DIR = 'weinhardt2026/studies/weber2024/results/rollout'
 REAL_COLOR = 'black'
+INK_COLOR = '#1f3b47'
 EXAMPLE_STEPS = 600         # steps (FRAMES_PER_BIN frames each) of the example window: 60 s
 SECONDS_PER_STEP = FRAMES_PER_BIN / FRAMES_PER_SECOND
 
@@ -123,7 +127,8 @@ def expand_sessions(frames: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
 def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch.device('cpu'), desc: str = None) -> tuple[torch.Tensor, dict]:
     """Autonomous frame-by-frame rollout; returns the real frames (B, L, F) with the simulated key states (actions),
     shield and laser_caught in place of the real ones (NaN beyond each session's length), and the model's traces per
-    frame (SPICE only, else None): name -> (B, L) for belief, learning_rate, p_minus and p_plus (`SpiceMember`)."""
+    frame: name -> (B, L) for belief, learning_rate, p_minus and p_plus (`SpiceMember`; other models: p_minus and
+    p_plus, and the benchmark its belief, the normative learner's ideal location; NaN where a model has none)."""
     generator = torch.Generator(device=device).manual_seed(seed)
     frames, lengths = compact_sessions(xs)
     frames, lengths = frames.to(device), lengths.to(device)
@@ -148,11 +153,16 @@ def rollout(model, xs: torch.Tensor, seed: int = 0, device: torch.device = torch
         logits, state = model(row[:, None, None], state)
         if logits.dim() == 5:                   # utils.study_models.EnsembleMember: (1, B, 1, 1, A)
             logits = logits[0]
+        if traces is None:
+            traces = {name: torch.full((B, L), float('nan'), device=device) for name in TRACES}
         if isinstance(model, SpiceMember):
-            if traces is None:
-                traces = {name: torch.full((B, L), float('nan'), device=device) for name in model.traces}
             for name, value in model.traces.items():
                 traces[name][:, step] = value
+        else:   # every model: its move probabilities; the benchmark: its belief, the normative learner's ideal location
+            probabilities = torch.softmax(logits[:, 0, 0], dim=-1)
+            traces['p_minus'][:, step], traces['p_plus'][:, step] = probabilities[:, 0], probabilities[:, 2]
+            if isinstance(model, ChangePointMoveModel):
+                traces['belief'][:, step] = row[:, AI['ideal_location']]
         move = torch.multinomial(torch.softmax(logits[:, 0, 0], dim=-1), 1, generator=generator)[:, 0]
         shield = (shield + FRAMES_PER_BIN * (move - STAY).float()) % 360.
 
@@ -269,11 +279,17 @@ def statistics(table: pd.DataFrame) -> tuple[dict, dict]:
         'catch_rate': (beams['error'].abs() <= CATCH_HALF_WIDTH).mean(),
         'mean_error': wrap(beams['shield'] - beams['true_mean']).abs().mean(),
     }
+    # beam duration (seconds from the onset to the next onset) and the moving fraction by time since the onset
+    beams['duration'] = (by_beam['frame'].max().reindex(beams.index) + FRAMES_PER_BIN) / FRAMES_PER_SECOND
+    duration_bin = pd.cut(beams['duration'], DURATION_BINS, include_lowest=True)
+    moving_by_frame = (table['move_out'] != 0).where(table['move_out'].notna()).groupby(table['frame']).mean()
     curves = {
         'start_rt': first_start.dropna().value_counts(normalize=True).sort_index(),
         'press_duration': durations.value_counts(normalize=True).sort_index(),
         'move_by_error': beams.groupby(error_bin, observed=False)['moved'].mean(),
         'update_by_error': update_rate.groupby(error_bin, observed=False).mean(),
+        'update_by_duration': update_rate.groupby(duration_bin, observed=False).mean(),
+        'moving_by_frame': moving_by_frame[moving_by_frame.index <= 60],
     }
     return scalars, curves
 
@@ -417,6 +433,137 @@ def plot(results: dict, tables: dict, path: str, sources: dict, title: str, exam
     plt.close(figure)
 
 
+def plot_distributions(results: dict, sources: dict, path: str, title: str):
+    """Averaged over the test sessions, real vs simulated (descriptive, not scored): response time, press duration,
+    moving by time since the onset, learning rate (update / error) by beam duration, P(move) and learning rate by the
+    observed error."""
+    curves = {source: results['test'][source][1] for source in sources}
+    figure, axes = plt.subplots(2, 3, figsize=(15, 8.5))
+    error_centers = (ERROR_BINS[:-1] + ERROR_BINS[1:]) / 2
+    duration_centers = (DURATION_BINS[:-1] + np.minimum(DURATION_BINS[1:], 4.)) / 2
+    panels = (
+        (axes[0, 0], 'start_rt', 'Response time (beams beginning at rest)', 'seconds from the onset to the first press', 'fraction of beams',
+         lambda c: (c.index / FRAMES_PER_SECOND, c.values), 3.),
+        (axes[0, 1], 'press_duration', 'Move duration (one uninterrupted press)', 'seconds', 'fraction of presses',
+         lambda c: (c.index / FRAMES_PER_SECOND, c.values), 4.5),
+        (axes[0, 2], 'moving_by_frame', 'Moving over the beam', 'seconds since the onset', 'P(moving)',
+         lambda c: (c.index / FRAMES_PER_SECOND, c.values), 3.),
+        (axes[1, 0], 'update_by_duration', 'Learning rate over beam duration', 'seconds until the next beam', 'update / error (clipped −1…2)',
+         lambda c: (duration_centers, c.values), None),
+        (axes[1, 1], 'move_by_error', 'Moves within the beam', 'observed error |x_t − s_t| (degrees)', 'P(move)',
+         lambda c: (error_centers, c.values), None),
+        (axes[1, 2], 'update_by_error', 'Learning rate by error', 'observed error |x_t − s_t| (degrees)', 'update / error (clipped −1…2)',
+         lambda c: (error_centers, c.values), None),
+    )
+    for axis, name, panel_title, xlabel, ylabel, xy, xmax in panels:
+        for source, color in sources.items():
+            x, y = xy(curves[source][name])
+            marker = 'o' if name in ('update_by_duration', 'move_by_error', 'update_by_error') else None
+            axis.plot(x, y, color=color, lw=2.2 if source == 'data' else 1.5, marker=marker, ms=4, label='real' if source == 'data' else source)
+        axis.set(title=panel_title, xlabel=xlabel, ylabel=ylabel)
+        if xmax is not None:
+            axis.set_xlim(0, xmax)
+        axis.spines[['top', 'right']].set_visible(False)
+    axes[0, 0].legend(frameon=False)
+    figure.suptitle(title)
+    figure.tight_layout()
+    for extension in ('pdf', 'png'):
+        figure.savefig(f'{path}.{extension}', dpi=150)
+    plt.close(figure)
+
+
+def _positions(values: np.ndarray) -> np.ndarray:
+    """Angles with the line broken where it wraps around the circle."""
+    values = np.asarray(values, dtype=float).copy()
+    values[np.r_[False, np.abs(np.diff(values)) > 180.]] = np.nan
+    return values
+
+
+def plot_example(tables: dict, sources: dict, path: str, title: str, session: int = 0, steps: int = EXAMPLE_STEPS):
+    """The example window (session `session`, the first `steps` steps):
+    <path>_shields: the shields of the data (black) and every model, the hidden mean (dashed), the beams (dots);
+    <path>_<model> per model: P(move) (solid; ticks at the lower edge: beams caught), the distance from the shield to
+    the beam and to the belief (dashed, dash-dot; right axis); for models with a belief (benchmark, SPICE) the belief
+    and the shield (thick) against the real shield (thin) with the beams and the caught ticks; for SPICE the learning
+    rate."""
+    real = tables['data'][tables['data']['session'] == session].iloc[:steps]
+    seconds = np.arange(len(real)) * SECONDS_PER_STEP
+    real_onsets = (real['frame'] == 0).to_numpy()
+
+    def beams(axis):
+        axis.scatter(seconds[real_onsets], real.loc[real_onsets, 'laser'], s=9, color='0.45', zorder=3, label='beam (laser hit)')
+
+    def caught_ticks(axis, table, color, y):
+        onsets = (table['frame'] == 0).to_numpy()
+        caught = onsets & (wrap(table['laser'] - table['shield']).abs() <= CATCH_HALF_WIDTH).to_numpy()
+        axis.scatter(seconds[caught], np.full(caught.sum(), y), marker='|', s=60, color=color, clip_on=False, zorder=4)
+
+    # degree axis zoomed to the window's positions (the full circle unless they stay within 300 degrees)
+    positions = np.concatenate([tables[source][tables[source]['session'] == session].iloc[:steps][column].to_numpy()
+                                for source in sources for column in ('shield', 'belief', 'laser')])
+    positions = positions[np.isfinite(positions)]
+    span = (0., 360.) if np.ptp(positions) > 300. else (max(0., positions.min() - 15.), min(360., positions.max() + 15.))
+
+    figure, axis = plt.subplots(figsize=(16, 4.2))
+    for source, color in sources.items():
+        table = tables[source][tables[source]['session'] == session].iloc[:steps]
+        axis.plot(seconds, _positions(table['shield']), color=color, lw=1.8 if source == 'data' else 1.2,
+                  label='real shield' if source == 'data' else f'shield ({source})', zorder=2 if source == 'data' else 1)
+    axis.plot(seconds, _positions(real['true_mean']), color=REAL_COLOR, lw=1., ls='--', label='hidden mean (real)')
+    beams(axis)
+    axis.set(xlim=(0, seconds[-1]), ylim=span, xlabel='seconds', ylabel='degrees', title=f'{title}: shield positions')
+    axis.legend(frameon=False, fontsize=8, ncol=4, loc='upper left', bbox_to_anchor=(0, -0.18))
+    axis.spines[['top', 'right']].set_visible(False)
+    figure.tight_layout()
+    for extension in ('pdf', 'png'):
+        figure.savefig(f'{path}_shields.{extension}', dpi=150)
+    plt.close(figure)
+
+    for source, color in sources.items():
+        if source == 'data':
+            continue
+        table = tables[source][tables[source]['session'] == session].iloc[:steps]
+        has_belief, has_rate = table['belief'].notna().any(), table['learning_rate'].notna().any()
+        rows = [('move', 1.)] + ([('positions', 1.)] if has_belief else []) + ([('learning_rate', .5)] if has_rate else [])
+        figure, axes = plt.subplots(len(rows), 1, figsize=(16, 2.6 * sum(h for _, h in rows) + .6), sharex=True,
+                                    gridspec_kw=dict(height_ratios=[h for _, h in rows]), squeeze=False)
+        for axis, (kind, _) in zip(axes[:, 0], rows):
+            for onset in seconds[(table['frame'] == 0).to_numpy()]:
+                axis.axvline(onset, color='0.92', lw=0.5, zorder=0)
+            if kind == 'move':
+                axis.plot(seconds, (table['p_minus'] + table['p_plus']).to_numpy(), color=color, lw=1.3, label='P(move)')
+                caught_ticks(axis, table, color, -0.04)
+                axis.set(ylim=(0, 1.02), ylabel='P(move)')
+                right = axis.twinx()
+                right.plot(seconds, wrap(table['laser'] - table['shield']).abs().to_numpy(), color=INK_COLOR, lw=0.9, ls='--', label='|beam − shield|')
+                if has_belief:
+                    right.plot(seconds, wrap(table['belief'] - table['shield']).abs().to_numpy(), color=INK_COLOR, lw=0.9, ls='-.', label='|belief − shield|')
+                right.set(ylim=(0, 180), ylabel='degrees')
+                handles = axis.get_legend_handles_labels()[0] + right.get_legend_handles_labels()[0]
+                axis.legend(handles, [h.get_label() for h in handles], frameon=False, fontsize=8, ncol=3, loc='upper right')
+                axis.set_title(f'{source}: move probability (ticks: beams caught by the model)')
+            elif kind == 'positions':
+                axis.plot(seconds, _positions(real['shield']), color=REAL_COLOR, lw=0.8, label='real shield')
+                axis.plot(seconds, _positions(table['shield']), color=color, lw=2.2, label=f'shield ({source})')
+                axis.plot(seconds, _positions(table['belief']), color=color, lw=2.2, ls='--', label=f'belief ({source})')
+                beams(axis)
+                caught_ticks(axis, table, color, span[0] - 0.02 * (span[1] - span[0]))
+                axis.set(ylim=span, ylabel='degrees')
+                axis.legend(frameon=False, fontsize=8, ncol=4, loc='upper right')
+                axis.set_title(f'{source}: belief and shield vs the real shield')
+            else:
+                axis.step(seconds, table['learning_rate'].to_numpy(), where='post', color=color, lw=1.3)
+                axis.set(ylim=(0, 1), ylabel='learning rate α')
+                axis.set_title(f'{source}: learning rate (per beam)')
+            axis.spines[['top']].set_visible(False)
+        axes[-1, 0].set(xlim=(0, seconds[-1]), xlabel='seconds')
+        figure.tight_layout()
+        name = source.replace(' ', '_')
+        for extension in ('pdf', 'png'):
+            figure.savefig(f'{path}_{name}.{extension}', dpi=150)
+        plt.close(figure)
+
+
 def checkpoint_labels(paths: list) -> list:
     """Per checkpoint, the name parts (split at '_') that not all checkpoints share; '' for a single checkpoint."""
     parts = [os.path.basename(path).removesuffix('.pkl').split('_') for path in paths]
@@ -483,6 +630,9 @@ def main(seed: int, path_data: str, test_blocks: tuple, paths_spice: list, resul
     plot(results, tables, os.path.join(results_dir, 'rollout'), sources,
          f'weber2024: autonomous rollouts vs data (test blocks {", ".join(map(str, test_blocks))}; one run; '
          f'{os.path.basename(path_data)})', 'Example block (test, session 0)')
+    plot_distributions(results, sources, os.path.join(results_dir, 'rollout_distributions'),
+                       f'weber2024: real vs simulated, test blocks {", ".join(map(str, test_blocks))} (one run, all test sessions)')
+    plot_example(tables, sources, os.path.join(results_dir, 'rollout_example'), 'Example block (test, session 0, first 60 s)')
     print(frame[frame['bin'] == ''].pivot_table(index=['statistic'], columns=['split', 'source'], values='value').round(3))
 
 

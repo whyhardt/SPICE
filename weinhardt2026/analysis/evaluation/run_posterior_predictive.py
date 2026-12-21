@@ -366,11 +366,18 @@ HISTORY_PATTERNS = {'+++': 7, '++−': 6, '+−−': 4, '−−−': 0, '−−+
 
 
 def _history_threshold(dataset: SpiceDataset) -> float:
-    """The mean reward before a switch (r_t of the trials whose next choice is another arm), from the real data."""
+    """The mean reward before a switch (r_t of the trials whose next choice is another arm), from the real data;
+    0.5 for binary rewards (+ = rewarded)."""
     choices, rewards = choices_and_rewards(dataset)
+    if _binary_rewards(rewards):
+        return 0.5
     decided = ~np.isnan(choices[:, 1:]) & ~np.isnan(choices[:, :-1])
     switch = choices[:, 1:] != choices[:, :-1]
     return float(np.nanmean(rewards[:, :-1][decided & switch]))
+
+
+def _binary_rewards(rewards: np.ndarray) -> bool:
+    return bool(np.isin(rewards[~np.isnan(rewards)], (0., 1.)).all())
 
 
 def _history_counts(dataset: SpiceDataset, bins: dict) -> dict:
@@ -388,13 +395,16 @@ def _history_counts(dataset: SpiceDataset, bins: dict) -> dict:
 
 
 def _history_panel(bins: dict) -> Panel:
+    meaning = ('+: rewarded, −: not rewarded' if bins.get('history_binary')
+               else f'+: above {bins["history_threshold"]:.2f}, the mean reward before a switch')
     return Panel('switch_history', 'P(Switch) | Reward History', col_labels=list(HISTORY_PATTERNS),
-                 xlabel=f'Rewards at t, t − 1, t − 2 (+: above {bins["history_threshold"]:.2f}, the mean reward before a switch)',
-                 min_count=MIN_COUNT, category='learning')
+                 xlabel=f'Rewards at t, t − 1, t − 2 ({meaning})', min_count=MIN_COUNT, category='learning')
 
 
 def _bandit_bins(dataset: SpiceDataset) -> dict:
-    return {**_run_bins(dataset), 'history_threshold': _history_threshold(dataset)}
+    _, rewards = choices_and_rewards(dataset)
+    return {**_run_bins(dataset), 'history_threshold': _history_threshold(dataset),
+            'history_binary': _binary_rewards(rewards)}
 
 
 def _run_state(dataset: SpiceDataset):
@@ -516,8 +526,8 @@ def _ganesh_contrast(dataset: SpiceDataset) -> tuple[np.ndarray, np.ndarray]:
 def _ganesh_bins(dataset: SpiceDataset) -> dict:
     abs_contrast, _ = _ganesh_contrast(dataset)
     abs_contrast = abs_contrast[~np.isnan(abs_contrast)]
-    # bins of 0.01 up to 0.1 (as Ganesh et al., 2024), the easy trials above (~0.37-0.45) in one bin
-    return dict(contrast=[round(0.01 * i, 2) for i in range(11)] + [float(abs_contrast.max())])
+    # the task's two conditions: low |contrast difference| (uniform in 0-0.1) and high (0.3-0.45)
+    return dict(contrast=[0., 0.2, float(abs_contrast.max())])
 
 
 def _ganesh_counts(dataset: SpiceDataset, bins: dict) -> dict:
@@ -554,7 +564,7 @@ def _ganesh_panels(bins: dict) -> list[Panel]:
     statistics = list(BANDIT_SCALARS.values())
     by_statistic = [
         Panel('contrast_scalars', 'Summary Statistics | |Contrast Difference|', col_labels=statistics,
-              row_labels=_range_labels(edges[:-1]) + [f'> {edges[-2]:.2f}'],
+              row_labels=['low (0–0.1)', f'high (0.3–{edges[2]:.2f})'],
               ylabel='|Contrast difference| (P(Switch | Lose), P(Stay | Win): of the feedback trial)',
               min_count=MIN_COUNT),
         Panel('contingency_scalars', 'Summary Statistics | Contingency', col_labels=statistics,
@@ -749,7 +759,8 @@ def _circular_panels(bins: dict, rows: list[str], condition: str) -> list[Panel]
     grid = dict(row_labels=rows, col_labels=_error_labels(bins['error'], '°'), xlabel='|Prediction error| (outcome − response)', ylabel=condition,
                 min_count=MIN_COUNT)
     return [
-        Panel('learning_rate', f'Learning Rate of Moves | {condition} × |Prediction Error|', category='learning', **grid),
+        Panel('learning_rate', f'Single-Trial Learning Rate of Moves (Update / Error, Clipped to −0.5…1.5) | {condition} × |Prediction Error|',
+              category='learning', **grid),
         Panel('move', f'P(Move) | {condition} × |Prediction Error|', category='choice', **grid),
     ]
 
@@ -795,28 +806,31 @@ def _weber_response(dataset: SpiceDataset) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _weber_bins(dataset: SpiceDataset) -> dict:
-    duration, _ = _weber_response(dataset)
-    return {**_error_bins(_weber_signals(dataset)), 'duration': _quantile_edges(duration[~np.isnan(duration)], N_ERROR_BINS)}
+    return _error_bins(_weber_signals(dataset))
 
 
 def _weber_counts(dataset: SpiceDataset, bins: dict) -> dict:
     """Rows: volatility x stochasticity (change-point rate 1/30 or 1/11 per beam, beam s.d. 10 or 20 degrees).
-    response_time: mean response time of the beams with a move, by condition x beam duration."""
+    response_time: mean response time of the beams with a move, by condition x the observed error |d_t| at the
+    onset (what the participant sees when deciding to move)."""
     from weinhardt2026.studies.weber2024.spice_weber2024 import AI
     xs = dataset.xs[:, :, 0].nan_to_num(0.).numpy()
     rows = (2 * xs[..., AI['volatility']] + xs[..., AI['stochasticity']]).astype(int)
-    counts = _circular_counts(_weber_signals(dataset), bins, rows, 4)
+    signals = _weber_signals(dataset)
+    counts = _circular_counts(signals, bins, rows, 4)
     duration, response = _weber_response(dataset)
-    cols = _bin_index(duration, bins['duration'], closed_last=True)
-    counts.update(_grid_counts('response_time', response, ~np.isnan(duration), rows, cols, 4, len(bins['duration']) - 1))
+    cols = _bin_index(np.abs(signals['error']), bins['error'], closed_last=True)
+    counts.update(_grid_counts('response_time', response, signals['valid'] & ~np.isnan(duration), rows, cols, 4,
+                               len(bins['error']) - 1))
     return counts
 
 
 def _weber_panels(bins: dict) -> list[Panel]:
     rows = ['Stable, s.d. 10°', 'Stable, s.d. 20°', 'Volatile, s.d. 10°', 'Volatile, s.d. 20°']
     return _circular_panels(bins, rows, 'Condition') + [
-        Panel('response_time', 'Response Time (s) | Condition × Beam Duration', row_labels=rows,
-              col_labels=_range_labels(bins['duration'], digits=1, unit=' s'), xlabel='Beam duration', ylabel='Condition',
+        Panel('response_time', 'Response Time (s) | Condition × |Prediction Error|', row_labels=rows,
+              col_labels=_error_labels(bins['error'], '°'), xlabel='|Prediction error| at the beam onset (beam − shield)',
+              ylabel='Condition',
               category='choice',
               min_count=MIN_COUNT),
     ]

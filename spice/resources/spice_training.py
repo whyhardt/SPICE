@@ -1578,11 +1578,6 @@ def _run_joint_training(
             continue_training = not converged and n_calls_to_train_model < epochs
             last_loss = loss_test_rnn if dataloader_test is not None else loss_train
 
-            # Save checkpoint
-            # if path_save_checkpoints and n_calls_to_train_model == save_at_epoch:
-            #     torch.save(model.state_dict(), path_save_checkpoints.replace('.', f'_ep{n_calls_to_train_model}.'))
-            #     save_at_epoch *= 2
-
             # Display training status
             if verbose:
                 len_last_print = _print_training_status(

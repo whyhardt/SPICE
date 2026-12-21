@@ -2,7 +2,7 @@
 
 Per study, on its final SPICE seeds (studies/<study>/params/; the benchmark and GRU
 checkpoints there do not load as SPICE models and are skipped): the mechanisms
-recurring in >= VOTES of the seeds, the reduced equation matrix, the correlation
+recurring in >= VOTES_SHARE of the seeds, the reduced equation matrix, the correlation
 between the mechanisms and their structural beta effects on the study's criteria
 (CRITERIA; data with derived criterion columns: utils/participant_metrics.study_data), and every mechanism's
 dynamics (return maps / input -> h curves at the input levels of mechanism_dynamics_levels.py).
@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import importlib
+import math
 import os
 import sys
 
@@ -28,7 +29,7 @@ from weinhardt2026.utils.studies import STUDIES, checkpoint_pattern, results_pat
 from weinhardt2026.utils.participant_metrics import study_data
 from weinhardt2026.analysis.discovery.mechanism_dynamics_levels import FIXED, LEVELS
 
-VOTES = 6
+VOTES_SHARE = 0.6   # a participant carries a term when >= 60% of the seeds give it (6 of 10; 1 of a single seed)
 
 # bruckner2025 age_group codes (data_raw/participants.tsv): 1 children (7-11 y), 3 younger adults (20-28 y),
 # 4 older adults (61-76 y)
@@ -52,7 +53,7 @@ CRITERIA = {
     'bruckner2025': [
         dict(criterion_col='trial_reward'),
         dict(criterion_col='age_group', criterion_type='discrete', criterion_map=AGE_GROUPS,
-             comparisons=[('younger_adults', 'children'), ('older_adults', 'children'),
+             comparisons=[('children', 'younger_adults'), ('older_adults', 'children'),
                           ('older_adults', 'younger_adults')]),
         dict(criterion_col='age_group', criterion_type='discrete',
              criterion_map={1: 'children', 3: 'adults', 4: 'adults'}, comparisons=[('adults', 'children')]),
@@ -73,7 +74,8 @@ def run_study(study):
     checkpoints = checkpoint_pattern(study, 'spice')
     matrices_per_seed = seed_matrices(os.path.dirname(checkpoints), model_loader(spice_module, dataset),
                                       os.path.join(output_dir, 'equation_matrices.pkl'), pattern=os.path.basename(checkpoints))
-    equation_discovery(matrices_per_seed, output_dir, votes=VOTES, criteria=CRITERIA[study], data=frame,
+    votes = max(1, math.ceil(VOTES_SHARE * len(matrices_per_seed) - 1e-9))
+    equation_discovery(matrices_per_seed, output_dir, votes=votes, criteria=CRITERIA[study], data=frame,
                        participant_col=data_kwargs.get('df_participant_id', 'participant'), clean=True,
                        dynamics_levels=LEVELS.get(study), dynamics_fixed=FIXED.get(study))
 

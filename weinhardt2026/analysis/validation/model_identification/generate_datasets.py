@@ -61,7 +61,7 @@ CLOSED_FORM = 'closed-form fit'   # checkpoint of kolff2025's benchmark
 
 # run.py arguments slurm_jobs/grid_search.sh adds per study, besides the grid
 SPICE_EXTRA_ARGUMENTS = {'kolff2025': '--polynomial_degree 1 --n_participants 1 --embedding 8'}
-# final fits with the dictionary penalty on the feature biases too (run.py --dictionary_bias; not in the model name):
+# final fits with the dictionary penalty on the feature biases too (run.py --dictionary_bias, else --no-dictionary_bias; not in the model name):
 # all log-penalty fits except dezfouli2019's (fit before grid_search.sh could pass it)
 DICTIONARY_BIAS_STUDIES = ('ganesh2024a', 'bustamante2023', 'braun2018', 'kolff2025', 'bruckner2025',
                            'foucault2026_changepoint', 'foucault2026_randomwalk')
@@ -428,10 +428,9 @@ def fit_config(study: str) -> dict:
     gate_norm, dictionary_penalty = tags.pop('gate_norm'), tags.pop('dictionary_penalty')
     config.update({f'spice_{name}': float(value) for name, value in tags.items()})
     extra = SPICE_EXTRA_ARGUMENTS.get(study, '').split()
-    if gate_norm is not None:
-        extra += ['--gate_norm', gate_norm]
-    if dictionary_penalty is not None:
-        extra += ['--dictionary_penalty', dictionary_penalty] + (['--dictionary_bias'] if study in DICTIONARY_BIAS_STUDIES else [])
+    # explicit, not run.py's defaults: untagged checkpoints are L1 fits without the dictionary penalty
+    extra += ['--gate_norm', gate_norm or 'l1', '--dictionary_penalty', dictionary_penalty or '0',
+              '--dictionary_bias' if study in DICTIONARY_BIAS_STUDIES else '--no-dictionary_bias']
     config['spice_extra_arguments'] = ' '.join(extra)
 
     # GRU: the grid point of its final checkpoints (and the epochs of its grid search run)

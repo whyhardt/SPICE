@@ -22,7 +22,9 @@ _FOUCAULT = {
                       ({'|prediction_error|': .3}, 'missed, δ = .3 (54°)'),
                       ({'|prediction_error|': .7}, 'missed, δ = .7 (126°)')],
     'move_probability': dict(input='|observed_error|', range=(0., 1.), xlabel='e = |beam − paddle| / 180°',
-                             series=[({}, 'belief at paddle (d = 0)'), ({'|belief_paddle_distance|': .2}, 'd = .2 (36°)')]),
+                             series=[({}, 'belief at paddle (d = 0)'), ({'|belief_paddle_distance|': .2}, 'd = .2 (36°)'),
+                                     ({'|belief_paddle_distance|': .4}, 'd = .4 (72°)'),
+                                     ({'|belief_paddle_distance|': .6}, 'd = .6 (108°)')]),
 }
 
 LEVELS = {
@@ -78,15 +80,19 @@ LEVELS = {
         'perseveration': dict(input='|predicted_update|', range=(0., 1.), xlabel='u = |predicted update| / 0.1'),
     },
     'weber2024': {
-        # δ = |PE| / 180°, c caught; low volatility and noise (FIXED: median beam duration)
-        'learning_rate': [({'|prediction_error|': .05, 'caught': 1}, 'caught (δ = .05)'),
-                          ({'|prediction_error|': .2}, 'missed, δ = .2'),
-                          ({'|prediction_error|': .6}, 'missed, δ = .6')],
+        # δ = |PE| / 180°, c caught; low volatility and noise
+        'learning_rate': [({'|prediction_error|': .05, 'caught': 1}, 'caught (δ = .05, 9°)'),
+                          ({'|prediction_error|': .2}, 'missed, δ = .2 (36°)'),
+                          ({'|prediction_error|': .6}, 'missed, δ = .6 (108°)')],
+        # move value of a direction: d = distance from the shield to the belief seen from that direction / 180°
+        # (20° = .11, outside the 10° catch zone, near the median |error|), m moving that way, o the other way,
+        # τ = frames moving that way / 20
+        'move': [({'distance': 20 / 180}, 'at rest, belief 20° ahead'),
+                 ({'distance': 20 / 180, 'move_continue': 1, 'move_duration': .5}, 'moving toward it for 10 frames'),
+                 ({'distance': -20 / 180, 'move_other': 1}, 'moving away, belief 20° behind')],
     },
     'foucault2026_changepoint': _FOUCAULT,
     'foucault2026_randomwalk': _FOUCAULT,
 }
 
-FIXED = {
-    'weber2024': {'duration': 16 / 90},     # median beam duration (16 frames) / 90
-}
+FIXED = {}

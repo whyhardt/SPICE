@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt
 
 from spice.utils.analysis.coefficient_betas import consensus_presence
 from spice.utils.analysis.equation_discovery import save_figure
-from spice.utils.plotting import EMPTY_COLOR, palette_colors, shade_colors
+from spice.utils.plotting import EMPTY_COLOR, palette_colors
 
 PANEL = 3.0             # inches per panel
 COBWEB_STEPS = 12
@@ -260,9 +260,9 @@ def plot_stateless(ax, module, groups, setting, fixed, annotated):
                 # + 0 * xs: an equation without the input evaluates to a scalar
                 ax.plot(xs, evaluate(equation, {**fixed, **series[0][0], name: xs}) + 0 * xs, color=carrier_color,
                         lw=0.6, alpha=0.4 if single else 0.25, zorder=1)
-            colors = [color] + list(shade_colors(len(series) + 1))[1:][::-1]
-            for (other, label), line_color in zip(series, colors):
-                ax.plot(xs, evaluate(typical, {**fixed, **other, name: xs}) + 0 * xs, color=line_color,
+            styles = [(color, '-'), (INK, '--'), (MUTE, ':'), (INK, '-.')]       # series told apart by colour and dash
+            for (other, label), (line_color, dash) in zip(series, styles):
+                ax.plot(xs, evaluate(typical, {**fixed, **other, name: xs}) + 0 * xs, color=line_color, ls=dash,
                         lw=2.4 if line_color == color else 1.8, zorder=3, label=label if single else group)
                 values += [(group, label, x, float(evaluate(typical, {**fixed, **other, name: x})))
                            for x in (low, (low + high) / 2, high)]
@@ -288,6 +288,15 @@ def carrier_equations(matrices_per_seed, consensus, module, terms):
     presence = consensus[module]
     held = presence['presence'][:, [presence['terms'].index(t) for t in terms]].all(axis=1)
     return [carrier_equation(matrices_per_seed, consensus, module, p) for p in np.flatnonzero(held)]
+
+
+def add_fixed_point_key(fig):
+    """Legend above the figure: what the large dots of the return maps mean."""
+    marker = dict(marker='o', ls='none', ms=8, mec=INK, mew=1.4)
+    handles = [plt.Line2D([], [], mfc=INK, label='stable fixed point (|f′| < 1)', **marker),
+               plt.Line2D([], [], mfc='white', label='unstable fixed point', **marker),
+               plt.Line2D([], [], color=MUTE, ls='--', lw=0.9, label='$h_{t+1} = h_t$')]
+    fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False, fontsize=10)
 
 
 def plot_dynamics(matrices_per_seed, rows, votes, output_path, levels=None, fixed=None, clean=False):
@@ -368,6 +377,9 @@ def plot_dynamics(matrices_per_seed, rows, votes, output_path, levels=None, fixe
                                    textcoords='offset points', ha='right', va='top', fontsize=8 if len(groups) == 1 else 7,
                                    color=MUTE)
         fig.tight_layout(w_pad=2.5)
+        fig.subplots_adjust(hspace=0.65)   # room for two-line x-labels above the next row's titles (the left annotations defeat tight_layout's h_pad)
+        if annotated and any(stateful for _, _, stateful, _ in layout):
+            add_fixed_point_key(fig)
         save_figure(fig, output_path if annotated else f'{output_path}_clean')
     codes = [row['code'] for row in rows]
     out = pd.DataFrame(table)

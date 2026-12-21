@@ -25,7 +25,8 @@ module without a mechanism (all participants), and per term that both signs carr
 groups of carriers side by side.
 
 Written: figure_backdrop[_clean], backdrop.csv (rows, carriers, betas), backdrop_correlations.csv (pairs),
-figure_backdrop_dynamics[_clean], backdrop_dynamics.csv.
+figure_backdrop_dynamics[_clean], backdrop_dynamics.csv ('backdrop' replaced by `name` if given; equation discovery
+writes 'backdrop_bare' for the modules without a mechanism).
 """
 
 import os
@@ -179,6 +180,9 @@ def plot_backdrop(matrices_per_seed, rows, correlations, betas, votes, output_pa
     contrasts = list(betas)
     labels = [f"{r['code']}  " + ', '.join(signed_label(k, r['module']) for k in r['keys']) for r in rows]
     label_x = -(0.13 * max(len(l) for l in labels) + 0.8)
+    # the module headings (left-aligned at label_x) must end before the carrier counts
+    module_labels = {m: MODULE_LABELS.get(m, m.replace('_', ' ')) for m in modules}
+    label_x = min(label_x, -(0.19 * max(len(l) for l in module_labels.values()) + 0.3))
     x_cells = COUNT_WIDTH
     x_phi = x_cells + n_cells + REGION_GAP
     x_beta = x_phi + max(n - 1, 0) + REGION_GAP
@@ -196,7 +200,7 @@ def plot_backdrop(matrices_per_seed, rows, correlations, betas, votes, output_pa
         for module in modules:
             module_rows = [(i, r) for i, r in enumerate(rows) if r['module'] == module]
             family = module_family(module)
-            ax.text(label_x, y + header[module] - 0.15, MODULE_LABELS.get(module, module.replace('_', ' ')), fontsize=8.5,
+            ax.text(label_x, y + header[module] - 0.15, module_labels[module], fontsize=8.5,
                     fontweight='bold', color='#555555', va='bottom')
             for j, term in enumerate(columns[module]):
                 ax.text(x_cells + j + 0.5, y + header[module] - 0.15, term_label(term, family), ha='left',
@@ -272,15 +276,22 @@ def plot_backdrop(matrices_per_seed, rows, correlations, betas, votes, output_pa
                     if estimable and not significant:
                         strike(ax, x + BETA_WIDTH / 2, row_y[i] + 0.5, ink, width=0.8)
 
+        # column titles: above the vertical labels of their region (staggered where the equation region is narrow)
+        beta_y = -0.15 - 0.17 * max([len(c) for c in contrasts] or [0]) - 0.4
+        # a narrow equation region: its title above the carriers' title, ending at the region's right edge
+        narrow = n_cells < 5
+        titles = ((COUNT_WIDTH / 2 - 0.1, -0.15, 'carriers', 'center'),
+                  (x_cells + n_cells if narrow else x_cells + n_cells / 2, -0.9 if narrow else -0.15,
+                   'full equation of the carriers', 'right' if narrow else 'center'),
+                  (x_phi + (n - 1) / 2, -1.9, 'carriers of both (colour: φ)', 'center'),
+                  (x_beta + BETA_WIDTH * len(contrasts) / 2, beta_y, 'β (log-odds)', 'center'))
         if annotated:
-            for x, text in ((COUNT_WIDTH / 2 - 0.1, 'carriers'), (x_cells + n_cells / 2, 'full equation of the carriers'),
-                            (x_phi + (n - 1) / 2, 'carriers of both (colour: φ)'), (x_beta + BETA_WIDTH * len(contrasts) / 2, 'β (log-odds)')):
+            for x, title_y, text, align in titles:
                 if text.startswith('carriers of both') and n < 2 or text.startswith('β') and not contrasts:
                     continue
-                ax.text(x, -1.9 if text.startswith(('carriers of both', 'β')) else -0.15, text, ha='center',
-                        va='bottom', fontsize=8.5, color='#555555', fontweight='bold')
+                ax.text(x, title_y, text, ha=align, va='bottom', fontsize=8.5, color='#555555', fontweight='bold')
         ax.set_xlim(label_x, width)
-        ax.set_ylim(bottom, -2.4)
+        ax.set_ylim(bottom, min(-2.4, beta_y - 0.6))
         ax.set_aspect('equal')
         ax.axis('off')
         add_horizontal_colorbar(fig, ax, x_cells, x_cells + n_cells, INCLUSION_CMAP, INCLUSION_NORM,
@@ -314,24 +325,24 @@ def dynamics_rows(rows, modules, min_carriers):
 
 
 def mechanism_backdrop(matrices_per_seed, cores, codes, votes, output_dir, beta_tables=(), levels=None, fixed=None,
-                       clean=False, min_carriers=5):
-    """The backdrop figures and tables (module docstring) in `output_dir`; `beta_tables`: the tables returned by
-    ``analysis_mechanism_betas`` (one per criterion)."""
+                       clean=False, min_carriers=5, name='backdrop'):
+    """The backdrop figures and tables (module docstring) in `output_dir`, their file names starting with `name`
+    instead of 'backdrop'; `beta_tables`: the tables returned by ``analysis_mechanism_betas`` (one per criterion)."""
     rows = backdrop_rows(matrices_per_seed, cores, codes, votes, min_carriers)
     if not rows:
         print('No mechanisms and no single terms with enough carriers; skipped the backdrop')
         return
     correlations = backdrop_correlations(rows)
     betas = row_betas(rows, beta_tables)
-    plot_backdrop(matrices_per_seed, rows, correlations, betas, votes, os.path.join(output_dir, 'figure_backdrop'),
+    plot_backdrop(matrices_per_seed, rows, correlations, betas, votes, os.path.join(output_dir, f'figure_{name}'),
                   clean)
     table = pd.DataFrame([{'code': r['code'], 'kind': r['kind'], 'module': r['module'], 'terms': ', '.join(r['keys']),
                            'n_carriers': int(r['carriers'].sum()),
                            **{f'{key}_{contrast}': betas[contrast][r['code']][key] if r['code'] in betas[contrast] else np.nan
                               for contrast in betas for key in ('beta', 'q', 'significant')}} for r in rows])
-    table.to_csv(os.path.join(output_dir, 'backdrop.csv'), index=False)
-    correlations.to_csv(os.path.join(output_dir, 'backdrop_correlations.csv'), index=False)
+    table.to_csv(os.path.join(output_dir, f'{name}.csv'), index=False)
+    correlations.to_csv(os.path.join(output_dir, f'{name}_correlations.csv'), index=False)
     modules = list(matrices_per_seed[0])
     plot_dynamics(matrices_per_seed, dynamics_rows(rows, modules, min_carriers), votes,
-                  os.path.join(output_dir, 'figure_backdrop_dynamics'), levels, fixed,
-                  clean).to_csv(os.path.join(output_dir, 'backdrop_dynamics.csv'), index=False)
+                  os.path.join(output_dir, f'figure_{name}_dynamics'), levels, fixed,
+                  clean).to_csv(os.path.join(output_dir, f'{name}_dynamics.csv'), index=False)
