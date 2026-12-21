@@ -21,9 +21,6 @@ from .sindy_differentiable import get_library_term_degrees
 DEBUG_MODE = False
 
 
-from spice.resources.spice_resume import ResumeState, restore, restore_model
-
-
 def _get_terminal_width() -> int:
     try:
         terminal_width = shutil.get_terminal_size().columns
@@ -961,8 +958,6 @@ def _run_sindy_training(
     sindy_ridge: bool = True,
     epochs_refit: int = None,
     verbose: bool = True,
-    resume_state: ResumeState = None,
-    resume: dict = None,
     ):
 
     """
@@ -1006,7 +1001,6 @@ def _run_sindy_training(
     """
     _E, B, T, W, F = xs_train.shape
     E = model.ensemble_size
-    resume_stage = None if resume is None else resume['stage']   # '2.1' / '2.2': continue that stage
 
     # Collect RNN state trajectories (shared across both stages)
     model.eval(use_sindy=False)
@@ -1022,7 +1016,7 @@ def _run_sindy_training(
                     or sindy_threshold_pruning is not None)
 
     # ── Stage 2.1: Sparsity discovery (K=1, with pruning) ────────────────
-    if has_sparsity and resume_stage != '2.2':
+    if has_sparsity:
         # Auto-compute pruning rate for Stage 2.1 budget
         if sindy_pruning_terms is None and sindy_pruning_frequency is not None:
             total_terms = sum(model.sindy_coefficients[m].shape[-1] for m in model.submodules_rnn)
@@ -1036,8 +1030,8 @@ def _run_sindy_training(
             print("=" * terminal_width)
 
         # Reset presence masks and re-initialize coefficients for full exploration,
-        # but respect theory-driven prior masks (e.g. binary^2 terms) (resumed: restored below)
-        for module in (model.get_modules() if resume_stage != '2.1' else []):
+        # but respect theory-driven prior masks (e.g. binary^2 terms)
+        for module in model.get_modules():
             model.sindy_coefficients_presence[module].fill_(True)
             model.sindy_coefficients_presence[module] &= model.sindy_coefficients_prior_mask[module]
             model.sindy_pruning_patience_counters[module].zero_()
@@ -1065,14 +1059,14 @@ def _run_sindy_training(
         # original (non-flattened) xs_train -- sindy_ridge_accumulate's h_current is
         # already the per-step preceding value regardless of how many within-trial
         # steps a single forward call spans, so this is already one-step-correct.
-        ridge_success_21 = _ridge_solve_sindy(model, xs_train, ys_train) if resume_stage != '2.1' else False
+        ridge_success_21 = _ridge_solve_sindy(model, xs_train, ys_train)
 
         model.fit_sindy = False
         model.train(use_sindy=True)
         for rnn_module in model.submodules_rnn.values():
             rnn_module.eval()
 
-        batch_size_sessions = B_21 if resume_stage != '2.1' else resume['loop']['batch_size_sessions']
+        batch_size_sessions = B_21
         if ridge_success_21:
             # Evaluate ridge solution with the flattened one-step loss
             with torch.no_grad():
@@ -1095,7 +1089,7 @@ def _run_sindy_training(
             elif verbose:
                 print(f"Ridge initialization succeeded (K={K_21} loss: {ridge_loss_21:.7f}). Running SGD refinement...")
 
-        if not ridge_success_21 and resume_stage != '2.1':
+        if not ridge_success_21:
             for module in model.get_modules():
                 model.sindy_coefficients[module].data = (
                     torch.randn_like(model.sindy_coefficients[module].data) * 0.001
@@ -1111,16 +1105,10 @@ def _run_sindy_training(
         )
 
         lr_boost_end = 0  # epoch at which post-pruning LR boost expires
-        start_epoch_21 = 0
-        loop = restore(resume, '2.1', model, optimizer_21, scheduler_21)
-        if loop is not None:
-            lr_boost_end, start_epoch_21 = loop['lr_boost_end'], loop['epoch'] + 1
-            if verbose:
-                print(f'Resuming Stage 2.1 after epoch {start_epoch_21} of {epochs}')
 
         while True:
             try:
-                pbar = tqdm(range(start_epoch_21, epochs))
+                pbar = tqdm(range(epochs))
                 for epoch in pbar:
                     session_perm = torch.randperm(B_21)
 
@@ -1191,10 +1179,6 @@ def _run_sindy_training(
                                     pg['lr'] = lr_post_pruning
                                 lr_boost_end = epoch + pruning_boost_duration
 
-                    if resume_state is not None:
-                        resume_state.save('2.1', epoch, model, optimizer_21, scheduler_21,
-                                          lr_boost_end=lr_boost_end, batch_size_sessions=batch_size_sessions)
-
                 break
             except KeyboardInterrupt:
                 if verbose:
@@ -1252,8 +1236,8 @@ def _run_sindy_training(
             print(f"Stage 2.2: SINDy coefficient estimation (one-step-ahead across trials, W={W})")
         print("=" * terminal_width)
 
-    # Re-initialize coefficients within discovered support (resumed: restored below)
-    for module in (model.get_modules() if resume_stage != '2.2' else []):
+    # Re-initialize coefficients within discovered support
+    for module in model.get_modules():
         model.sindy_coefficients[module].data = (
             torch.randn_like(model.sindy_coefficients[module].data) * 0.001
             * model.sindy_coefficients_presence[module].float()
@@ -1262,10 +1246,7 @@ def _run_sindy_training(
     # ── Ridge regression (closed-form one-step solve) ──
     ridge_success = False
     batch_size_sessions = B
-    if resume_stage == '2.2':
-        ridge_success, sgd_epochs = resume['loop']['ridge_success'], resume['loop']['sgd_epochs']
-        batch_size_sessions = resume['loop']['batch_size_sessions']
-    elif sindy_ridge:
+    if sindy_ridge:
         ridge_success = _ridge_solve_sindy(model, xs_train, ys_train)
         if ridge_success:
             sgd_epochs = min(1000, epochs_refit)
@@ -1310,7 +1291,7 @@ def _run_sindy_training(
             if verbose:
                 print(f"Ridge regression {ridge_fail_reason}. Falling back to full SGD...")
 
-    if not ridge_success and resume_stage != '2.2':
+    if not ridge_success:
         sgd_epochs = epochs_refit
 
     # ── SGD shooting (refinement after ridge, or full fallback) ──
@@ -1326,16 +1307,9 @@ def _run_sindy_training(
     for rnn_module in model.submodules_rnn.values():
         rnn_module.eval()
 
-    start_epoch_22 = 0
-    loop = restore(resume, '2.2', model, optimizer_22, scheduler_22)
-    if loop is not None:
-        start_epoch_22 = loop['epoch'] + 1
-        if verbose:
-            print(f'Resuming Stage 2.2 after epoch {start_epoch_22} of {sgd_epochs}')
-
     while True:
         try:
-            pbar = tqdm(range(start_epoch_22, sgd_epochs))
+            pbar = tqdm(range(sgd_epochs))
             for epoch in pbar:
                 session_perm = torch.randperm(B)
 
@@ -1375,9 +1349,6 @@ def _run_sindy_training(
                     n_params=f"{model.count_parameters().mean():.2f}+/-{model.count_parameters().std():.2f}",
                     K=K,
                 )
-                if resume_state is not None:
-                    resume_state.save('2.2', epoch, model, optimizer_22, scheduler_22, ridge_success=ridge_success,
-                                      sgd_epochs=sgd_epochs, batch_size_sessions=batch_size_sessions)
             break
         except KeyboardInterrupt:
             if verbose:
@@ -1426,8 +1397,6 @@ def _run_joint_training(
     verbose: bool = False,
     keep_log: bool = False,
     path_save_checkpoints: str = None,
-    resume_state: ResumeState = None,
-    resume: dict = None,
 ) -> Tuple[BaseModel, torch.optim.Optimizer, float, float, float]:
     """
     Joint RNN-SINDy optimization with ensemble pruning.
@@ -1480,16 +1449,7 @@ def _run_joint_training(
     loss_test_rnn = None
     loss_test_sindy = None
     is_notebook = _is_notebook()
-
-    # resumed fit: continue after the last finished epoch
-    loop = restore(resume, '1', model, optimizer, lr_scheduler)
-    if loop is not None:
-        n_calls_to_train_model, convergence_value, last_loss = loop['n_calls'], loop['convergence_value'], loop['last_loss']
-        loss_train, loss_test_rnn, loss_test_sindy = loop['loss_train'], loop['loss_test_rnn'], loop['loss_test_sindy']
-        continue_training = n_calls_to_train_model < epochs and not convergence_value < convergence_threshold
-        if verbose:
-            print(f'Resuming Stage 1 after epoch {n_calls_to_train_model} of {epochs}')
-
+    
     # Main training loop
     while continue_training:
         try:  # try because of possibility for manual early stopping via keyboard interrupt
@@ -1618,12 +1578,10 @@ def _run_joint_training(
             continue_training = not converged and n_calls_to_train_model < epochs
             last_loss = loss_test_rnn if dataloader_test is not None else loss_train
 
-            # resume state after every epoch
-            if resume_state is not None and epochs > 0:
-                resume_state.save('1', n_calls_to_train_model, model, optimizer, lr_scheduler,
-                                  n_calls=n_calls_to_train_model, convergence_value=convergence_value, last_loss=last_loss,
-                                  loss_train=loss_train, loss_test_rnn=loss_test_rnn, loss_test_sindy=loss_test_sindy,
-                                  batch_size=batch_size)
+            # Save checkpoint
+            # if path_save_checkpoints and n_calls_to_train_model == save_at_epoch:
+            #     torch.save(model.state_dict(), path_save_checkpoints.replace('.', f'_ep{n_calls_to_train_model}.'))
+            #     save_at_epoch *= 2
 
             # Display training status
             if verbose:
@@ -1902,21 +1860,12 @@ def fit_spice(
             print("\tSINDy refit: [ ]")
         print(status_lines)
     
-    # resumable fit: the state of the last finished epoch, saved next to the model (spice_resume.py)
-    resume_state = ResumeState(path_save_checkpoints if path_save_checkpoints is not None else getattr(model, '_save_path', None))
-    resume = resume_state.load()
-    if resume is not None and verbose:
-        print(f"Resuming the fit from {resume_state.path} (Stage {resume['stage']}, epoch {resume['epoch']})")
-
     # Promote training data once: 4D (B, T, W, F) -> 5D (E, B, T, W, F)
     E = model.ensemble_size
     B = dataset_train.xs.shape[0]
     bootstrap = bootstrap and E > 1
     if bootstrap:
         bootstrap_indices = torch.randint(0, B, (E, B))
-        if resume is not None and 'bootstrap_indices' in resume['common']:
-            bootstrap_indices = resume['common']['bootstrap_indices']
-        resume_state.common['bootstrap_indices'] = bootstrap_indices
         xs_train_5d = dataset_train.xs[bootstrap_indices]
         ys_train_5d = dataset_train.ys[bootstrap_indices]
     else:
@@ -1934,9 +1883,7 @@ def fit_spice(
     # ══════════════════════════════════════════════════════════════════════════
     # STAGE 1: Joint RNN-SINDy Training with Fused Pruning
     # ══════════════════════════════════════════════════════════════════════════
-    if resume is not None and resume['stage'] != '1':
-        restore_model(model, resume['model'])   # Stage 1 finished: continue in Stage 2 with its RNN
-    elif epochs > 0:
+    if epochs > 0:
         if verbose:
             terminal_width = _get_terminal_width()
             print("\n" + "=" * terminal_width)
@@ -1954,8 +1901,6 @@ def fit_spice(
 
         if batch_size is None:
             batch_size = xs_stage1.shape[1]
-        if resume is not None:
-            batch_size = resume['loop']['batch_size']
         
         while True:    
             try:
@@ -1988,8 +1933,6 @@ def fit_spice(
                     verbose=verbose,
                     keep_log=keep_log,
                     path_save_checkpoints=path_save_checkpoints,
-                    resume_state=resume_state,
-                    resume=resume,
                 )
                 model, optimizer, loss_train, loss_test_rnn, loss_test_sindy = results
                 break
@@ -2048,8 +1991,6 @@ def fit_spice(
             sindy_ridge=sindy_ridge,
             epochs_refit=sindy_refit_epochs,
             verbose=verbose,
-            resume_state=resume_state,
-            resume=resume if resume is not None and resume['stage'] != '1' else None,
         )
 
     # ══════════════════════════════════════════════════════════════════════════
