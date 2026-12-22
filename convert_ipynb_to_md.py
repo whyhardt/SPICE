@@ -2,10 +2,14 @@ import os
 import nbformat
 from nbconvert import MarkdownExporter
 
-def clean_output_cells(notebook):
-    """
-    Clean output cells from the notebook to remove execution results,
-    keeping only the source code and markdown content.
+def clean_output_cells(notebook: nbformat.NotebookNode) -> nbformat.NotebookNode:
+    """Remove the outputs and execution counts, so that only the code and the text remain.
+
+    Args:
+        notebook (nbformat.NotebookNode): Notebook; changed in place.
+
+    Returns:
+        notebook (nbformat.NotebookNode): The cleaned notebook.
     """
     for cell in notebook.cells:
         if cell.cell_type == 'code':
@@ -15,7 +19,17 @@ def clean_output_cells(notebook):
             cell.execution_count = None
     return notebook
 
-def convert_ipynb_to_md(notebook_path, output_folder):
+def convert_ipynb_to_md(notebook_path: str, output_folder: str):
+    """Convert a notebook to a Markdown page of the documentation. Its first header becomes the title, the number at the
+    start of its name the position in the navigation.
+
+    Args:
+        notebook_path (str): Notebook, '<number>_<name>.ipynb'.
+        output_folder (str): Folder of the page.
+
+    Raises:
+        ValueError: If the notebook has no title or its name does not start with a number.
+    """
     # Load the notebook
     with open(notebook_path, 'r', encoding='utf-8') as f:
         notebook = nbformat.read(f, as_version=4)

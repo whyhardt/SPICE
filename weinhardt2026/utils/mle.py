@@ -13,12 +13,13 @@ A model fitted here
     - optionally defines `log_prior(participant_ids)`, a per-participant log prior added to the objective.
 """
 
-import itertools
 import math
 from typing import Callable, Optional
 
 import torch
 import torch.nn as nn
+
+from spice import SpiceDataset
 
 
 class BoundedParameter(nn.Module):
@@ -33,6 +34,17 @@ class BoundedParameter(nn.Module):
         log_scale: bool = False,
         start_range: Optional[tuple] = None,
     ):
+        """Create a parameter with one value per participant that stays within its bounds.
+
+        Args:
+            n_participants (int): Number of participants P.
+            low (float): Lower bound.
+            high (float): Upper bound.
+            initial (float): Starting value.
+            log_scale (bool): Move on a log scale between the bounds.
+            start_range (Optional[tuple]): Range (low, high) of random starting values. None: uniform on the raw scale,
+                -3 to 3.
+        """
         super().__init__()
         self.log_scale = log_scale
         self.low, self.high = (math.log(low), math.log(high)) if log_scale else (low, high)
@@ -42,8 +54,12 @@ class BoundedParameter(nn.Module):
         self.set(initial)
 
     @torch.no_grad()
-    def set(self, value):
-        """Set the parameter to `value` (a number or one value per participant), clipped to 1e-6 of the range."""
+    def set(self, value: float | torch.Tensor):
+        """Set the parameter to a value, clipped to 1e-6 of its range.
+
+        Args:
+            value (float | torch.Tensor, float, scalar or (P,)): New value for all or for each participant.
+        """
         value = torch.as_tensor(value, dtype=self.raw.dtype)
         if self.log_scale:
             value = torch.log(value)
@@ -59,101 +75,172 @@ class BoundedParameter(nn.Module):
             self.set(torch.empty_like(self.raw).uniform_(*self.start_range))
 
     def value(self) -> torch.Tensor:
-        """All participants' values, (n_participants,)."""
+        """Values of all participants.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values within the bounds.
+        """
         value = self.low + (self.high - self.low) * torch.sigmoid(self.raw)
         return torch.exp(value) if self.log_scale else value
 
     def forward(self, participant_ids: torch.Tensor) -> torch.Tensor:
+        """Values of the given participants.
+
+        Args:
+            participant_ids (torch.Tensor, int, any): Participants.
+
+        Returns:
+            value (torch.Tensor, float, as `participant_ids`): Their values.
+        """
         return self.value()[participant_ids]
 
 
 def masked_nll(log_likelihood_fn: Callable) -> Callable:
-    """Mean negative log likelihood per scored trial. Trials without a target (padding) are dropped before the
-    likelihood is computed: dropping them afterwards would still pass NaN gradients (0 * NaN) to the model."""
+    """Make a loss from a log likelihood: the mean negative log likelihood per scored trial. Trials without a target
+    (padding) are dropped before the likelihood is computed: dropping them afterwards would still pass NaN gradients (0
+    * NaN) to the model.
+
+    Args:
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
+
+    Returns:
+        loss (Callable): Loss function for the training.
+    """
     def loss(prediction: torch.Tensor, target: torch.Tensor, **kwargs) -> torch.Tensor:
+        """The loss of the scored trials.
+
+        Args:
+            prediction (torch.Tensor, float, (..., A)): Outputs of the model.
+            target (torch.Tensor, float, (..., Y)): Targets; NaN where a trial is not scored.
+            **kwargs (Any): Ignored (further arguments of the training loop).
+
+        Returns:
+            loss (torch.Tensor, float, scalar): Mean negative log likelihood.
+        """
         scored = ~torch.isnan(target).any(dim=-1)
         return -log_likelihood_fn(prediction[scored], target[scored]).mean()
     return loss
 
 
 def session_participants(xs: torch.Tensor) -> torch.Tensor:
-    """Participant index of every session, (B,)."""
+    """Participant of every session.
+
+    Args:
+        xs (torch.Tensor, float, (B, T, W, F)): Input features.
+
+    Returns:
+        participant_ids (torch.Tensor, int, (B,)): Index of the participant.
+    """
     return xs[:, 0, 0, -1].nan_to_num(0.).long()
 
 
 @torch.no_grad()
-def participant_log_likelihood(model, dataset, log_likelihood_fn: Callable) -> torch.Tensor:
-    """Summed log likelihood per participant (without the prior), (n_participants,)."""
+def participant_log_likelihood(model: torch.nn.Module, dataset: SpiceDataset,
+                               log_likelihood_fn: Callable) -> torch.Tensor:
+    """Log likelihood summed per participant, without the prior.
+
+    Args:
+        model (torch.nn.Module): Model with n_participants parameter sets.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
+
+    Returns:
+        log_likelihood (torch.Tensor, float, (P,)): Log likelihood of every participant.
+    """
     log_likelihood = log_likelihood_fn(model(dataset.xs)[0], dataset.ys).nan_to_num(0.)
     log_likelihood = log_likelihood.reshape(log_likelihood.shape[0], -1).sum(dim=1)
     return torch.zeros(model.n_participants, dtype=log_likelihood.dtype).index_add_(
         0, session_participants(dataset.xs), log_likelihood)
 
 
-def log_prior(model) -> torch.Tensor:
-    """Per-participant log prior, (n_participants,); zero if the model has none."""
+def log_prior(model: torch.nn.Module) -> torch.Tensor:
+    """Log prior per participant.
+
+    Args:
+        model (torch.nn.Module): Model, with a method log_prior if it has a prior.
+
+    Returns:
+        log_prior (torch.Tensor, float, (P,)): Log prior; 0 if the model has none.
+    """
     if hasattr(model, 'log_prior'):
         return model.log_prior(torch.arange(model.n_participants))
     return torch.zeros(model.n_participants)
 
 
-def objective(model, dataset, log_likelihood_fn: Callable) -> torch.Tensor:
-    """Negative log posterior summed over participants (negative log likelihood if the model has no prior)."""
-    log_likelihood = log_likelihood_fn(*_scored(model, dataset))
-    return -(log_likelihood.sum() + log_prior(model).sum())
+def objective(model: torch.nn.Module, dataset: SpiceDataset, log_likelihood_fn: Callable) -> torch.Tensor:
+    """Negative log posterior summed over participants (negative log likelihood if the model has no prior).
 
+    Args:
+        model (torch.nn.Module): Model.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
 
-def _scored(model, dataset):
+    Returns:
+        objective (torch.Tensor, float, scalar): Value to minimize.
+    """
     prediction, _ = model(dataset.xs)
     scored = ~torch.isnan(dataset.ys).any(dim=-1)
-    return prediction[scored], dataset.ys[scored]
+    return -(log_likelihood_fn(prediction[scored], dataset.ys[scored]).sum() + log_prior(model).sum())
 
 
-def fit_start(model, dataset, log_likelihood_fn: Callable, n_steps: int = 5, max_iter: int = 200):
-    """Full-batch L-BFGS from the model's current parameters (frozen parameters stay as they are)."""
-    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.LBFGS(trainable, lr=1, max_iter=max_iter, history_size=50,
+def fit_start(model: torch.nn.Module, dataset: SpiceDataset, log_likelihood_fn: Callable) -> torch.nn.Module:
+    """Fit the model from its current parameters with L-BFGS on all data.
+
+    Args:
+        model (torch.nn.Module): Model; changed in place.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
+
+    Returns:
+        model (torch.nn.Module): The fitted model.
+    """
+    optimizer = torch.optim.LBFGS(model.parameters(), lr=1, max_iter=200, history_size=50,
                                   tolerance_grad=1e-10, tolerance_change=1e-14, line_search_fn='strong_wolfe')
 
-    def closure():
+    def closure() -> torch.Tensor:
+        """Loss and gradients at the current parameters, as L-BFGS asks for them.
+
+        Returns:
+            loss (torch.Tensor, float, scalar): Value of ``objective``.
+        """
         optimizer.zero_grad()
         loss = objective(model, dataset, log_likelihood_fn)
         loss.backward()
         return loss
 
-    for _ in range(n_steps):
+    for _ in range(5):
         optimizer.step(closure)
     return model
 
 
-def fit(model, dataset, log_likelihood_fn: Callable, n_starts: int = 10, profile_grids: dict = None, seed: int = 0,
-        verbose: bool = False):
-    """Maximum likelihood (or posterior mode, with the model's prior) with multiple starts per participant.
+def fit(model: torch.nn.Module, dataset: SpiceDataset, log_likelihood_fn: Callable, n_starts: int = 10, seed: int = 0,
+        verbose: bool = False) -> torch.nn.Module:
+    """Maximum likelihood (or posterior mode, with the model's prior) with several starts per participant.
 
-    Parameters in `profile_grids` ({name: values}) are fitted once per grid value with that parameter fixed (a
-    profile grid, for likelihoods too jagged in that parameter for gradient steps); the other parameters start from
-    their initial values. Without profiled parameters, start 0 uses the initial values and the other n_starts - 1
-    starts draw every parameter at random (`BoundedParameter.randomize`). Each participant keeps the start with the
-    highest objective.
+    Start 0 uses the initial values, the other n_starts - 1 draw every parameter at random
+    (``BoundedParameter.randomize``). Each participant keeps the start with the highest objective; a start that ends in
+    NaN counts as the worst.
+
+    Args:
+        model (torch.nn.Module): Model with its BoundedParameters in `parameters_`; changed in place.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
+        n_starts (int): Number of starts.
+        seed (int): Seed of the random starts.
+        verbose (bool): Print the progress.
+
+    Returns:
+        model (torch.nn.Module): Model with every participant's best parameters.
     """
     torch.manual_seed(seed)
-    profile_grids = {name: grid for name, grid in (profile_grids or {}).items() if name in model.parameters_}
-    names = list(profile_grids)
-    starts = [dict(zip(names, values)) for values in itertools.product(*profile_grids.values())] \
-        if names else [None] * n_starts
-
     best_state, best = None, torch.full((model.n_participants,), -float('inf'))
-    for index, fixed in enumerate(starts):
-        for name, parameter in model.parameters_.items():
-            if fixed is None and index > 0:
-                parameter.randomize()
+    for start in range(n_starts):
+        for parameter in model.parameters_.values():
+            if start == 0:
+                parameter.set(parameter.initial)
             else:
-                parameter.set(fixed[name] if fixed and name in fixed else parameter.initial)
-        for name in fixed or {}:
-            model.parameters_[name].raw.requires_grad_(False)
+                parameter.randomize()
         fit_start(model, dataset, log_likelihood_fn)
-        for name in fixed or {}:
-            model.parameters_[name].raw.requires_grad_(True)
 
         score = participant_log_likelihood(model, dataset, log_likelihood_fn) + log_prior(model).detach()
         score = score.nan_to_num(-float('inf'))
@@ -164,15 +251,24 @@ def fit(model, dataset, log_likelihood_fn: Callable, n_starts: int = 10, profile
             best_state[key][improved] = value[improved]
         best = torch.where(improved, score, best)
         if verbose:
-            print(f'start {index + 1}/{len(starts)}: improved {int(improved.sum())} participants, '
+            print(f'start {start + 1}/{n_starts}: improved {int(improved.sum())} participants, '
                   f'objective {-best.sum().item():.2f}')
     model.load_state_dict(best_state)
     return model
 
 
 @torch.no_grad()
-def log_likelihood_per_trial(model, dataset, log_likelihood_fn: Callable) -> float:
-    """Mean log likelihood per scored trial."""
+def log_likelihood_per_trial(model: torch.nn.Module, dataset: SpiceDataset, log_likelihood_fn: Callable) -> float:
+    """Mean log likelihood per scored trial.
+
+    Args:
+        model (torch.nn.Module): Model.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
+        log_likelihood_fn (Callable): (prediction (..., A), target (..., Y)) -> (...).
+
+    Returns:
+        log_likelihood (float): Mean over the trials that are not NaN.
+    """
     prediction, _ = model(dataset.xs)
     log_likelihood = log_likelihood_fn(prediction, dataset.ys)
     return log_likelihood[~torch.isnan(log_likelihood)].mean().item()

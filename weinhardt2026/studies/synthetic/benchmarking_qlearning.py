@@ -1,4 +1,4 @@
-from typing import Union
+from typing import Self, Union
 import torch
 
 from spice import BaseModel, SpiceConfig
@@ -20,6 +20,23 @@ class QLearning(BaseModel):
                  fit_full_model: bool = False,
                  **kwargs,
         ):
+        """Create a Q-learning model written as a SPICE model: its parameters are the coefficients of its equations.
+        Every parameter is one value for all, or one per participant and experiment.
+
+        Args:
+            n_actions (int): Number of actions A.
+            n_participants (int): Number of participants P.
+            n_experiments (int): Number of experiments X.
+            beta_reward (Union[float, torch.Tensor], (P, X)): Inverse temperature of the reward values.
+            alpha_reward (Union[float, torch.Tensor], (P, X)): Learning rate after a reward.
+            alpha_penalty (Union[float, torch.Tensor], (P, X)): Learning rate after no reward.
+            forget_rate (Union[float, torch.Tensor], (P, X)): Forgetting rate of the unchosen values.
+            beta_choice (Union[float, torch.Tensor], (P, X)): Inverse temperature of the choice values.
+            alpha_choice (Union[float, torch.Tensor], (P, X)): Learning rate of the choice values.
+            counterfactual_learning (Union[float, torch.Tensor], (P, X)): Stored, but not used by the equations.
+            fit_full_model (bool): Do not write the parameters into the coefficients.
+            **kwargs (Any): Ignored.
+        """
         
         spice_config = SpiceConfig(
             discovered_modules={
@@ -68,7 +85,19 @@ class QLearning(BaseModel):
                 experiment_id=torch.arange(0, self.n_experiments),
             )
 
-    def forward(self, inputs: torch.Tensor, prev_state = None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, 1, B, A) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (1, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, 1, B, A) per state): Memory states after the last trial.
+        """
         
         spice_signals = self.init_forward_pass(inputs, prev_state)
         
@@ -117,6 +146,16 @@ class QLearning(BaseModel):
         return spice_signals.logits, self.state
 
     def update_coefficients(self, parameters: dict, participant_id: Union[int, torch.Tensor] = None, experiment_id: Union[int, torch.Tensor] = None):
+        """Set parameters and write all of them into the coefficients of the equations.
+
+        Args:
+            parameters (dict, (n_participants, n_experiments) per parameter): New values.
+            participant_id (Union[int, torch.Tensor], int, (n_participants,)): Participants to change. None: all.
+            experiment_id (Union[int, torch.Tensor], int, (n_experiments,)): Experiments to change. None: all.
+
+        Raises:
+            KeyError: If the model has no such parameter.
+        """
         if participant_id is None:
             participant_id = torch.arange(0, self.n_participants)
         
@@ -166,12 +205,29 @@ class QLearning(BaseModel):
                 self.sindy_coefficients[module].data[0, participant_id.unsqueeze(1), experiment_id, self.sindy_candidate_terms[module].index(candidate_term)] = value
             self.sindy_coefficients_presence[module] = torch.where(self.sindy_coefficients[module] != 0, 1, 0)
             
-    def eval(self, *args, **kwargs):
+    def eval(self, *args, **kwargs) -> Self:
+        """Set the model to evaluation; it always runs with its equations.
+
+        Args:
+            *args (Any): Ignored.
+            **kwargs (Any): Ignored.
+
+        Returns:
+            self (Self): The model.
+        """
         super().eval()
         self.use_sindy=True
         return self
         
-    def train(self, mode=True):
+    def train(self, mode: bool = True) -> Self:
+        """Set the training mode; the model always runs with its equations.
+
+        Args:
+            mode (bool): Training (True) or evaluation (False).
+
+        Returns:
+            self (Self): The model.
+        """
         super().train(mode)
         self.use_sindy=True
         return self

@@ -1,413 +1,14 @@
-import sys
-import os
+"""eckstein2026: the benchmark (Best RL) and the simulation of the task."""
+
+from typing import Any
 
 import torch
-import numpy as np
-from typing import Union
 
-from spice import SpiceEstimator, SpiceDataset, csv_to_dataset, split_data_along_blockdim
+from spice import SpiceDataset, csv_to_dataset
+from weinhardt2026.utils.task import Env, simulate_sessions
+from weinhardt2026.utils.studies import data_path
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(base_dir+'/../../..')
 
-from weinhardt2026.utils.task import Env, generate_behavior as _generate_behavior
-
-
-def get_dataset(path_data: str = None, test_blocks: tuple[int] = None, verbose: bool = False) -> tuple[SpiceDataset, SpiceDataset, dict]:
-
-    # Load your data
-    if path_data is None:
-        path_data = 'data/eckstein2024.csv'
-
-    dataset = csv_to_dataset(
-        file = path_data,
-        )
-    dataset.normalize_rewards()
-
-    n_participants = dataset.n_participants
-    n_actions = dataset.n_actions
-
-    if verbose:
-        print(f"Shape of dataset: {dataset.xs.shape}")
-        print(f"Number of participants: {n_participants}")
-        print(f"Number of actions in dataset: {n_actions}")
-
-    if test_blocks is not None:
-        dataset_train, dataset_test = split_data_along_blockdim(dataset, test_blocks)
-    else:
-        dataset_train, dataset_test = dataset, None
-        
-    info_dataset = {
-        'n_participants': n_participants,
-        'n_actions': n_actions,
-    }
-    
-    return dataset_train, dataset_test, info_dataset
-
-
-class Castro2025Model(torch.nn.Module):
-    """
-    Cognitive model from Castro et al. 2025 (discovered program) for multi-armed bandit task.
-    
-    -------------------------------------------------------------------------------------------------
-    -------------------------------------------------------------------------------------------------
-    Model features:
-    - Loss aversion learning (gamma parameter)
-    - Exploration rate with decay
-    - Perseveration and switch bonuses
-    - Attention biases
-    - Cumulative choice tracking
-    - Softmax with temperature and lapse rate
-
-    Original JAX code:
-    def agent(params, choice, reward, agent_state = None):
-        num_params = 13
-
-        params = jnp.clip(params, -5, 5)
-
-        beta_r = jnp.clip(jax.nn.softplus(params[0]), 0.01, 20)
-        lapse = jnp.clip(jax.nn.sigmoid(params[1]), 0.01, 0.99)
-        prior = jnp.clip(jax.nn.softplus(params[2]), 0.01, 0.99)
-        alpha_exploration_rate = jnp.clip(jax.nn.sigmoid(params[3]), 0.01, 0.99)
-        decay_rate = jnp.clip(jax.nn.sigmoid(params[4]), 0.01, 0.99)
-        attention_bias1 = params[5]
-        attention_bias2 = params[6]
-        perseveration_strength = jax.nn.softplus(params[7])
-        switch_strength = params[8]
-        lambda_param = jnp.clip(jax.nn.softplus(params[9]), 0.0, 1.0)
-        gamma = jax.nn.softplus(params[10]) # Loss aversion parameter
-        temperature = jnp.clip(jax.nn.softplus(params[11]) + 1e-6, 1e-6, 100) #Softmax temperature
-        beta_p = jax.nn.softplus(params[12])
-
-        if agent_state is None:
-            q_values = jnp.ones((4,)) * prior
-            old_choice = -1
-            trial_since_last_switch = 0
-            exploration_rate = alpha_exploration_rate
-            cumchoice = jnp.zeros((4,))
-        else:
-            q_values = agent_state[:4]
-            old_choice = agent_state[4]
-            trial_since_last_switch = agent_state[5]
-            exploration_rate = agent_state[6]
-            cumchoice = agent_state[7:11]
-
-        if choice is not None and reward is not None:
-            delta = reward - gamma*(1-reward) - q_values[choice]
-            q_values = q_values.at[choice].set(q_values[choice] + delta)
-            
-            trial_since_last_switch = jnp.where(choice == old_choice, trial_since_last_switch + 1, 0)
-            exploration_rate = exploration_rate * (1 - 1e-3) # decay exploration rate slowly
-            cumchoice = cumchoice.at[choice].set(cumchoice[choice] + 1)
-            
-        q_values = (1 - exploration_rate) * q_values + exploration_rate * jnp.mean(q_values)
-        q_values = q_values * decay_rate
-
-        choice_probs = (1 - lapse) * jax.nn.softmax(beta_r * q_values / temperature + beta_p * jnp.log(1 + cumchoice)) + lapse / 4
-        choice_logits = jnp.log(choice_probs)
-
-        if choice is not None:
-            perseveration_bonus = (choice == old_choice) * perseveration_strength * jax.nn.one_hot(choice, num_classes=4)
-            switch_bonus = (choice != old_choice) * switch_strength * jax.nn.one_hot(choice, num_classes=4)
-            attention_bonus1 = attention_bias1 * jax.nn.one_hot(old_choice, num_classes=4)
-            attention_bonus2 = attention_bias2 * jax.nn.one_hot((choice + 2) % 4, num_classes=4)
-            
-            choice_logits = (
-                choice_logits + perseveration_bonus + switch_bonus + attention_bonus1 + attention_bonus2 +
-                jax.nn.one_hot(choice, 4) * jnp.log(trial_since_last_switch + 1))
-        
-        agent_state = jnp.concatenate(
-            [q_values, jnp.array([choice, trial_since_last_switch, exploration_rate]),
-            cumchoice])
-            
-        return choice_logits, agent_state
-    -------------------------------------------------------------------------------------------------
-    -------------------------------------------------------------------------------------------------
-
-    Translated from the original JAX implementation. One parameter set per participant.
-    
-    Model parameters (per participant):
-    - beta_r:                   Value scaling in softmax
-    - lapse:                    Lapse rate (uniform exploration probability)
-    - prior:                    Initial Q-value
-    - alpha_exploration_rate:   Initial exploration rate
-    - decay_rate:               Q-value decay per trial
-    - attention_bias1:          Bonus toward previously chosen action
-    - attention_bias2:          Bonus toward action opposite to previous choice
-    - perseveration_strength:   Bonus for repeating the same action
-    - switch_strength:          Bonus for switching to a different action
-    - lambda_param:             Unused mixing parameter (kept for parameter recovery)
-    - gamma:                    Loss aversion (asymmetric reward weighting)
-    - temperature:              Softmax temperature
-    - beta_p:                   Cumulative-choice bonus scaling
-
-    State variables (per trial):
-    - q_values:                 (B, n_actions) — action values
-    - old_choice:               (B,)           — index of the previously chosen action (-1 initially)
-    - trial_since_last_switch:  (B,)           — consecutive trials on the same action
-    - exploration_rate:         (B,)           — current exploration rate (decays each trial)
-    - cumchoice:                (B, n_actions) — cumulative choice counts per action
-    """
-
-    def __init__(
-        self,
-        n_actions: int = 4,
-        n_participants: int = 1,
-        batch_first: bool = False,
-    ):
-        super().__init__()
-
-        self.n_actions = n_actions
-        self.n_participants = n_participants
-        self.batch_first = batch_first
-
-        # Raw (unconstrained) parameters — one value per participant.
-        # Transformations applied in the properties below mirror the JAX model.
-        self.beta_r_raw               = torch.nn.Parameter(torch.zeros(n_participants))
-        self.lapse_raw                = torch.nn.Parameter(torch.zeros(n_participants))
-        self.prior_raw                = torch.nn.Parameter(torch.zeros(n_participants))
-        self.alpha_exploration_raw    = torch.nn.Parameter(torch.zeros(n_participants))
-        self.decay_rate_raw           = torch.nn.Parameter(torch.zeros(n_participants))
-        self.attention_bias1_raw      = torch.nn.Parameter(torch.zeros(n_participants))
-        self.attention_bias2_raw      = torch.nn.Parameter(torch.zeros(n_participants))
-        self.perseveration_raw        = torch.nn.Parameter(torch.zeros(n_participants))
-        self.switch_strength_raw      = torch.nn.Parameter(torch.zeros(n_participants))
-        self.lambda_param_raw         = torch.nn.Parameter(torch.zeros(n_participants))
-        self.gamma_raw                = torch.nn.Parameter(torch.zeros(n_participants))
-        self.temperature_raw          = torch.nn.Parameter(torch.zeros(n_participants))
-        self.beta_p_raw               = torch.nn.Parameter(torch.zeros(n_participants))
-
-    # ------------------------------------------------------------------
-    # Parameter transforms (raw → constrained, as in the JAX code)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _clip_raw(x: torch.Tensor) -> torch.Tensor:
-        # JAX clips all raw params to [-5, 5] before any transform.
-        return torch.clamp(x, -5.0, 5.0)
-
-    @property
-    def beta_r(self):
-        return torch.clamp(torch.nn.functional.softplus(self._clip_raw(self.beta_r_raw)), 0.01, 20.0)
-
-    @property
-    def lapse(self):
-        return torch.clamp(torch.sigmoid(self._clip_raw(self.lapse_raw)), 0.01, 0.99)
-
-    @property
-    def prior(self):
-        return torch.clamp(torch.nn.functional.softplus(self._clip_raw(self.prior_raw)), 0.01, 0.99)
-
-    @property
-    def alpha_exploration_rate(self):
-        return torch.clamp(torch.sigmoid(self._clip_raw(self.alpha_exploration_raw)), 0.01, 0.99)
-
-    @property
-    def decay_rate(self):
-        return torch.clamp(torch.sigmoid(self._clip_raw(self.decay_rate_raw)), 0.01, 0.99)
-
-    @property
-    def attention_bias1(self):
-        return self._clip_raw(self.attention_bias1_raw)
-
-    @property
-    def attention_bias2(self):
-        return self._clip_raw(self.attention_bias2_raw)
-
-    @property
-    def perseveration_strength(self):
-        return torch.nn.functional.softplus(self._clip_raw(self.perseveration_raw))
-
-    @property
-    def switch_strength(self):
-        return self._clip_raw(self.switch_strength_raw)
-
-    @property
-    def lambda_param(self):
-        return torch.clamp(torch.nn.functional.softplus(self._clip_raw(self.lambda_param_raw)), 0.0, 1.0)
-
-    @property
-    def gamma(self):
-        return torch.nn.functional.softplus(self._clip_raw(self.gamma_raw))
-
-    @property
-    def temperature(self):
-        return torch.clamp(torch.nn.functional.softplus(self._clip_raw(self.temperature_raw)) + 1e-6, 1e-6, 100.0)
-
-    @property
-    def beta_p(self):
-        return torch.nn.functional.softplus(self._clip_raw(self.beta_p_raw))
-
-    # ------------------------------------------------------------------
-    # Forward pass
-    # ------------------------------------------------------------------
-
-    def forward(self, inputs, prev_state=None):
-        """
-        Args:
-            inputs: (T, B, F) or (B, T, F) if batch_first.
-                    Features: [actions (one-hot), rewards (one-hot), ..., participant_id]
-            prev_state: optional dict of state tensors from a previous call.
-
-        Returns:
-            logits: (T, B, n_actions) or (B, T, n_actions) if batch_first
-            state:  dict of final state tensors (detached from graph)
-        """
-        
-        if self.batch_first:
-            inputs = inputs.permute(1, 2, 0, 3)  # → (T, B, F)
-        inputs = inputs.squeeze(1)
-        
-        T, B, _ = inputs.shape
-        inputs = inputs.nan_to_num(0.0)
-
-        # Participant IDs are stored in the last feature column (SPICE convention)
-        participant_ids = inputs[0, :, -1].long()  # (B,)
-
-        # Retrieve per-participant parameters indexed by batch participant IDs
-        beta_r   = self.beta_r[participant_ids]                    # (B,)
-        lapse    = self.lapse[participant_ids]                     # (B,)
-        prior    = self.prior[participant_ids]                     # (B,)
-        alpha_er = self.alpha_exploration_rate[participant_ids]    # (B,)
-        decay    = self.decay_rate[participant_ids]                # (B,)
-        ab1      = self.attention_bias1[participant_ids]           # (B,)
-        ab2      = self.attention_bias2[participant_ids]           # (B,)
-        perv     = self.perseveration_strength[participant_ids]    # (B,)
-        sw       = self.switch_strength[participant_ids]           # (B,)
-        gam      = self.gamma[participant_ids]                     # (B,)
-        temp     = self.temperature[participant_ids]               # (B,)
-        beta_p   = self.beta_p[participant_ids]                    # (B,)
-
-        # Initialise or restore state
-        if prev_state is not None:
-            self.set_state(prev_state)
-        else:
-            self.set_initial_state(batch_size=B, prior=prior, exploration_rate=alpha_er)
-
-        logits = torch.zeros(T, B, self.n_actions, device=inputs.device)
-
-        for t in range(T):
-            actions_t = inputs[t, :, :self.n_actions]              # (B, n_actions) one-hot
-            rewards_t = inputs[t, :, self.n_actions:2 * self.n_actions]  # (B, n_actions) one-hot
-
-            q      = self.state['q_values']               # (B, n_actions)
-            old_ch = self.state['old_choice']             # (B,)
-            tsls   = self.state['trial_since_last_switch']# (B,)
-            er     = self.state['exploration_rate']       # (B,)
-            cc     = self.state['cumchoice']              # (B, n_actions)
-
-            # Current choice index (-1 means no previous choice)
-            choice_idx = actions_t.argmax(dim=-1)         # (B,)
-            had_choice = actions_t.sum(dim=-1) > 0        # (B,) whether a valid choice was made
-
-            # ---- Update state based on observed choice & reward ----
-            # Scalar reward for the chosen action
-            reward_scalar = (rewards_t * actions_t).sum(dim=-1)   # (B,)
-
-            # Loss-averse TD error: r - γ*(1-r) - Q[choice]
-            q_chosen = (q * actions_t).sum(dim=-1)                # (B,)
-            delta = reward_scalar - gam * (1.0 - reward_scalar) - q_chosen  # (B,)
-
-            # Update Q-value for chosen action only (vectorised via one-hot mask)
-            q = q + delta.unsqueeze(-1) * actions_t               # (B, n_actions)
-
-            # Increment counter if same action was repeated, else reset to 0
-            same_action = (choice_idx == old_ch).float()
-            tsls = torch.where(had_choice, same_action * (tsls + 1), tsls)
-
-            # Slow exploration-rate decay
-            # In JAX this only happens when a valid choice/reward update exists.
-            er = torch.where(had_choice, er * (1.0 - 1e-3), er)
-
-            # Cumulative choice count
-            cc = cc + actions_t
-
-            # ---- Global Q-value update (exploration smoothing + decay) ----
-            q_mean = q.mean(dim=-1, keepdim=True)                 # (B, 1)
-            q = (1.0 - er.unsqueeze(-1)) * q + er.unsqueeze(-1) * q_mean
-            q = q * decay.unsqueeze(-1)
-
-            # ---- Compute choice probabilities ----
-            # Base logit: temperature-scaled Q-values + cumulative-choice bonus
-            base_logits = beta_r.unsqueeze(-1) * q / temp.unsqueeze(-1) \
-                          + beta_p.unsqueeze(-1) * torch.log1p(cc)    # (B, n_actions)
-
-            probs = torch.softmax(base_logits, dim=-1)
-            choice_probs = (1.0 - lapse.unsqueeze(-1)) * probs \
-                           + lapse.unsqueeze(-1) / self.n_actions     # (B, n_actions)
-            step_logits = torch.log(choice_probs + 1e-8)              # (B, n_actions)
-
-            # ---- Add choice-conditioned bonuses (perseveration, switch, attention) ----
-            # One-hot encodings for bonus computation
-            choice_oh  = actions_t                                                     # (B, n_actions)
-            # JAX one_hot(-1) -> all zeros; preserve that behavior explicitly.
-            old_oh     = torch.nn.functional.one_hot(old_ch.clamp(min=0), self.n_actions).float()
-            old_oh     = old_oh * (old_ch >= 0).unsqueeze(-1).float()
-            opposite_oh = torch.nn.functional.one_hot((choice_idx + 2) % self.n_actions, self.n_actions).float()
-
-            persev_bonus  = same_action.unsqueeze(-1) * perv.unsqueeze(-1) * choice_oh
-            switch_bonus  = (1.0 - same_action).unsqueeze(-1) * sw.unsqueeze(-1) * choice_oh
-            attn_bonus1   = ab1.unsqueeze(-1) * old_oh
-            attn_bonus2   = ab2.unsqueeze(-1) * opposite_oh
-            # Log of trials-since-last-switch bonus for chosen action
-            tsls_bonus    = choice_oh * torch.log1p(tsls).unsqueeze(-1)
-
-            # JAX applies all these bonuses only when choice is present.
-            has_choice_mask = had_choice.unsqueeze(-1).float()
-            step_logits = step_logits + has_choice_mask * (
-                persev_bonus + switch_bonus + attn_bonus1 + attn_bonus2 + tsls_bonus
-            )
-
-            logits[t] = step_logits
-
-            # ---- Store updated state ----
-            new_old_ch = torch.where(had_choice, choice_idx, old_ch)
-            self.state = {
-                'q_values':                q,
-                'old_choice':              new_old_ch,
-                'trial_since_last_switch': tsls,
-                'exploration_rate':        er,
-                'cumchoice':               cc,
-            }
-        
-        logits = logits.unsqueeze(1)
-        if self.batch_first:
-            logits = logits.permute(2, 0, 1, 3)  # → (B, T, n_actions)
-
-        return logits, self.get_state()
-
-    # ------------------------------------------------------------------
-    # State management (mirrors the BaseRNN API)
-    # ------------------------------------------------------------------
-
-    def set_initial_state(self, batch_size: int = 1, prior=None, exploration_rate=None):
-        """Reset state to initial values for a new session."""
-        device = self.beta_r_raw.device
-        if prior is None:
-            prior = self.prior[:batch_size]
-        if exploration_rate is None:
-            exploration_rate = self.alpha_exploration_rate[:batch_size]
-
-        self.state = {
-            # Q-values initialised to `prior` (per-participant scalar broadcast to actions)
-            'q_values':                prior.unsqueeze(-1).expand(batch_size, self.n_actions).clone(),
-            # -1 signals "no previous choice" — use 0 as placeholder (clamped when indexing)
-            'old_choice':              torch.full((batch_size,), -1, dtype=torch.long, device=device),
-            'trial_since_last_switch': torch.zeros(batch_size, dtype=torch.float32, device=device),
-            'exploration_rate':        exploration_rate.clone().detach(),
-            'cumchoice':               torch.zeros(batch_size, self.n_actions, dtype=torch.float32, device=device),
-        }
-        return self.get_state()
-
-    def set_state(self, state_dict):
-        self.state = state_dict
-
-    def get_state(self, detach=False):
-        if detach:
-            return {k: v.detach() for k, v in self.state.items()}
-        return self.state
-    
-    
 class BestRLModel(torch.nn.Module):
     """
     Best RL benchmark model of Eckstein et al. (2026), Nature Human Behaviour
@@ -447,13 +48,17 @@ class BestRLModel(torch.nn.Module):
         self,
         n_actions: int = 4,
         n_participants: int = 1,
-        batch_first: bool = True,
     ):
+        """Create the parameters, one value per participant.
+
+        Args:
+            n_actions (int): Number of actions A.
+            n_participants (int): Number of participants P.
+        """
         super().__init__()
 
         self.n_actions = n_actions
         self.n_participants = n_participants
-        self.batch_first = batch_first
 
         self.alpha_raw         = torch.nn.Parameter(torch.zeros(n_participants))
         self.beta_raw          = torch.nn.Parameter(torch.zeros(n_participants))
@@ -468,46 +73,79 @@ class BestRLModel(torch.nn.Module):
 
     @staticmethod
     def _clip_raw(x: torch.Tensor) -> torch.Tensor:
+        """Clip raw parameters to [-5, 5], before they are mapped to their ranges.
+
+        Args:
+            x (torch.Tensor, float, any): Raw values.
+
+        Returns:
+            x (torch.Tensor, float, as given): Clipped values.
+        """
         return torch.clamp(x, -5.0, 5.0)
 
     @property
     def alpha(self):                       # 0 < alpha < 1
+        """Learning rate.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0.01, 0.99].
+        """
         return torch.clamp(torch.sigmoid(self._clip_raw(self.alpha_raw)), 0.01, 0.99)
 
     @property
     def beta(self):                        # 0 < beta
+        """Inverse temperature.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0, 20].
+        """
         return torch.clamp(torch.nn.functional.softplus(self._clip_raw(self.beta_raw)), 0.0, 20.0)
 
     @property
     def forget_rate(self):                 # 0 < f < 1
+        """Forgetting rate of the unchosen arms.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0, 0.99].
+        """
         return torch.clamp(torch.sigmoid(self._clip_raw(self.forget_rate_raw)), 0.0, 0.99)
 
     @property
     def perseveration(self):               # -1 < kappa < 1
+        """Choice perseveration.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in (-1, 1).
+        """
         return torch.tanh(self._clip_raw(self.perseveration_raw))
 
     @property
     def update_bias(self):                 # -1 < b < 1
+        """Bias of the value update.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in (-1, 1).
+        """
         return torch.tanh(self._clip_raw(self.update_bias_raw))
 
     # ------------------------------------------------------------------
     # Forward pass
     # ------------------------------------------------------------------
 
-    def forward(self, inputs, prev_state=None):
-        """
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Predict the next choice of every trial.
+
         Args:
-            inputs: (T, B, F) or (B, T, F) if batch_first.
-                    Features: [actions (one-hot), rewards (one-hot), ..., participant_id]
-            prev_state: optional dict of state tensors from a previous call.
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (B, A) per state): State to start from. None: initial state.
 
         Returns:
-            logits: (T, B, n_actions) or (B, T, n_actions) if batch_first
-            state:  dict of final state tensors
+            logits (torch.Tensor, float, (B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], (B, A) per state): Values and choice trace after the last trial.
         """
 
-        if self.batch_first:
-            inputs = inputs.permute(1, 2, 0, 3)  # → (T, B, F)
+        inputs = inputs.permute(1, 2, 0, 3)  # → (T, B, F)
         inputs = inputs.squeeze(1)
 
         T, B, _ = inputs.shape
@@ -558,8 +196,7 @@ class BestRLModel(torch.nn.Module):
             self.state = {'q_values': q, 'choice_trace': c}
 
         logits = logits.unsqueeze(1)
-        if self.batch_first:
-            logits = logits.permute(2, 0, 1, 3)  # → (B, T, n_actions)
+        logits = logits.permute(2, 0, 1, 3)  # → (B, T, n_actions)
 
         return logits, self.get_state()
 
@@ -567,8 +204,16 @@ class BestRLModel(torch.nn.Module):
     # State management
     # ------------------------------------------------------------------
 
-    def set_initial_state(self, batch_size: int = 1, q_init: torch.Tensor = None):
-        """Reset state to initial values for a new session: Q starts at Q_init."""
+    def set_initial_state(self, batch_size: int = 1, q_init: torch.Tensor = None) -> dict[str, torch.Tensor]:
+        """Set the state for new sessions: the values start at q_init, the choice trace at 0.
+
+        Args:
+            batch_size (int): Number of sessions B.
+            q_init (torch.Tensor | None, (B, 1)): Initial value per session. None: those of the first B participants.
+
+        Returns:
+            state (dict[str, torch.Tensor], (B, A) per state): The new state.
+        """
         device = self.alpha_raw.device
         if q_init is None:
             q_init = self.q_init[:batch_size].unsqueeze(-1)
@@ -578,64 +223,93 @@ class BestRLModel(torch.nn.Module):
         }
         return self.get_state()
 
-    def set_state(self, state_dict):
+    def set_state(self, state_dict: dict[str, torch.Tensor]):
+        """Replace the state.
+
+        Args:
+            state_dict (dict[str, torch.Tensor], (B, A) per state): New state.
+        """
         self.state = state_dict
 
-    def get_state(self, detach=False):
+    def get_state(self, detach: bool = False) -> dict[str, torch.Tensor]:
+        """Return the state.
+
+        Args:
+            detach (bool): Cut the state off from the gradient.
+
+        Returns:
+            state (dict[str, torch.Tensor], (B, A) per state): The state.
+        """
         if detach:
             return {k: v.detach() for k, v in self.state.items()}
         return self.state
 
-    def count_parameters(self):
-        """Free parameters per participant: alpha, beta, f, kappa, b, Q_init."""
+    def count_parameters(self) -> int:
+        """Count the free parameters per participant: alpha, beta, f, kappa, b, Q_init.
+
+        Returns:
+            n_parameters (int): 6.
+        """
         return 6
 
 
 PAYOUT_COLUMNS = ('payout_1', 'payout_2', 'payout_3', 'payout_4')
 
 
-class EnvironmentEckstein2024(Env):
+class EnvironmentEckstein2026(Env):
     """Drifting four-armed bandit (Castro et al., 2025; Eckstein et al., 2026).
 
     The arms' payouts follow Gaussian random walks; the data store every arm's payout on every
-    trial (payout_1..4), so the environment replays them (see get_reward_schedule) and the model
+    trial (payout_1..4), so the environment replays them (see payout_schedule) and the model
     receives the payout of the arm it chose.
 
     Sessions are processed in parallel: one session per (participant, block) pair.
     """
 
-    def __init__(self, n_participants: int, rewards: torch.Tensor, n_blocks: int = 5, n_actions: int = 4):
-        """
+    def __init__(self, rewards: torch.Tensor):
+        """Create the environment.
+
         Args:
-            n_participants: Number of participants.
-            rewards: (n_sessions, n_trials, n_actions) payout of each arm on each trial.
-            n_blocks: Number of blocks per participant.
-            n_actions: Number of arms.
+            rewards (torch.Tensor, float, (n_sessions, n_trials, A)): Payout of each arm on each trial.
         """
-        super().__init__(n_actions=n_actions, n_participants=n_participants, n_blocks=n_blocks)
         self.rewards = rewards
         self.trial_counter = 0
 
-    def reset(self, block_ids: torch.Tensor = None, participant_ids: torch.Tensor = None) -> None:
+    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor) -> None:
+        """Start all sessions at the first trial.
+
+        Args:
+            block_ids (torch.Tensor, int, (n_sessions,)): Block of every session.
+            participant_ids (torch.Tensor, int, (n_sessions,)): Participant of every session.
+        """
         self.trial_counter = 0
 
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Replay the chosen arm's payout on the current trial (partial feedback)."""
+    def step(self, action: torch.Tensor) -> torch.Tensor:
+        """Replay the chosen arm's payout on the current trial (partial feedback).
+
+        Args:
+            action (torch.Tensor, int, (n_sessions,)): Chosen arms.
+
+        Returns:
+            rewards (torch.Tensor, float, (n_sessions, A)): Payout of the chosen arm, NaN for the others.
+        """
         n_sessions = action.shape[0]
         sessions = torch.arange(n_sessions)
-        reward_cols = torch.full((n_sessions, self.n_actions), float('nan'))
+        reward_cols = torch.full((n_sessions, self.rewards.shape[-1]), float('nan'))
         reward_cols[sessions, action] = self.rewards[sessions, self.trial_counter, action]
         self.trial_counter += 1
-        return reward_cols, torch.zeros(n_sessions, dtype=torch.bool)
+        return reward_cols
 
 
-def get_reward_schedule(path_data: str) -> torch.Tensor:
-    """Every arm's payout on every trial, (n_sessions, n_trials, 4), aligned with get_dataset.
+def payout_schedule() -> torch.Tensor:
+    """Read every arm's payout on every trial, scaled like the rewards (normalize_rewards: min-max over the received
+    rewards).
 
-    Scaled like the rewards in get_dataset (normalize_rewards: min-max over the received rewards).
-    Missing trials get no reward.
+    Returns:
+        payouts (torch.Tensor, float, (n_sessions, n_trials, 4)): Payouts, aligned with the dataset's sessions; missing
+            trials get 0.
     """
-    dataset = csv_to_dataset(file=path_data, additional_inputs=list(PAYOUT_COLUMNS))
+    dataset = csv_to_dataset(file=data_path('eckstein2026'), additional_inputs=list(PAYOUT_COLUMNS))
     n_actions = dataset.n_actions
     received = dataset.xs[..., n_actions:2 * n_actions]
     received = received[~torch.isnan(received)]
@@ -643,32 +317,16 @@ def get_reward_schedule(path_data: str) -> torch.Tensor:
     return ((payouts - received.min()) / (received.max() - received.min())).nan_to_num(0.)
 
 
-def generate_behavior(
-    model: Union[SpiceEstimator, torch.nn.Module],
-    dataset: SpiceDataset,
-    rewards: torch.Tensor,
-    save_dataset: str = None,
-    ) -> SpiceDataset:
-    """Generate synthetic behavior for the Eckstein 2026 four-armed bandit task.
+def generate_behavior(model: Any, dataset: SpiceDataset) -> SpiceDataset:
+    """Simulate the task with a model; the payouts are replayed.
 
     Args:
-        model: Fitted model (SpiceEstimator or torch.nn.Module).
-        dataset: Original dataset (structure and metadata).
-        rewards: (n_sessions, n_trials, 4) payouts aligned with `dataset` (get_reward_schedule).
-        save_dataset: Optional path to save the generated dataset as CSV.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): The study's sessions, or whole replications of them.
 
     Returns:
-        SpiceDataset with model-generated behavior.
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions.
     """
-    environment = EnvironmentEckstein2024(
-        n_participants=dataset.n_participants,
-        rewards=rewards,
-        n_actions=dataset.n_actions,
-    )
-
-    return _generate_behavior(
-        dataset=dataset,
-        model=model,
-        environment=environment,
-        save_dataset=save_dataset,
-    )
+    payouts = payout_schedule()
+    payouts = payouts.repeat(dataset.xs.shape[0] // payouts.shape[0], 1, 1)
+    return simulate_sessions(model, dataset, EnvironmentEckstein2026(payouts))

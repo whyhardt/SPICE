@@ -12,8 +12,6 @@ SPICE is a framework for automating scientific practice in cognitive science and
 
 The resulting model with the neural-network architecture but with equations instead of RNN modules is called SPICE model. An overview is given in Figure 1.
 
-This README file gives an overview on how to install and run SPICE as a scikit-learn estimator. To learn how to use SPICE in more comprehensive scenarios, you can go to [tutorials](tutorials).
-
 ![Figure 1 - SPICE Overview](https://github.com/whyhardt/SPICE/blob/main/figures/spice_overview.jpg?raw=true "Figure 1: SPICE overview")
 
 ## Installation
@@ -30,83 +28,48 @@ or, you can clone this repository and install it locally from the root folder:
 pip install -e .
 ```
 
-## Features
-
-- Scikit-learn compatible estimator interface
-- Customizable network architecture for identifying complex cognitive mechanisms
-- Participant embeddings for identifying individual differences
-- Precoded models for simple Rescorla-Wagner, forgetting mechanism, choise perseveration and parcitipant embeddings
-
-## Quick Start
+## Quick start
 
 ```python
-from spice.estimator import SpiceEstimator
-from spice.precoded import RescorlaWagnerRNN, RESCOLA_WAGNER_CONFIG
-from spice.resources.bandits import BanditsDrift, AgentQ, create_dataset
+from spice import SpiceEstimator, csv_to_dataset, split_data_along_blockdim
+from spice.precoded.rescorlawagner import SpiceModel, CONFIG
 
-# Simulate dataset from a two-armed bandit task with a Q agent
-environment = BanditsDrift(sigma=0.2, n_actions=2)
+dataset = csv_to_dataset('bandit.csv', df_participant_id='participant', df_block='block',
+                         df_choice='choice', df_feedback='reward')
+train, test = split_data_along_blockdim(dataset, test_blocks=[2])
 
-agent = AgentQ(
-    n_actions=2,
-    alpha_reward=0.6,  # Learning rate for positive rewards 
-    alpha_penalty=0.6,  # Learning rate for negative rewards
-    forget_rate=0.3,
-)
-
-dataset, _, _ = create_dataset(
-    agent=agent,
-    environment=environment,
-    n_trials=200,
-    n_sessions=256,
-)
-
-# Create and fit SPICE model
-spice_estimator = SpiceEstimator(
-    spice_class=RescorlaWagnerRNN,
-    spice_config=RESCOLA_WAGNER_CONFIG,
-    save_path_rnn='rnn_model.pkl',   # (Optional) File path (.pkl) to save RNN model after training
-    save_path_spice='spice_model.pkl', # (Optional) File path (.pkl) to save SPICE model after training
+estimator = SpiceEstimator(
+    spice_class=SpiceModel,
+    spice_config=CONFIG,
+    n_actions=train.n_actions,
+    n_participants=train.n_participants,
+    epochs=100,
+    ensemble_size=5,
+    sindy_refit_epochs=100,
+    compiled_forward=False,
+    save_path_spice='bandit.pkl',
     verbose=True,
 )
+estimator.fit(train.xs, train.ys, test.xs, test.ys)
 
-spice_estimator.fit(dataset.xs, dataset.ys)
+estimator.print_spice_model(participant_id=0)            # the equations of one participant
+coefficients = estimator.get_sindy_coefficients()        # {module: coefficients of all participants}
 
-# Get learned SPICE features
-features = spice_estimator.spice_agent.get_spice_features()
-for id, feat in features.items():
-    print(f"\nAgent {id}:")
-    for model_name, (feat_names, coeffs) in feat.items():
-        print(f"  {model_name}:")
-        for name, coeff in zip(feat_names, coeffs):
-            print(f"    {name}: {coeff}")
-
-# Predict behavior
-pred_rnn, pred_spice = spice_estimator.predict(dataset.xs)
-
-print("\nPrediction shapes:")
-print(f"RNN predictions: {pred_rnn.shape}")
-print(f"SPICE predictions: {pred_spice.shape}")  
+estimator.eval(use_sindy=True)                           # equations; use_sindy=False: the RNN
+logits = estimator.predict(test.xs)                      # for the choice after every trial
 ```
 
-### Saving and loading models
+`bandit.csv` has one row per trial with the columns `participant`, `block`, `choice` and `reward`. A script that simulates such a
+file, and what the result looks like, is in the [quick start](docs/quickstart.md).
 
-In addition to specifying save paths when creating the SpiceEstimator, you can also save an existing estimator's models, or load from save files:
+## What is in this repository
 
-```python
-# Save trained model to file
-spice_estimator.save_spice(path_rnn='rnn_model.pkl', path_spice='spice_model.pkl')
-
-# Load saved model
-loaded_spice = SpiceEstimator.load_spice(path_rnn='rnn_model.pkl', path_spice='spice_model.pkl')
-
-# Use loaded model for predictions
-pred_rnn, pred_spice = loaded_spice.predict(dataset.xs)
-```
-
-## Requirements
-
-See `requirements.txt` for a complete list of dependencies.
+| Folder | Content |
+|---|---|
+| `spice/` | the package: models, training, data loading, analysis of the fitted equations |
+| `docs/` | [quick start](docs/quickstart.md), [API](docs/api.md), [training and all settings](docs/training.md), [how to design a model](docs/guidelines_polynomial_amenable_architectures.md) |
+| `tutorials/` | notebooks |
+| `weinhardt2026/` | the paper: [studies](weinhardt2026/docs/studies.md), [analyses](weinhardt2026/docs/analyses.md), [model equations](weinhardt2026/docs/model_descriptions.md) |
 
 ## License
 

@@ -79,7 +79,7 @@ The number of candidate terms grows combinatorially with the number of control s
 
 As a suggestion, aim for 1–3 control signals per module. When a module genuinely needs more, keep the library small by other means:
 - **Lower the polynomial degree** (e.g. `--polynomial_degree 1` for kolff2025: all its signals are binary act indicators, so a linear library already covers their effects).
-- **Prune structurally redundant terms** before training (`preprocess_coefficients` in the study models, via `sindy_coefficients_prior_mask`). Squares of binary indicators duplicate the linear term (`x^2 = x`). Products of two signals from a mutually exclusive group vanish (`x_i · x_j = 0`, e.g. one-hot act indicators, or `is_adjacent`/`is_opposite` in eckstein2026).
+- **Prune structurally redundant terms** before training (`BaseModel.mask_redundant_terms`). Squares of binary indicators duplicate the linear term (`x^2 = x`). Products of two signals from a mutually exclusive group vanish (`x_i · x_j = 0`, e.g. one-hot act indicators, or `is_adjacent`/`is_opposite` in eckstein2026).
 
 ### 3. Precompute Non-Polynomial Transforms in the Forward Pass
 

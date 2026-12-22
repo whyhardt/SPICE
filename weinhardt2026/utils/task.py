@@ -1,148 +1,119 @@
+"""Simulating a fitted model in its study's task (posterior predictive checks, model identification).
+
+Every study's benchmarking_<study>.py defines ``generate_behavior(model, dataset) -> SpiceDataset``: one run of every
+session of `dataset` with the model's own responses. The studies with discrete choices describe their task as an `Env`
+and run it with `simulate_sessions`; the others replay their outcomes in their own loop.
+"""
+
+from typing import Any
+
+import numpy as np
 import torch
-from typing import Union
 from tqdm import tqdm
 
-from spice import SpiceEstimator, SpiceDataset, BaseModel, dataset_to_csv
+from spice import SpiceDataset
+from weinhardt2026.utils.studies import benchmark_module
+
+
+def simulate(study: str, model: Any, dataset: SpiceDataset, seed: int) -> SpiceDataset:
+    """Simulate one run of a dataset with the study's own simulation. SPICE runs in the mode set by the caller.
+
+    Args:
+        study (str): Name of the study.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, W, F)): Real sessions to simulate.
+        seed (int): Seed of the simulation.
+
+    Returns:
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions.
+    """
+    torch.manual_seed(seed)
+    return benchmark_module(study).generate_behavior(model, dataset)
 
 
 class Env:
-    """Base class for task environments used in generative benchmarking.
+    """A task, processing all sessions (participant x block) in parallel."""
 
-    Subclasses implement the task-specific reward mechanics via `reset()` and `step()`.
-    Both methods operate on batched sessions (one entry per session = participant x block).
-    """
-
-    def __init__(self, n_actions: int, n_participants: int, n_blocks: int):
-        self.n_actions = n_actions
-        self.n_participants = n_participants
-        self.n_blocks = n_blocks
-
-    @property
-    def n_sessions(self) -> int:
-        return self.n_participants * self.n_blocks
-
-    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor = None) -> None:
-        """Reset environment for all sessions.
+    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor) -> None:
+        """Start all sessions.
 
         Args:
-            block_ids: (n_sessions,) block index per session (values from dataset metadata).
-            participant_ids: (n_sessions,) participant index per session.
+            block_ids (torch.Tensor, int, (n_sessions,)): Block of every session, as in the metadata of the dataset.
+            participant_ids (torch.Tensor, int, (n_sessions,)): Participant of every session, as in the metadata of the
+                dataset.
+
+        Raises:
+            NotImplementedError: Always; every environment replaces this method.
         """
-        pass
+        raise NotImplementedError
 
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Process one trial for all sessions.
+    def step(self, action: torch.Tensor) -> torch.Tensor:
+        """Advance all sessions by one trial. An environment returns the observation (n_sessions, n_features): the
+        columns of the dataset between the actions and the metadata.
 
         Args:
-            action: (n_sessions,) integer action indices.
+            action (torch.Tensor, int, (n_sessions,)): Chosen actions.
 
-        Returns:
-            reward: (n_sessions,) float reward per session.
-            terminated: (n_sessions,) bool termination flags.
+        Raises:
+            NotImplementedError: Always; every environment replaces this method.
         """
         raise NotImplementedError
 
 
 @torch.no_grad()
-def generate_behavior(
-    dataset: SpiceDataset,
-    model: Union[SpiceEstimator, torch.nn.Module],
-    environment: Env,
-    save_dataset: str = None,
-    kwargs_dataset: dict = None,
-    ) -> SpiceDataset:
-    """Generate synthetic behavioral data by running a model through a task environment.
-
-    Replays the experimental structure from `dataset` (same sessions, trial counts, metadata)
-    but with model-generated actions and environment-generated rewards.
+def simulate_sessions(model: Any, dataset: SpiceDataset, environment: Env) -> SpiceDataset:
+    """Simulate the sessions of a dataset (same trial counts and metadata) with the model's actions and the
+    environment's observations. The first action is uniformly random because the model has seen no trial yet.
 
     Args:
-        dataset: Original dataset (used for structure: session count, trial count, metadata).
-        model: Fitted model (SpiceEstimator or torch.nn.Module).
-        environment: Task environment that provides rewards given actions.
-        save_dataset: Optional path to save generated dataset as CSV.
-        kwargs_dataset: Optional kwargs forwarded to dataset_to_csv.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): Real sessions.
+        environment (Env): Environment of the task.
 
     Returns:
-        SpiceDataset with generated behavior.
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions, NaN where the real ones are padded.
     """
-    print("Generating behavior...")
-    
-    n_sessions, n_trials, _, n_features = dataset.xs.shape
+    n_sessions, n_trials = dataset.xs.shape[:2]
     n_actions = dataset.n_actions
-    n_rewards = dataset.n_reward_features
+    environment.reset(block_ids=dataset.xs[:, 0, 0, -3].long(), participant_ids=dataset.xs[:, 0, 0, -1].long())
 
-    # Extract metadata from dataset
-    block_ids = dataset.xs[:, 0, 0, -3].long()
-    participant_ids = dataset.xs[:, 0, 0, -1].long()
+    device = model.device if hasattr(model, 'device') else next(model.parameters()).device
+    xs, ys = dataset.xs.clone().to(device), torch.zeros_like(dataset.ys, device=device)
+    padded = torch.isnan(dataset.xs[:, :, 0, 0])
 
-    # Reset environment for all sessions
-    environment.reset(block_ids=block_ids, participant_ids=participant_ids)
-
-    if hasattr(model, 'device'):
-        device = model.device
-    elif hasattr(model, 'parameters'):
-        device = next(model.parameters()).device
-    else:
-        Warning("Could not determine model device. Setting device to cpu.")
-        device = torch.device('cpu')
-
-    # Clone dataset structure (preserves metadata columns)
-    xs_gen = dataset.xs.clone().to(device)
-    ys_gen = torch.zeros_like(dataset.ys, device=device)
-
-    # Valid trial mask from original dataset (NaN = padded / inactive)
-    valid_mask = ~torch.isnan(dataset.xs[:, :, 0, 0])  # (n_sessions, n_trials)
-
-    # Initial action: uniformly random (the model has seen no trial yet)
-    action_idx = torch.randint(n_actions, (n_sessions,), device=device)
+    action = torch.randint(n_actions, (n_sessions,), device=device)
     state = None
-
     for t in tqdm(range(n_trials)):
-        # Get reward from environment
-        observation, _ = environment.step(action_idx.cpu())
-        observation = observation.to(device)
+        xs[:, t, 0, :n_actions] = torch.nn.functional.one_hot(action, n_actions).float()
+        xs[:, t, 0, n_actions:-5] = environment.step(action.cpu()).to(device)
+        xs[padded[:, t], t] = 0     # finite inputs for the model; NaN again at the end
 
-        action_oh = torch.nn.functional.one_hot(action_idx, n_actions).float()
-        xs_gen[:, t, 0, :n_actions] = action_oh
-        xs_gen[:, t, 0, n_actions:-5] = observation
-        
-        # Zero out inactive sessions so they don't affect model state
-        inactive = ~valid_mask[:, t]
-        xs_gen[inactive, t] = 0
+        logits, state = model(xs[:, t:t + 1], state)
+        if logits.dim() == 5:       # SPICE: (members, B, T, W, A)
+            logits = logits.mean(dim=0)
+        action = torch.multinomial(torch.softmax(logits[:, -1, 0, :n_actions], dim=-1), 1).squeeze(-1)
+        ys[:, t, 0, :] = torch.nn.functional.one_hot(action, n_actions).float()
 
-        # Forward pass (single trial)
-        obs = xs_gen[:, t:t+1]  # (B, 1, 1, F)
-        logits, state = model(obs, state)
-        
-        # Normalize logits to (B, A)
-        if logits.dim() == 5:  # BaseModel: (E, B, T, W, A)
-            logits = logits.mean(dim=0)  # ensemble mean (generative uses RNN)
-        if logits.dim() == 4:  # (B, T, W, A)
-            logits_t = logits[:, -1, 0, :n_actions]
-        else:  # (B, T, A)
-            logits_t = logits[:, -1, :n_actions]
+    xs[padded] = float('nan')
+    ys[padded] = float('nan')
+    return SpiceDataset(xs.cpu(), ys.cpu(), n_reward_features=dataset.n_reward_features)
 
-        # Sample next action
-        probs = torch.softmax(logits_t, dim=-1)
-        action_idx = torch.multinomial(probs, 1).squeeze(-1)
 
-        # Store as target (next-action prediction)
-        ys_gen[:, t, 0, :] = torch.nn.functional.one_hot(action_idx, n_actions).float()
+def choices_and_rewards(dataset: SpiceDataset) -> tuple[np.ndarray, np.ndarray]:
+    """Read the choices and rewards from a dataset.
 
-    # Restore NaN padding for inactive trials
-    for t in range(n_trials):
-        inactive = ~valid_mask[:, t]
-        xs_gen[inactive, t] = float('nan')
-        ys_gen[inactive, t] = float('nan')
+    Args:
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): Data.
 
-    xs_gen = xs_gen.cpu()
-    ys_gen = ys_gen.cpu()
-
-    dataset_gen = SpiceDataset(xs_gen, ys_gen, n_reward_features=n_rewards)
-
-    if save_dataset is not None:
-        dataset_to_csv(dataset_gen, save_dataset, **(kwargs_dataset or {}))
-
-    print("Done generating behavior.")
-    return dataset_gen
+    Returns:
+        choices (np.ndarray, float, (n_sessions, n_trials)): Index of the chosen action; NaN where padded.
+        rewards (np.ndarray, float, (n_sessions, n_trials)): Reward, summed over the reward columns; NaN where padded.
+    """
+    xs = dataset.xs[:, :, 0]
+    padded = torch.isnan(xs[..., 0])
+    n_actions = dataset.n_actions
+    choices = xs[..., :n_actions].argmax(dim=-1).float()
+    rewards = xs[..., n_actions:n_actions + dataset.n_reward_features].nan_to_num(0.).sum(dim=-1)
+    choices[padded] = float('nan')
+    rewards[padded] = float('nan')
+    return choices.numpy(), rewards.numpy()

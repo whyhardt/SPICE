@@ -11,8 +11,18 @@ import torch
 # 3) VALUE FORGETTING OVER TIME FOR NOT-CHOSEN ACTION
 # -------------------------------------------------------------------------------
 
-def reward_prediction_error_update(value_reward, learning_rate, reward):
-    """Delta rule: the new reward-based value of the chosen option."""
+def reward_prediction_error_update(value_reward: torch.Tensor, learning_rate: torch.Tensor,
+                                   reward: torch.Tensor) -> torch.Tensor:
+    """Delta rule: the new reward-based value of the chosen option.
+
+    Args:
+        value_reward (torch.Tensor, float, (W, E, B, I)): Current value.
+        learning_rate (torch.Tensor, float, broadcastable to value_reward): Learning rate.
+        reward (torch.Tensor, float, broadcastable to value_reward): Reward.
+
+    Returns:
+        value_reward (torch.Tensor, float, (W, E, B, I)): New value.
+    """
     return value_reward + learning_rate * (reward - value_reward)
 
 
@@ -39,6 +49,11 @@ CONFIG = SpiceConfig(
 class SpiceModel(BaseModel):
     
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
 
         # participant embedding: only used for the inverse temperature
@@ -48,12 +63,18 @@ class SpiceModel(BaseModel):
         self.setup_module(key_module='learning_rate_reward', input_size=2, embedding_size=0)
         self.setup_module(key_module='value_reward_not_chosen', input_size=0, embedding_size=0)
         
-    def forward(self, inputs, prev_state=None):
-        """Forward pass of the RNN
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
         Args:
-            inputs (torch.Tensor): includes all necessary inputs (action, reward, participant id) to the RNN to let it compute the next action
-            prev_state (Tuple[torch.Tensor], optional): That's the previous memory state of the RNN containing the reward-based value. Defaults to None.
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
         """
         
         # First, we have to initialize all the inputs and outputs (i.e. logits)

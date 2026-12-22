@@ -69,6 +69,12 @@ class SpiceModel(BaseModel):
     """
     
     def __init__(self, reward_binary: bool = False, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            reward_binary (bool): Rewards are 0/1: their powers are left out of the candidate terms.
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
         
         dropout = 0.1
@@ -86,7 +92,19 @@ class SpiceModel(BaseModel):
         
         self.preprocess_coefficients(reward_binary=reward_binary)
         
-    def forward(self, inputs, prev_state=None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
+        """
         spice_signals = self.init_forward_pass(inputs, prev_state)
 
         # perform time-invariant computations
@@ -181,6 +199,12 @@ class SpiceModel(BaseModel):
         return spice_signals.logits, self.get_state()
     
     def preprocess_coefficients(self, reward_binary: bool = True):
+        """Take powers of 0/1 signals out of the candidate terms (x^2 = x): always those of the choices, those of the
+        rewards if they are binary.
+
+        Args:
+            reward_binary (bool): Rewards are 0/1.
+        """
         # remove unnecessary candidate terms, e.g. polynomials of binary signals
         # if reward_binary: reward[t] = reward[t]^2 -> presence[reward[t]^2] = 0
         # accounts for ALL control signals in workingmemory model if reward is binary; else only choice signals

@@ -29,6 +29,7 @@ requires-python = ">=3.11"
 dependencies = [
     "numpy==1.26.4",
     "pandas==2.2.3",
+    "scipy==1.15.2",
     "matplotlib==3.10.1",
     "scikit-learn==1.7.0",
     "torch==2.7.1",
@@ -36,41 +37,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-analysis = [
-    "scipy==1.15.2",
-    "seaborn==0.13.2",
-    "jax==0.4.35",
-    "numpyro==0.15.3",
-    "arviz==0.20.0",
-    "adabelief-pytorch==0.2.1",
-    "joblib==1.5.1",
-    "statsmodels==0.14.4",
-    "loss-landscapes==3.0.6"
+# the paper's analyses (weinhardt2026/) and the tests
+paper = [
+    "statsmodels==0.14.4"
 ]
 dev = [
-    "pytest==8.4.1",
-    "pytest-cov>=4.0.0",
-    "black>=23.0.0",
-    "flake8>=6.0.0",
-    "mypy>=1.0.0",
-    "isort>=5.0.0"
-]
-all = [
-    "scipy==1.15.2",
-    "seaborn==0.13.2",
-    "jax==0.4.35",
-    "numpyro==0.15.3",
-    "arviz==0.20.0",
-    "adabelief-pytorch==0.2.1",
-    "joblib==1.5.1",
-    "statsmodels==0.14.4",
-    "loss-landscapes==3.0.6",
-    "pytest==8.4.1",
-    "pytest-cov>=4.0.0",
-    "black>=23.0.0",
-    "flake8>=6.0.0",
-    "mypy>=1.0.0",
-    "isort>=5.0.0"
+    "pytest==8.4.1"
 ]
 
 [project.urls]
@@ -83,22 +55,3 @@ include = ["spice", "spice.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
-python_classes = ["Test*"]
-python_functions = ["test_*"]
-addopts = "--verbose --cov=spice --cov-report=term-missing"
-
-[tool.black]
-line-length = 100
-target-version = ["py311"]
-
-[tool.isort]
-profile = "black"
-line_length = 100
-multi_line_output = 3
-
-[tool.mypy]
-python_version = "3.11"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true 

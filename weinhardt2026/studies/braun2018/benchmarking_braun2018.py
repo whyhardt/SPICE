@@ -1,51 +1,11 @@
-import sys
+"""braun2018: the benchmark (expected value of control) and the simulation of the task."""
+
+from typing import Any
 
 import torch
-from typing import Union
 
-from spice import SpiceEstimator, SpiceDataset, csv_to_dataset, split_data_along_blockdim
-
-sys.path.append('../../..')
-from weinhardt2026.utils.task import Env, generate_behavior as _generate_behavior
-from weinhardt2026.studies.braun2018.spice_braun2018 import CONFIG
-
-
-def get_dataset(path_data: str = None, test_blocks: tuple[int] = None, verbose: bool = False) -> tuple[SpiceDataset, SpiceDataset, dict]:
-
-    if path_data is None:
-        path_data = 'data/braun2018.csv'
-
-    dataset = csv_to_dataset(
-        file=path_data,
-        df_participant_id='subject',
-        df_choice='transcode',
-        df_feedback=None,
-        df_block='block',
-        additional_inputs=CONFIG.additional_inputs,
-        timeshift_additional_inputs=(-1, -1, -1),
-    )
-
-    n_participants = dataset.n_participants
-    n_actions = dataset.n_actions
-
-    if verbose:
-        print(f"Shape of dataset: {dataset.xs.shape}")
-        print(f"Number of participants: {n_participants}")
-        print(f"Number of actions in dataset: {n_actions}")
-
-    if test_blocks is None:
-        test_blocks = (3, 6, 9)
-    if test_blocks:
-        dataset_train, dataset_test = split_data_along_blockdim(dataset, test_blocks)
-    else:
-        dataset_train = dataset_test = dataset
-
-    info_dataset = {
-        'n_participants': n_participants,
-        'n_actions': n_actions,
-    }
-
-    return dataset_train, dataset_test, info_dataset
+from spice import SpiceDataset
+from weinhardt2026.utils.task import Env, simulate_sessions
 
 
 class ExpectedValueControl(torch.nn.Module):
@@ -76,7 +36,7 @@ class ExpectedValueControl(torch.nn.Module):
 
     Output
     ------
-    logits : (T, 1, B, n_actions) or (B, T, 1, n_actions) if batch_first
+    logits : (B, T, 1, n_actions)
         EVC scores for [repeat, switch]
     """
 
@@ -84,13 +44,17 @@ class ExpectedValueControl(torch.nn.Module):
         self,
         n_actions: int = 2,
         n_participants: int = 1,
-        batch_first: bool = True,
     ):
+        """Create the parameters, one value per participant.
+
+        Args:
+            n_actions (int): Number of actions (repeat, switch).
+            n_participants (int): Number of participants P.
+        """
         super().__init__()
 
         self.n_actions = n_actions
         self.n_participants = n_participants
-        self.batch_first = batch_first
         self.n_blocks = 12
 
         # --- learnable parameters (raw; transformed via properties) ----------
@@ -103,24 +67,47 @@ class ExpectedValueControl(torch.nn.Module):
     # --- parameter transforms ------------------------------------------------
 
     @property
-    def beta_reward(self):
-        """Reward sensitivity — strictly positive."""
+    def beta_reward(self) -> torch.Tensor:
+        """Reward sensitivity.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0.001, 20].
+        """
         return torch.nn.functional.softplus(self.beta_reward_raw).clamp(1e-3, 20.0)
 
     @property
-    def beta_cost(self):
-        """Base switch cost — non-negative."""
+    def beta_cost(self) -> torch.Tensor:
+        """Base switch cost.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0, 20].
+        """
         return torch.nn.functional.softplus(self.beta_cost_raw).clamp(0.0, 20.0)
 
     @property
-    def beta_fatigue(self):
-        """Fatigue coefficient — non-negative (switch cost can only grow over time)."""
+    def beta_fatigue(self) -> torch.Tensor:
+        """Growth of the switch cost over the blocks.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values in [0, 20].
+        """
         return torch.nn.functional.softplus(self.beta_fatigue_raw).clamp(0.0, 20.0)
 
     # --- forward pass --------------------------------------------------------
 
-    def forward(self, inputs, *args, **kwargs):
-        (value_differences, t_norms), participant_ids, logits = self._init_forward_pass(inputs, self.batch_first)
+    def forward(self, inputs: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, dict]:
+        """Predict the next decision of every trial.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            *args (Any): Ignored (the model has no state).
+            **kwargs (Any): Ignored.
+
+        Returns:
+            logits (torch.Tensor, float, (B, T, 1, 2)): Logits of repeat and switch.
+            state (dict): Empty.
+        """
+        (value_differences, t_norms), participant_ids, logits = self._init_forward_pass(inputs)
 
         # value_differences : (T, B)  dV = V_other - V_current
         # t_norms           : (T, B)  fatigue signal in (0, 1]
@@ -134,14 +121,24 @@ class ExpectedValueControl(torch.nn.Module):
         logits[..., 1] = beta_r * value_differences - (beta_c + beta_f * t_norms)
 
         logits = logits.unsqueeze(1)                         # (T, 1, B, n_actions)
-        if self.batch_first:
-            logits = logits.permute(2, 0, 1, 3)             # (B, T, 1, n_actions)
+        logits = logits.permute(2, 0, 1, 3)             # (B, T, 1, n_actions)
 
         return logits, {}   # stateless model: return empty state dict
 
-    def _init_forward_pass(self, inputs, batch_first):
-        if batch_first:
-            inputs = inputs.permute(1, 2, 0, 3)
+    def _init_forward_pass(self,
+                           inputs: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Read the signals of the model from the inputs.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features.
+
+        Returns:
+            signals (tuple[torch.Tensor, torch.Tensor], float, (T, B) each): Value of the other minus the current task;
+                block divided by the number of blocks.
+            participant_ids (torch.Tensor, int, (B,)): Participant of every session.
+            logits (torch.Tensor, float, (T, B, 2)): Zeros, to be filled.
+        """
+        inputs = inputs.permute(1, 2, 0, 3)
         inputs = inputs[:, 0]           # drop layer dim -> (T, B, features)
         inputs = inputs.nan_to_num(0.)
 
@@ -160,8 +157,12 @@ class ExpectedValueControl(torch.nn.Module):
 
         return (value_differences, t_norms), participant_ids, logits
 
-    def count_parameters(self):
-        """Free parameters per participant: beta_reward, beta_cost, beta_fatigue."""
+    def count_parameters(self) -> int:
+        """Count the free parameters per participant: beta_reward, beta_cost, beta_fatigue.
+
+        Returns:
+            n_parameters (int): 3.
+        """
         return 3
 
 
@@ -180,17 +181,19 @@ class EnvironmentBraun2018(Env):
         1 = switch (perform the other task)
 
     Observation: [difference, current_decreased, other_increased].
-    Returns the raw observation from the current step (no buffering).
-    The timeshift is applied by get_dataset via timeshift_additional_inputs=(-1,-1,-1)
-    when loading the saved CSV.
+    Returns the raw observation from the current step; in the data the columns are shifted by one trial instead
+    (timeshift_additional_inputs, utils/studies.py).
 
     Sessions are processed in parallel: one session per (participant, block).
     """
 
-    def __init__(self, n_actions: int, n_participants: int, n_blocks: int):
-        super().__init__(n_actions, n_participants, n_blocks)
+    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor) -> None:
+        """Start all blocks: both tasks are worth 5 points.
 
-    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor = None) -> None:
+        Args:
+            block_ids (torch.Tensor, int, (n_sessions,)): Block of every session.
+            participant_ids (torch.Tensor, int, (n_sessions,)): Participant of every session.
+        """
         n = block_ids.shape[0]
         # Absolute task values (A and B are arbitrary labels)
         self.value_A = torch.full((n,), 5.0)
@@ -198,16 +201,15 @@ class EnvironmentBraun2018(Env):
         # Track which task is "current" (was last selected)
         self.current_is_A = torch.ones(n, dtype=torch.bool)
 
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Process one trial for all sessions.
+    def step(self, action: torch.Tensor) -> torch.Tensor:
+        """Advance all sessions by one trial: the task is repeated or switched, then the task values may change.
 
         Args:
-            action: (n_sessions,) — 0 = repeat, 1 = switch.
+            action (torch.Tensor, int, (n_sessions,)): 0 = repeat, 1 = switch.
 
         Returns:
-            observation: (n_sessions, 3) — [difference, current_decreased, other_increased]
-                         from the current step.
-            terminated:  (n_sessions,) always False.
+            observation (torch.Tensor, float, (n_sessions, 3)): [difference, current_decreased, other_increased] after
+                this trial.
         """
         n = action.shape[0]
 
@@ -237,48 +239,17 @@ class EnvironmentBraun2018(Env):
         difference = new_other - new_current
         observation = torch.stack([difference, cur_decreased, oth_increased], dim=-1)
 
-        terminated = torch.zeros(n, dtype=torch.bool)
-        return observation, terminated
+        return observation
 
 
-def generate_behavior(
-    model: Union[SpiceEstimator, torch.nn.Module],
-    path_data: str = None,
-    dataset: SpiceDataset = None,
-    save_dataset: str = None,
-) -> SpiceDataset:
-    """Generate synthetic behavior for the Braun 2018 rVTS task.
+def generate_behavior(model: Any, dataset: SpiceDataset) -> SpiceDataset:
+    """Simulate the task with a model.
 
     Args:
-        model: Fitted model (SpiceEstimator or torch.nn.Module).
-        path_data: Path to the original CSV data file.
-        dataset: Pre-loaded SpiceDataset (used if provided, otherwise loaded from path_data).
-        save_dataset: Optional path to save the generated dataset as CSV.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): Real sessions.
 
     Returns:
-        SpiceDataset with model-generated behavior.
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions.
     """
-    if dataset is None:
-        dataset, _, _ = get_dataset(path_data=path_data, test_blocks=())
-
-    n_blocks = len(dataset.xs[:, 0, 0, -3].unique())
-
-    environment = EnvironmentBraun2018(
-        n_actions=dataset.n_actions,
-        n_participants=dataset.n_participants,
-        n_blocks=n_blocks,
-    )
-
-    return _generate_behavior(
-        dataset=dataset,
-        model=model,
-        environment=environment,
-        save_dataset=save_dataset,
-        kwargs_dataset=dict(
-            df_participant_id='subject',
-            df_choice='transcode',
-            df_feedback='reward',
-            df_block='block',
-            additional_inputs=CONFIG.additional_inputs,
-        ),
-    )
+    return simulate_sessions(model, dataset, EnvironmentBraun2018())

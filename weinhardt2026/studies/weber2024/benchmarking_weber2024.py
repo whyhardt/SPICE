@@ -1,4 +1,4 @@
-"""weber2024 (frame resolution): data loading, the benchmark and the GRU baseline (spice_weber2024.py for the conventions).
+"""weber2024 (frame resolution): the benchmark, the GRU baseline and behavior generation (spice_weber2024.py for the conventions).
 
 Benchmark (`ChangePointMoveModel`): the frame-level counterpart of foucault2026's change-point model
 (benchmarking_foucault2026.BayesianObserverModel), with the paper's per-beam response (P(move), von Mises landing)
@@ -8,7 +8,7 @@ replaced by a choice among the three moves of every frame.
         change-point rate (HAZARD) and the beam s.d. inferred among the task's two levels (NOISE_SD). After every beam,
         the ideal shield location A_t is the location that maximizes the expected catch of the next beam
         (`ideal_locations`). It is computed once per beam from each block's first beam (`ideal_location_column`,
-        data_raw/data_processing.py, column 'ideal_location') and is the aim of every frame of the beam.
+        data_weber2024.py, column 'ideal_location') and is the aim of every frame of the beam.
     Response (per frame f, softmax over [-1, stay, +1], stay anchored at logit 0): for a move a in {-1, +1},
         z_a = bias + beta_distance * a * wrap(A_t - s_f) / 180 + beta_continue * [m_f = a] + beta_reverse * [m_f = -a]
               + beta_duration * d_a
@@ -24,96 +24,28 @@ GRU (`FrameGRU`): one GRU step per step (FRAMES_PER_BIN frames), over every sess
 is skipped, so the hidden state runs on from a beam's last frame into the next beam's onset). Inputs per frame: the
 move into the frame (one-hot), shield and beam (sin, cos), onset indicator, frames since onset (/ 60, at most 1),
 laser_caught, volatility and stochasticity; never the hidden mean or the learner's ideal location. Output: logits of
-the next move [-1, stay, +1], scored by spice_weber2024.log_likelihood.
+the next move [-1, stay, +1], scored by config_weber2024.log_likelihood.
 """
 
-import os
+from typing import Any
 
-import numpy as np
-import pandas as pd
 import torch
 import torch.nn as nn
+from tqdm import tqdm
 
-from spice import SpiceDataset, csv_to_dataset, split_data_along_blockdim
+from spice import SpiceDataset
 
-from weinhardt2026.studies.weber2024.spice_weber2024 import (
-    AI, ANGLE_SCALE, DATA_KWARGS, DIRECTIONS, FRAMES_PER_BIN, MAX_FRAMES, N_ACTIONS, STAY, log_likelihood,
-    move_duration, prepare_dataset,
+from weinhardt2026.studies.weber2024.config_weber2024 import log_likelihood
+from weinhardt2026.studies.weber2024.data_weber2024 import (
+    AI, CATCH_HALF_WIDTH, FRAMES_PER_BIN, MAX_FRAMES, N_ACTIONS, STAY, next_step_targets,
 )
+from weinhardt2026.studies.weber2024.spice_weber2024 import ANGLE_SCALE, DIRECTIONS, move_duration
 from weinhardt2026.utils.circular_response import wrap_degrees
 from weinhardt2026.utils.mle import BoundedParameter, fit
+from weinhardt2026.utils.studies import DEVICE
 
-
-TEST_BLOCKS = (3, 5, 9, 12)     # of 0-15: every volatility x stochasticity cell once per participant
-PATH_DATA = 'weinhardt2026/studies/weber2024/data/weber2024.csv'
-# csv_to_dataset takes minutes on 5M frames; one cache per resolution
-PATH_CACHE = f'weinhardt2026/studies/weber2024/data/weber2024_frames{MAX_FRAMES}_bin{FRAMES_PER_BIN}.pt'
 
 FRAME_SCALE = float(MAX_FRAMES)  # longest beam (frames)
-
-
-# The task's generative process (estimated from the data: change points per beam 0.034 / 0.091, beam s.d. 10.2 / 20.3)
-HAZARD = {0: 1 / 30, 1: 1 / 11}     # change-point rate per beam, by volatility
-NOISE_SD = (10., 20.)               # beam s.d. (degrees), by stochasticity
-CATCH_HALF_WIDTH = 10.              # degrees: the shield is 20 degrees wide
-GRID_STEP = 1.                      # degrees
-
-
-# -------------------------------------------------------------------------------------------
-# NORMATIVE LEARNER (no free parameters): ideal shield location after every beam
-# -------------------------------------------------------------------------------------------
-
-@torch.no_grad()
-def ideal_locations(laser: torch.Tensor, hazard: torch.Tensor) -> torch.Tensor:
-    """The change-point learner's ideal shield location after every beam.
-
-    Args:
-        laser: (B, T) beam positions in degrees, NaN after a block's end.
-        hazard: (B,) change-point rate per beam of each block.
-    Returns:
-        (B, T) ideal locations in degrees (NaN where padded).
-    """
-    grid = torch.arange(0., 360., GRID_STEP, dtype=torch.float64)                       # (S,)
-    sd = torch.tensor(NOISE_SD, dtype=torch.float64)                                    # (L,)
-    n_blocks, n_beams = laser.shape
-    prior = torch.full((n_blocks, len(sd), len(grid)), 1. / (len(sd) * len(grid)), dtype=torch.float64)
-    offsets = wrap_degrees(grid)                                                        # catch kernel per offset
-    normal = torch.distributions.Normal(torch.tensor(0., dtype=torch.float64), 1.)
-    catch_kernel = normal.cdf((offsets + CATCH_HALF_WIDTH) / sd[:, None]) - normal.cdf((offsets - CATCH_HALF_WIDTH) / sd[:, None])
-    catch_kernel_fft = torch.fft.rfft(catch_kernel, dim=-1)                             # (L, S/2+1)
-    hazard = hazard.to(torch.float64)[:, None, None]
-
-    ideal = torch.full((n_blocks, n_beams), float('nan'), dtype=torch.float64)
-    for t in range(n_beams):
-        valid = ~torch.isnan(laser[:, t])
-        x = laser[:, t].nan_to_num(0.).to(torch.float64)
-        # 1. inference: (B, L, S)
-        log_likelihood = -0.5 * (wrap_degrees(x[:, None, None] - grid) / sd[:, None]) ** 2 - torch.log(sd)[:, None]
-        log_posterior = log_likelihood + torch.log(prior.clamp(min=1e-300))
-        posterior = torch.exp(log_posterior - log_posterior.amax(dim=(1, 2), keepdim=True))
-        posterior = posterior / posterior.sum(dim=(1, 2), keepdim=True)
-        # 2. prediction: a change point redraws the mean uniformly and keeps the noise level
-        predicted = (1 - hazard) * posterior + hazard * posterior.sum(dim=2, keepdim=True) / len(grid)
-        prior = torch.where(valid[:, None, None], predicted, prior)
-        # 3. response: expected catch of the next beam per location, its argmax
-        expected_catch = torch.fft.irfft((torch.fft.rfft(predicted, dim=-1) * catch_kernel_fft).sum(dim=1),
-                                         n=len(grid), dim=-1)
-        ideal[:, t] = torch.where(valid, grid[expected_catch.argmax(dim=-1)], ideal[:, t])
-    return ideal.float()
-
-
-def ideal_location_column(df: pd.DataFrame) -> np.ndarray:
-    """The learner's ideal location for every row of the beam table (rows of a block in beam order, as
-    data_raw/data_processing.py writes them; each block from its first beam)."""
-    keys = ['participant', 'block']
-    position = df.groupby(keys, sort=False).cumcount().to_numpy()
-    block_index = df.groupby(keys, sort=False).ngroup().to_numpy()
-    n_blocks, n_beams = block_index.max() + 1, position.max() + 1
-    laser = torch.full((n_blocks, n_beams), float('nan'))
-    laser[block_index, position] = torch.tensor(df['laserRotation'].to_numpy(), dtype=torch.float32)
-    volatility = df.groupby(keys, sort=False)['volatility'].first().to_numpy()
-    hazard = torch.tensor([HAZARD[int(v)] for v in volatility])
-    return ideal_locations(laser, hazard)[block_index, position].numpy()
 
 
 # -------------------------------------------------------------------------------------------
@@ -121,7 +53,14 @@ def ideal_location_column(df: pd.DataFrame) -> np.ndarray:
 # -------------------------------------------------------------------------------------------
 
 def compact_order(valid: torch.Tensor) -> torch.Tensor:
-    """(B, L) validity -> (B, L) indices that put every row's valid positions first, in order."""
+    """Sort the valid positions of every row to the front, in their order.
+
+    Args:
+        valid (torch.Tensor, bool, (B, L)): The position holds data.
+
+    Returns:
+        order (torch.Tensor, int, (B, L)): Indices of the sorted positions.
+    """
     return torch.argsort((~valid).int(), dim=1, stable=True)
 
 
@@ -136,10 +75,17 @@ MOVE_PARAMETERS = {
 
 
 def move_steps_of_sessions(xs: torch.Tensor, state: dict = None) -> tuple[torch.Tensor, dict]:
-    """Steps the shield has been moving in its current direction without a break, at every step of every session
-    (0 at rest), continuing the move of the state's last step ({'move_steps': (B,), 'move': (B,)}, None: at rest).
+    """Count the steps that the shield has been moving in its current direction without a break, at every step of every
+    session.
 
-    xs: (B, T, W, F) with NaN padding; returns (B, T, W) and the state after the last valid step.
+    Args:
+        xs (torch.Tensor, float, (B, T, W, F)): Input features; NaN where padded.
+        state (dict[str, torch.Tensor] | None, 'move_steps' and 'move': (B,)): Last step of the previous call, whose
+            move is continued. None: at rest.
+
+    Returns:
+        steps (tuple[torch.Tensor, dict], float, (B, T, W)): Number of steps; 0 at rest and where padded.
+        state (tuple[torch.Tensor, dict], 'move_steps' and 'move': (B,)): State after the last valid step.
     """
     B, T, W, F = xs.shape
     flat = xs.reshape(B, T * W, F)
@@ -170,10 +116,15 @@ class ChangePointMoveModel(nn.Module):
 
     forward(xs, state) -> (logits (B, T, W, 3) of the moves [-1, stay, +1], state); the aim is precomputed per beam,
     the state carries only the current move (`move_steps_of_sessions`), so it runs on whole sessions or frame by
-    frame (simulation_weber2024.rollout) alike.
+    frame (`generate_behavior`) alike.
     """
 
     def __init__(self, n_participants: int = 1):
+        """Create the parameters (MOVE_PARAMETERS), one value per participant.
+
+        Args:
+            n_participants (int): Number of participants P.
+        """
         super().__init__()
         self.n_participants = n_participants
         self.n_actions = N_ACTIONS
@@ -185,10 +136,29 @@ class ChangePointMoveModel(nn.Module):
         self.register_buffer('directions', torch.tensor(DIRECTIONS), persistent=False)
 
     def parameter(self, name: str, participant_ids: torch.Tensor) -> torch.Tensor:
-        """(B, 1, 1, 1): one value per session, broadcast over trials, frames and moves."""
+        """Values of one parameter, to be broadcast over trials, frames and moves.
+
+        Args:
+            name (str): Name of the parameter.
+            participant_ids (torch.Tensor, int, (B,)): Participant of every session.
+
+        Returns:
+            value (torch.Tensor, float, (B, 1, 1, 1)): One value per session.
+        """
         return self.parameters_[name](participant_ids)[:, None, None, None]
 
-    def forward(self, xs: torch.Tensor, state=None):
+    def forward(self, xs: torch.Tensor,
+                state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Predict the next move of every step.
+
+        Args:
+            xs (torch.Tensor, float, (B, T, W, F)): Input features, xs of a SpiceDataset.
+            state (dict[str, torch.Tensor] | None, 'move_steps' and 'move': (B,)): State to start from. None: at rest.
+
+        Returns:
+            logits (torch.Tensor, float, (B, T, W, 3)): Logits of the moves [-1, stay, +1]; stay is 0.
+            state (dict[str, torch.Tensor], 'move_steps' and 'move': (B,)): State after the last valid step.
+        """
         participant_ids = xs[:, 0, 0, -1].nan_to_num(0.).long()
         raw, xs = xs, xs.nan_to_num(0.)
         moves = xs[..., :N_ACTIONS]                                                     # one-hot m_f
@@ -203,16 +173,25 @@ class ChangePointMoveModel(nn.Module):
         return logits * self.directions.abs(), state
 
     def count_parameters(self) -> int:
+        """Count the free parameters per participant.
+
+        Returns:
+            n_parameters (int): Number of parameters.
+        """
         return len(self.parameters_)
 
 
-def fit_benchmark(dataset_train: SpiceDataset, n_participants: int = None, seed: int = 0, n_starts: int = 1,
-                  verbose: bool = False) -> ChangePointMoveModel:
-    """Maximum likelihood on the training blocks, all participants at once by full-batch L-BFGS (mle.fit)."""
-    if n_participants is None:
-        n_participants = int(dataset_train.xs[..., -1].nan_to_num(-1).max().item()) + 1
-    model = ChangePointMoveModel(n_participants)
-    return fit(model, dataset_train, log_likelihood, n_starts=n_starts, seed=seed, verbose=verbose)
+def fit_benchmark(dataset_train: SpiceDataset, seed: int = 0) -> ChangePointMoveModel:
+    """Fit the benchmark by maximum likelihood, all participants at once by full-batch L-BFGS (``mle.fit``).
+
+    Args:
+        dataset_train (SpiceDataset, xs: (B, T, W, F)): Training data.
+        seed (int): Seed; without effect, as the only start uses the initial values.
+
+    Returns:
+        model (ChangePointMoveModel): The fitted model.
+    """
+    return fit(ChangePointMoveModel(dataset_train.n_participants), dataset_train, log_likelihood, n_starts=1, seed=seed)
 
 
 # -------------------------------------------------------------------------------------------
@@ -221,8 +200,15 @@ def fit_benchmark(dataset_train: SpiceDataset, n_participants: int = None, seed:
 
 class FrameGRU(nn.Module):
 
-    def __init__(self, n_participants: int, hidden_size: int = 32, embedding_size: int = 8, dropout: float = 0.,
-                 **kwargs):
+    def __init__(self, n_participants: int, hidden_size: int = 32, embedding_size: int = 8, dropout: float = 0.):
+        """Create the layers: linear input layer, GRU, linear output layer and an embedding of the participants.
+
+        Args:
+            n_participants (int): Number of participants P.
+            hidden_size (int): Hidden units.
+            embedding_size (int): Size of the participant embedding.
+            dropout (float): Dropout rate before and after the GRU.
+        """
         super().__init__()
         self.n_actions = N_ACTIONS
         self.n_participants = n_participants
@@ -234,7 +220,15 @@ class FrameGRU(nn.Module):
         self.linear_out = nn.Linear(hidden_size, N_ACTIONS)
 
     def features(self, xs: torch.Tensor) -> torch.Tensor:
-        """(..., F) data -> (..., n_inputs) without the embedding."""
+        """Turn the data into the inputs of the network (without the embedding): the move, sine and cosine of shield and
+        laser, onset, scaled frame, catch and conditions.
+
+        Args:
+            xs (torch.Tensor, float, (..., F)): Input features.
+
+        Returns:
+            features (torch.Tensor, float, (..., 12)): Inputs of the network.
+        """
         xs = xs.nan_to_num(0.)
         shield, laser = (torch.deg2rad(xs[..., AI[name]]) for name in ('shield', 'laser'))
         frame = xs[..., AI['frame']]
@@ -245,8 +239,17 @@ class FrameGRU(nn.Module):
             xs[..., [AI['laser_caught'], AI['volatility'], AI['stochasticity']]],
         ], dim=-1)
 
-    def forward(self, xs: torch.Tensor, state: torch.Tensor = None):
-        """xs: (B, T, W, F) -> logits (B, T, W, 3) and the final hidden state."""
+    def forward(self, xs: torch.Tensor, state: torch.Tensor = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict the next move of every step. Padded steps are skipped.
+
+        Args:
+            xs (torch.Tensor, float, (B, T, W, F)): Input features, xs of a SpiceDataset.
+            state (torch.Tensor | None, (1, B, hidden_size)): Hidden state to start from. None: 0.
+
+        Returns:
+            logits (torch.Tensor, float, (B, T, W, 3)): Logits of the moves [-1, stay, +1]; 0 where padded.
+            state (torch.Tensor, float, (1, B, hidden_size)): Hidden state after the longest session's last step.
+        """
         B, T, W, F = xs.shape
         flat = xs.reshape(B, T * W, F)
         valid = ~torch.isnan(flat[..., :N_ACTIONS]).any(dim=-1)
@@ -265,23 +268,58 @@ class FrameGRU(nn.Module):
 
 
 # -------------------------------------------------------------------------------------------
-# DATA
+# BEHAVIOR GENERATION
 # -------------------------------------------------------------------------------------------
 
-def load_dataset(path_data: str = PATH_DATA, path_cache: str = PATH_CACHE) -> SpiceDataset:
-    """The frame-level dataset with next-frame targets (cached as a tensor file next to the CSV)."""
-    if path_cache is not None and os.path.exists(path_cache) and os.path.getmtime(path_cache) > os.path.getmtime(path_data):
-        xs, ys = torch.load(path_cache)
-        return SpiceDataset(xs, ys, n_reward_features=0)
-    dataset = prepare_dataset(csv_to_dataset(file=pd.read_csv(path_data), **DATA_KWARGS))
-    if path_cache is not None:
-        torch.save((dataset.xs, dataset.ys), path_cache)
-    return dataset
+@torch.no_grad()
+def generate_behavior(model: Any, dataset: SpiceDataset) -> SpiceDataset:
+    """Simulate every session once: the real beams (positions, onsets, durations) are the environment.
 
+    The model starts from the session's real first shield position and key state. At every step it samples the next move
+    from its logits, the shield moves by -1, 0 or +1 degree per frame (the key held through the step), and a beam counts
+    as caught if it lands within CATCH_HALF_WIDTH of the simulated shield at its onset.
 
-def get_dataset(path_data: str = None, test_blocks: tuple[int] = TEST_BLOCKS) -> tuple[SpiceDataset, SpiceDataset]:
-    """Train/test split of the study's data (cached), or of another frame CSV (path_data, e.g. simulated; not cached)."""
-    dataset = load_dataset() if path_data is None else load_dataset(path_data, path_cache=None)
-    if test_blocks is not None:
-        return split_data_along_blockdim(dataset, list(test_blocks))
-    return dataset, None
+    Args:
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_beams, W, F)): Real sessions.
+
+    Returns:
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions, NaN where the real ones are padded.
+    """
+    if isinstance(model, nn.Module):
+        model.to(DEVICE)
+    generator = torch.Generator(device=DEVICE).manual_seed(int(torch.randint(2 ** 31 - 1, (1,)).item()))
+
+    # every session's valid steps in order, (B, L, F)
+    B, T, W, F = dataset.xs.shape
+    flat = dataset.xs.reshape(B, T * W, F)
+    valid = ~torch.isnan(flat[..., :N_ACTIONS]).any(dim=-1)
+    lengths = valid.sum(dim=1)
+    order = compact_order(valid)[:, :int(lengths.max())].unsqueeze(-1).expand(-1, -1, F)
+    steps = flat.gather(1, order).to(DEVICE)
+    simulated = steps.clone()
+
+    shield = steps[:, 0, AI['shield']].clone()
+    move = steps[:, 0, :N_ACTIONS].argmax(dim=-1)
+    caught = steps[:, 0, AI['laser_caught']].clone()
+    state = None
+    for step in tqdm(range(steps.shape[1])):
+        row = steps[:, step].nan_to_num(0.)
+        onset = row[:, AI['frame']] == 0
+        hit = wrap_degrees(row[:, AI['laser']] - shield).abs() <= CATCH_HALF_WIDTH
+        caught = torch.where(onset, hit.float(), caught)
+        row[:, :N_ACTIONS] = torch.nn.functional.one_hot(move, N_ACTIONS).float()
+        row[:, AI['shield']] = shield
+        row[:, AI['laser_caught']] = caught
+        simulated[:, step, :N_ACTIONS + len(AI)] = row[:, :N_ACTIONS + len(AI)]
+
+        logits, state = model(row[:, None, None], state)
+        if logits.dim() == 5:       # SPICE: (members, B, T, W, A)
+            logits = logits.mean(dim=0)
+        move = torch.multinomial(torch.softmax(logits[:, 0, 0], dim=-1), 1, generator=generator)[:, 0]
+        shield = (shield + FRAMES_PER_BIN * (move - STAY).float()) % 360.
+
+    simulated = simulated.cpu()
+    simulated[torch.arange(simulated.shape[1])[None] >= lengths[:, None]] = float('nan')
+    xs = flat.clone().scatter_(1, order, simulated).reshape(B, T, W, F)
+    return SpiceDataset(xs, next_step_targets(xs, N_ACTIONS), n_reward_features=0)

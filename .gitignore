@@ -73,3 +73,5 @@ weinhardt2026/studies/*/data/*.pt
 # Exceptions
 slurm_jobs/*
 weinhardt2026/studies/*/figures/*
+# Archived files (archive/README.md)
+/archive/

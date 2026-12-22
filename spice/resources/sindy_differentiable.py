@@ -4,22 +4,19 @@ Based on SINDy-SHRED approach: sparse coefficients learned during RNN training.
 """
 
 import torch
-import torch.nn as nn
-import numpy as np
-from typing import List, Tuple, Iterable
+from typing import List, Iterable
 from itertools import combinations_with_replacement
 
 
 def compute_library_size(n_features: int, degree: int) -> int:
-    """
-    Compute the number of terms in a polynomial library.
+    """Number of terms of a polynomial library.
 
     Args:
-        n_features: Number of input features (state + controls)
-        degree: Maximum polynomial degree
+        n_features (int): Number of input features (state and controls).
+        degree (int): Highest polynomial degree.
 
     Returns:
-        Number of library terms
+        size (int): Number of terms, including the constant.
     """
     size = 0
     for d in range(degree + 1):
@@ -29,15 +26,14 @@ def compute_library_size(n_features: int, degree: int) -> int:
 
 
 def get_library_feature_names(feature_names: List[str], degree: int) -> List[str]:
-    """
-    Generate feature names for polynomial library terms.
+    """Names of the terms of a polynomial library.
 
     Args:
-        feature_names: Names of input features
-        degree: Maximum polynomial degree
+        feature_names (List[str], n_features entries): Names of the input features.
+        degree (int): Highest polynomial degree.
 
     Returns:
-        List of library term names (e.g., ['1', 'x', 'x^2', 'x*u', ...])
+        library_names (List[str], n_terms entries): Term names, by degree, e.g. ['1', 'x', 'u', 'x^2', 'x*u', 'u^2'].
     """
     n_features = len(feature_names)
     library_names = []
@@ -64,14 +60,13 @@ def get_library_feature_names(feature_names: List[str], degree: int) -> List[str
 
 
 def get_polynomial_degree_from_term(term: str) -> int:
-    """
-    Extract the polynomial degree from a library term string.
+    """Polynomial degree of a library term.
 
     Args:
-        term: Library term string (e.g., '1', 'x', 'x^2', 'x*u', 'x^2*u', etc.)
+        term (str): Name of the term, e.g. '1', 'x', 'x^2', 'x*u' or 'x^2*u'.
 
     Returns:
-        Polynomial degree of the term
+        degree (int): Sum of the exponents; 0 for the constant '1'.
     """
     # Constant term
     if term == '1':
@@ -104,14 +99,13 @@ def get_polynomial_degree_from_term(term: str) -> int:
 
 
 def get_library_term_degrees(library_names: List[str]) -> List[int]:
-    """
-    Compute the polynomial degree for each term in the library from term names.
+    """Polynomial degree of every term of a library.
 
     Args:
-        library_names: List of library term names
+        library_names (List[str], n_terms entries): Term names.
 
     Returns:
-        List of degrees for each library term (e.g., [0, 1, 1, 2, 2, 2, ...])
+        degrees (List[int], n_terms entries): Degree of each term, e.g. [0, 1, 1, 2, 2, 2].
     """
     return [get_polynomial_degree_from_term(term) for term in library_names]
 
@@ -120,15 +114,21 @@ def precompute_library_structure(
     feature_names: List[str],
     library: List[str],
 ) -> dict:
-    """
-    Parse library term strings once and cache the numeric structure.
+    """Parse the names of the library terms once and group the terms by type, so that each type can be computed in one
+    vectorized step:
 
-    Groups terms by type for vectorized computation:
-        - bias: constant '1' terms
-        - linear: single feature with exponent 1 (just indexing, no pow)
-        - power: single feature with exponent != 1
-        - interaction: product of two or more features (each with exp 1)
-        - general: anything else (mixed exponents in products)
+        - bias: the constant '1'
+        - linear: one feature with exponent 1 (indexing only)
+        - power: one feature with another exponent
+        - interaction: product of two or more features with exponent 1
+        - general: anything else (products with exponents)
+
+    Args:
+        feature_names (List[str], n_features entries): Names of the input features.
+        library (List[str], n_terms entries): Term names.
+
+    Returns:
+        structure (dict): Number of terms and, for each type, the indices of its terms and features.
     """
     bias_indices = []
 
@@ -188,18 +188,21 @@ def compute_polynomial_library(
     feature_names: Iterable[str],
     library: Iterable[str],
 ) -> torch.Tensor:
-    """
-    Compute polynomial library features in PyTorch (fully differentiable).
+    """Values of all library terms, differentiable. B*E stands for batch times ensemble, folded into one dimension.
 
     Args:
-        x: State tensor [W, B*E, I]
-        controls: Control tensor [W, B*E, I, n_controls]
-        degree: Maximum polynomial degree
-        feature_names: Names of input features
-        library: Library term strings
+        x (torch.Tensor, float, (W, B*E, I)): State values.
+        controls (torch.Tensor, float, (W, B*E, I, n_controls)): Input signals.
+        degree (int): Highest polynomial degree.
+        feature_names (Iterable[str], n_controls + 1 entries, or n_controls without the state): Names of the input
+            features.
+        library (Iterable[str], n_terms entries): Term names.
 
     Returns:
-        Library tensor [W, B*E, I, n_library_terms]
+        library_values (torch.Tensor, float, (W, B*E, I, n_terms)): Value of each term.
+
+    Raises:
+        ValueError: If the number of feature names fits neither the controls nor the controls plus the state.
     """
 
     x_expanded = x.unsqueeze(-1)
@@ -263,50 +266,3 @@ def compute_polynomial_library(
             library_values[..., lib_idx] = val
 
     return library_values
-
-
-def threshold_coefficients(coefficients: torch.Tensor, masks: torch.Tensor,
-                           threshold: float) -> torch.Tensor:
-    """
-    Apply hard thresholding to coefficients (non-differentiable operation).
-
-    Args:
-        coefficients: Coefficient tensor [n_participants, n_library_terms]
-        masks: Current mask tensor [n_participants, n_library_terms]
-        threshold: Threshold value
-
-    Returns:
-        Updated mask tensor
-    """
-    with torch.no_grad():
-        new_mask = (torch.abs(coefficients) > threshold).float()
-        # Keep at least one term active (avoid degeneracy)
-        for i in range(coefficients.shape[0]):
-            if new_mask[i].sum() == 0:
-                # Keep the largest coefficient
-                max_idx = torch.argmax(torch.abs(coefficients[i]))
-                new_mask[i, max_idx] = 1.0
-
-    return new_mask
-
-
-def extract_sparse_coefficients(coefficients: torch.Tensor, masks: torch.Tensor,
-                                feature_names: List[str]) -> Tuple[np.ndarray, List[str]]:
-    """
-    Extract sparse coefficients and corresponding feature names.
-
-    Args:
-        coefficients: Coefficient tensor [n_library_terms]
-        masks: Mask tensor [n_library_terms]
-        feature_names: All library feature names
-
-    Returns:
-        Sparse coefficients array and corresponding feature names
-    """
-    coef = (coefficients * masks).detach().cpu().numpy()
-    active_idx = np.where(masks.cpu().numpy() > 0)[0]
-
-    sparse_coef = coef[active_idx]
-    sparse_names = [feature_names[i] for i in active_idx]
-
-    return sparse_coef, sparse_names

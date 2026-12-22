@@ -57,7 +57,7 @@ To run the interactive notebooks:
 2. Install SPICE and its dependencies:
    ```bash
    pip install -e .
-   pip install -r requirements-dev.txt
+   pip install jupyter
    ```
 
 3. Launch Jupyter:

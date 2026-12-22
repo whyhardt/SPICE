@@ -1,80 +1,33 @@
+"""bustamante2023: the benchmark (marginal value theorem with effort costs) and the simulation of the task."""
+
 import math
-import sys
+from typing import Any
 
 import pandas as pd
 import torch
-from typing import Optional, Union
 
-from spice import SpiceEstimator, SpiceDataset, csv_to_dataset, split_data_along_blockdim
+from spice import SpiceDataset
+from weinhardt2026.utils.task import Env, simulate_sessions
+from weinhardt2026.utils.studies import data_path
 
-sys.path.append('../../..')
-from weinhardt2026.utils.task import Env, generate_behavior as _generate_behavior
-from weinhardt2026.studies.bustamante2023.spice_bustamante2023 import CONFIG, prepare_dataframe
-
-
-DATA_PATH = 'weinhardt2026/studies/bustamante2023/data/bustamante2023.csv'
-
-
-def get_dataset(path_data: str = None, test_blocks: tuple[int] = None, verbose: bool = False) -> tuple[SpiceDataset, SpiceDataset, dict]:
-    
-    # Load your data
-    if path_data is None:
-        path_data = 'data/bustamante2023.csv'
-    
-    import pandas as pd
-    dataset = csv_to_dataset(
-        file=prepare_dataframe(pd.read_csv(path_data, low_memory=False)),     # adds the effort-condition inputs
-        df_participant_id='subject_id',
-        df_choice='decision',
-        df_feedback='reward',
-        df_block='overall_round',
-        additional_inputs=CONFIG.additional_inputs,
-        )
-    dataset.normalize_rewards()
-
-    # structure of dataset:
-    # dataset has two main attributes: xs -> inputs; ys -> targets (next action)
-    # shape: (n_participants*n_blocks*n_experiments, n_trials, n_timesteps=1, features)
-    # features are (n_actions * action, n_actions * reward, n_additional_inputs * additional_input, timestep, trial, block, experiment, participant)
-
-    # in order to set up the participant embedding we have to compute the number of unique participants in our data 
-    # to get the number of participants n_participants we do:
-    n_participants = dataset.n_participants
-    n_actions = dataset.n_actions
-    n_additional_inputs = dataset.n_additional_inputs
-    
-    if verbose:
-        print(f"Shape of dataset: {dataset.xs.shape}")
-        print(f"Number of participants: {n_participants}")
-        print(f"Number of actions in dataset: {n_actions}")
-        print(f"Number of additional inputs: {dataset.xs.shape[-1]-2*n_actions-3}")
-        
-    if test_blocks is None:
-        test_blocks = (3, 6)
-    if test_blocks:
-        dataset_train, dataset_test = split_data_along_blockdim(dataset, test_blocks)
-    else:
-        dataset_train = dataset_test = dataset
-    
-    info_dataset = {
-        'n_participants': n_participants,
-        'n_actions': n_actions,
-        'n_additional_inputs': n_additional_inputs,
-    }
-    
-    return dataset_train, dataset_test, info_dataset
-    
 
 EFFORT_CONDITIONS = ('button-pressing/low', 'button-pressing/high', 'MSIT/low', 'MSIT/high')
 
 
 def effort_condition_table(path_data: str) -> torch.Tensor:
-    """(n_participants, max_block + 1) effort condition per session, -1 where a session does not exist.
+    """Look up the effort condition of every session. Participant indices follow ``csv_to_dataset`` (order of first
+    appearance of subject_id), blocks are the raw overall_round.
 
-    Condition index = 2 * (travel task is MSIT) + (effort level is high), see EFFORT_CONDITIONS. Participant
-    indices follow csv_to_dataset (order of first appearance of subject_id), blocks are the raw overall_round.
+    Args:
+        path_data (str): CSV of the study.
+
+    Returns:
+        table (torch.Tensor, int, (P, max_block + 1)): 2 * (travel task is MSIT) + (effort level is high), see
+            EFFORT_CONDITIONS; -1 where a session does not exist.
+
+    Raises:
+        ValueError: If a session has more than one effort condition.
     """
-    import pandas as pd
     df = pd.read_csv(path_data, low_memory=False)
     participant = df['subject_id'].map({value: index for index, value in enumerate(df['subject_id'].unique())})
     condition = 2 * (df['travelTask'] == 'MSIT').astype(int) + (df['effort_level'] == 'high').astype(int)
@@ -121,13 +74,18 @@ class EffortCostMVTModel(torch.nn.Module):
         self,
         n_actions: int = 2,
         n_participants: int = 1,
-        path_data: str = 'weinhardt2026/studies/bustamante2023/data/bustamante2023.csv',
-        batch_first: bool = True,
+        path_data: str = data_path('bustamante2023'),
     ):
+        """Create the parameters and read the effort conditions and the value of a fresh tree from the data.
+
+        Args:
+            n_actions (int): Number of actions (harvest, exit).
+            n_participants (int): Number of participants P.
+            path_data (str): CSV of the study.
+        """
         super().__init__()
         self.n_actions = n_actions
         self.n_participants = n_participants
-        self.batch_first = batch_first
 
         # rewards are normalized to [0, 1], so R_e varies by a few tenths: beta in log space, starting at 10
         # (the paper's prior beta ~ N(0, 0.5) is per apple, rewards 0-20), thresholds near typical R_e
@@ -135,25 +93,41 @@ class EffortCostMVTModel(torch.nn.Module):
         self.threshold = torch.nn.Parameter(torch.full((n_participants, len(EFFORT_CONDITIONS)), 0.4))
         self.register_buffer('conditions', effort_condition_table(path_data), persistent=False)
         # rewards are min-max normalized over the received rewards (travel = 0 is the minimum)
-        import pandas as pd
         rewards = pd.read_csv(path_data, usecols=['reward']).reward
         self.fresh_tree_value = self.FRESH_TREE_MEAN / rewards[rewards > 0].max()
 
     @property
-    def beta(self):
+    def beta(self) -> torch.Tensor:
+        """Inverse temperature.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Positive values.
+        """
         return torch.exp(self.log_beta)
 
     def count_parameters(self) -> int:
+        """Count the free parameters per participant: the inverse temperature and a threshold per effort condition.
+
+        Returns:
+            n_parameters (int): Number of parameters.
+        """
         return 1 + len(EFFORT_CONDITIONS)
 
-    def decision_inputs(self, inputs, prev_state=None):
-        """The parameter-free part of the harvest decisions.
+    def decision_inputs(self, inputs: torch.Tensor,
+                        prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute the parameter-free part of the harvest decisions.
 
-        Returns R_e (T, B), the expected reward of the next harvest after each trial; the effort condition (B,)
-        and participant (B,) of every session; and the state after the last trial.
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, 'last_reward': (B,)): State to start from. None: no reward yet.
+
+        Returns:
+            expected (torch.Tensor, float, (T, B)): Expected reward R_e of the next harvest after each trial.
+            condition (torch.Tensor, int, (B,)): Effort condition of every session.
+            participant_ids (torch.Tensor, int, (B,)): Participant of every session.
+            state (dict[str, torch.Tensor], 'last_reward': (B,)): State after the last trial.
         """
-        if self.batch_first:
-            inputs = inputs.permute(1, 2, 0, 3)                      # (B, T, W, F) -> (T, W, B, F)
+        inputs = inputs.permute(1, 2, 0, 3)                      # (B, T, W, F) -> (T, W, B, F)
         inputs = inputs[:, 0].nan_to_num(0.)
         actions = inputs[:, :, :self.n_actions]
         rewards = inputs[:, :, self.n_actions:2 * self.n_actions].sum(-1)   # reward of the chosen action (0 for travel)
@@ -173,7 +147,18 @@ class EffortCostMVTModel(torch.nn.Module):
             last_reward = reward
         return expected, condition, participant_ids, {'last_reward': last_reward}
 
-    def forward(self, inputs, prev_state=None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Predict the next decision of every trial.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, 'last_reward': (B,)): State to start from. None: no reward yet.
+
+        Returns:
+            logits (torch.Tensor, float, (B, T, 1, 2)): Logits of harvest and exit.
+            state (dict[str, torch.Tensor], 'last_reward': (B,)): State after the last trial.
+        """
         expected, condition, participant_ids, self.state = self.decision_inputs(inputs, prev_state)
         threshold = self.threshold[participant_ids, condition]       # (B,)
         beta = self.beta[participant_ids]
@@ -182,8 +167,7 @@ class EffortCostMVTModel(torch.nn.Module):
         logits[..., 0] = beta * (expected - threshold)               # action 0 = harvest; the exit value is 0
 
         logits = logits.unsqueeze(1)
-        if self.batch_first:
-            logits = logits.permute(2, 0, 1, 3)
+        logits = logits.permute(2, 0, 1, 3)
         return logits, self.state
 
 
@@ -219,47 +203,50 @@ class EnvironmentBustamante2023(Env):
     DELTA_A = 14.90873      # Beta α for depletion factor
     DELTA_B = 2.033008      # Beta β for depletion factor
 
-    def __init__(
-        self,
-        n_actions: int,
-        n_participants: int,
-        n_blocks: int,
-        inputs: torch.Tensor,
-        reward_scale: float,
-    ):
-        """
+    def __init__(self, inputs: torch.Tensor, reward_scale: float):
+        """Create the environment.
+
         Args:
-            n_actions: Number of actions (2: harvest / exit).
-            n_participants: Number of participants.
-            n_blocks: Number of blocks per participant.
-            inputs: (n_sessions, n_trials, n_additional_inputs) replayed task inputs (CONFIG.additional_inputs).
-            reward_scale: Divisor that maps apples to the data's reward scale.
+            inputs (torch.Tensor, float, (n_sessions, n_trials, n_additional_inputs)): Replayed task inputs
+                (CONFIG.additional_inputs).
+            reward_scale (float): Divisor that maps apples to the reward scale of the data.
         """
-        super().__init__(n_actions, n_participants, n_blocks)
         self.inputs = inputs
         self.reward_scale = reward_scale
         self.trial_counter = 0
 
     def _draw_initial_reward(self, n: int) -> torch.Tensor:
-        """Sample initial patch reward from clipped Gaussian."""
+        """Sample the rewards of fresh patches from a clipped normal distribution.
+
+        Args:
+            n (int): Number of patches.
+
+        Returns:
+            reward (torch.Tensor, float, (n,)): Rewards in apples.
+        """
         r = torch.normal(self.RHO_M, self.RHO_SD, size=(n,))
         return torch.clamp(r, self.REWARD_CUTOFF, self.REWARD_MAX)
 
-    def reset(self, block_ids: torch.Tensor = None, participant_ids: torch.Tensor = None) -> None:
-        n = block_ids.shape[0] if block_ids is not None else self.n_participants * self.n_blocks
-        self.patch_reward = self._draw_initial_reward(n)
-        self.trial_counter = 0
-
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Process one foraging trial for all sessions.
+    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor) -> None:
+        """Start all sessions at a fresh patch.
 
         Args:
-            action: (n_sessions,) — 0 = harvest, 1 = exit.
+            block_ids (torch.Tensor, int, (n_sessions,)): Block of every session.
+            participant_ids (torch.Tensor, int, (n_sessions,)): Participant of every session.
+        """
+        self.patch_reward = self._draw_initial_reward(block_ids.shape[0])
+        self.trial_counter = 0
+
+    def step(self, action: torch.Tensor) -> torch.Tensor:
+        """Advance all sessions by one trial: a harvest pays the patch's reward and depletes it, an exit leads to a
+        fresh patch.
+
+        Args:
+            action (torch.Tensor, int, (n_sessions,)): 0 = harvest, 1 = exit.
 
         Returns:
-            observation: (n_sessions, 2 + n_additional_inputs) — [reward_harvest, reward_exit,
-                         replayed inputs (harvest_duration, travel_duration, is_msit, is_high)].
-            terminated:  (n_sessions,) always False.
+            observation (torch.Tensor, float, (n_sessions, 2 + n_additional_inputs)): [reward_harvest, reward_exit,
+                replayed inputs (harvest_duration, travel_duration, is_msit, is_high)].
         """
         n = action.shape[0]
 
@@ -278,60 +265,27 @@ class EnvironmentBustamante2023(Env):
         self.patch_reward = torch.where(harvest, depleted, new_initial)
 
         # Partial feedback: reward only in chosen action's column
-        reward_cols = torch.full((n, self.n_actions), float('nan'))
+        reward_cols = torch.full((n, 2), float('nan'))
         reward_cols[torch.arange(n), action] = reward
 
         observation = torch.cat([reward_cols, self.inputs[:n, self.trial_counter]], dim=-1)
         self.trial_counter += 1
 
-        terminated = torch.zeros(n, dtype=torch.bool)
-        return observation, terminated
+        return observation
 
 
-def generate_behavior(
-    model: Union[SpiceEstimator, torch.nn.Module],
-    path_data: str = None,
-    dataset: SpiceDataset = None,
-    save_dataset: str = None,
-) -> SpiceDataset:
-    """Generate synthetic behavior for the Bustamante 2023 foraging task.
+def generate_behavior(model: Any, dataset: SpiceDataset) -> SpiceDataset:
+    """Simulate the task with a model.
 
     Args:
-        model: Fitted model (SpiceEstimator or torch.nn.Module).
-        path_data: Path to the original CSV data file.
-        dataset: Pre-loaded SpiceDataset (used if provided, otherwise loaded from path_data).
-        save_dataset: Optional path to save the generated dataset as CSV.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): Real sessions.
 
     Returns:
-        SpiceDataset with model-generated behavior.
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions.
     """
-    if dataset is None:
-        dataset, _, _ = get_dataset(path_data=path_data, test_blocks=())
-
-    n_blocks = len(dataset.xs[:, 0, 0, -3].unique())
-    n_actions = dataset.n_actions
-
-    # rewards as normalize_rewards scaled them in get_dataset: by the largest received reward
-    rewards = pd.read_csv(path_data or DATA_PATH, usecols=['reward']).reward
-
-    environment = EnvironmentBustamante2023(
-        n_actions=n_actions,
-        n_participants=dataset.n_participants,
-        n_blocks=n_blocks,
-        inputs=dataset.xs[:, :, 0, 2 * n_actions:-5].nan_to_num(0.),
-        reward_scale=rewards.max(),
-    )
-
-    return _generate_behavior(
-        dataset=dataset,
-        model=model,
-        environment=environment,
-        save_dataset=save_dataset,
-        kwargs_dataset=dict(
-            df_participant_id='subject_id',
-            df_choice='decision',
-            df_feedback='reward',
-            df_block='overall_round',
-            additional_inputs=CONFIG.additional_inputs,
-        ),
-    )
+    # rewards are scaled as normalize_rewards scaled them: by the largest received reward
+    rewards = pd.read_csv(data_path('bustamante2023'), usecols=['reward']).reward
+    environment = EnvironmentBustamante2023(inputs=dataset.xs[:, :, 0, 2 * dataset.n_actions:-5].nan_to_num(0.),
+                                            reward_scale=rewards.max())
+    return simulate_sessions(model, dataset, environment)

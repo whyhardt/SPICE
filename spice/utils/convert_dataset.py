@@ -13,7 +13,12 @@ from ..resources.spice_utils import SpiceDataset
 # ============================================================================
 
 def _normalize_ids(df: pd.DataFrame, column: str) -> None:
-    """Map column values to 0-indexed integers in place. Create column = 0 if absent."""
+    """Map the values of a column to integers 0, 1, ... in place, in the order of their first appearance.
+
+    Args:
+        df (pd.DataFrame, one row per timestep): Behavioural data; changed in place.
+        column (str): Column to map; created with 0 everywhere if it is missing.
+    """
     if column not in df.columns:
         df[column] = 0
     else:
@@ -22,7 +27,16 @@ def _normalize_ids(df: pd.DataFrame, column: str) -> None:
 
 
 def _prepare_choices(df: pd.DataFrame, df_choice: str) -> int:
-    """Normalize choice column to 0-based numeric values in place. Returns n_actions."""
+    """Turn the choice column into numbers starting at 0, in place.
+
+    Args:
+        df (pd.DataFrame, one row per timestep): Behavioural data; changed in place.
+        df_choice (str): Choice column. Text is mapped to integers in alphabetical order, with a warning that states the
+            mapping.
+
+    Returns:
+        n_actions (int): Highest choice + 1.
+    """
     if isinstance(df[df_choice].iloc[0], str):
         choices = df[df_choice].astype('category').cat.codes.values.copy().astype(float)
         choices[choices == -1] = np.nan
@@ -43,7 +57,17 @@ def _validate_additional_inputs(
     df: pd.DataFrame,
     additional_inputs: Optional[Union[str, Iterable[str]]],
 ) -> tuple[list[str], int]:
-    """Validate column existence and convert non-numeric values. Returns (cleaned list, count)."""
+    """Check that the columns of the additional inputs exist and turn non-numeric values into numbers.
+
+    Args:
+        df (pd.DataFrame, one row per timestep): Behavioural data; non-numeric input columns are changed in place.
+        additional_inputs (Optional[Union[str, Iterable[str]]]): Column names, or None.
+
+    Returns:
+        additional_inputs (list[str], n_inputs entries): The columns that exist; missing ones are left out with a
+            warning.
+        n_inputs (int): Number of these columns.
+    """
     if not additional_inputs:
         return [], 0
     additional_inputs = list(additional_inputs)
@@ -71,13 +95,21 @@ def _build_reward_matrix(
     choice_vals: np.ndarray,
     continuous_action: bool = False,
 ) -> np.ndarray:
-    """Build (n_rows, n_reward_cols) reward matrix.
+    """Arrange the feedback columns of one session as one reward column per action.
 
-    For discrete actions:
-        Partial feedback: reward placed in chosen action's column, others NaN.
-        Full/counterfactual: each column maps directly to its action index.
-    For continuous actions:
-        Each feedback column maps directly to its reward column (no action-index mapping).
+    Discrete actions with one feedback column (partial feedback): the reward goes to the column of the chosen action,
+    the others stay NaN. Several feedback columns (full or counterfactual feedback) or continuous actions: every
+    feedback column is copied to its own reward column.
+
+    Args:
+        group_df (pd.DataFrame, n_rows rows): Rows of one session.
+        df_feedback (tuple[str, ...]): Feedback columns.
+        n_reward_cols (int): Number of reward columns.
+        choice_vals (np.ndarray, (n_rows,)): Index of the chosen action.
+        continuous_action (bool): The actions are continuous.
+
+    Returns:
+        rewards (np.ndarray, float, (n_rows, n_reward_cols)): Rewards, NaN where no feedback was given.
     """
     n_rows = len(group_df)
     rewards = np.full((n_rows, n_reward_cols), np.nan)
@@ -94,7 +126,19 @@ def _build_reward_matrix(
 def _apply_timeshift(
     xs: np.ndarray, ys: np.ndarray, shifts: Iterable, col_start: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Shift additional-input columns along the outer-trial dimension (dim=1)."""
+    """Shift the columns of the additional inputs along the trials, in place.
+
+    Args:
+        xs (np.ndarray, float, (sessions, outer_ts, within_ts, features)): Input features.
+        ys (np.ndarray, float, (sessions, outer_ts, within_ts, n_actions)): Targets; passed through.
+        shifts (Iterable, one per additional input): -1: the value of the next trial, 1: the value of the previous trial
+            (0 in the first one), 0: unchanged. A single integer is allowed for one input.
+        col_start (int): Column of the first additional input in xs.
+
+    Returns:
+        xs (np.ndarray, as given): Input features with shifted columns.
+        ys (np.ndarray, as given): Targets, unchanged.
+    """
     if isinstance(shifts, int):
         shifts = (shifts,)
     for idx, shift in enumerate(shifts):
@@ -109,13 +153,32 @@ def _apply_timeshift(
     return xs, ys
 
 
-def _build_arrays_standard(
-    df, groupby_kw, df_choice, df_feedback, additional_inputs,
-    n_actions, n_reward_cols, n_features, n_groups, max_trials,
-    remove_failed_trials,
-    continuous_action=False, choice_columns=None,
-):
-    """Build 4D arrays for trial-level data (within_ts=1)."""
+def _build_arrays_standard(df: pd.DataFrame, groupby_kw: list[str], df_choice: str, df_feedback: tuple[str, ...] | None,
+                           additional_inputs: list[str], n_actions: int, n_reward_cols: int, n_features: int,
+                           n_groups: int, max_trials: int, remove_failed_trials: bool, continuous_action: bool = False,
+                           choice_columns: list[str] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Build the inputs and targets of data with one row per trial (within_ts = 1).
+
+    Args:
+        df (pd.DataFrame, one row per trial): Prepared behavioural data.
+        groupby_kw (list[str]): Columns that identify a session.
+        df_choice (str): Choice column (discrete actions).
+        df_feedback (tuple[str, ...] | None): Feedback columns.
+        additional_inputs (list[str]): Columns of the additional inputs.
+        n_actions (int): Number of actions.
+        n_reward_cols (int): Number of reward columns.
+        n_features (int): Number of columns of xs.
+        n_groups (int): Number of sessions.
+        max_trials (int): Trials of the longest session.
+        remove_failed_trials (bool): Drop trials without a choice.
+        continuous_action (bool): Actions are stored as they are instead of one-hot.
+        choice_columns (list[str] | None): Choice columns of continuous actions.
+
+    Returns:
+        xs (np.ndarray, float, (n_groups, max_trials, 1, n_features)): Input features; NaN after the end of a session.
+        ys (np.ndarray, float, (n_groups, max_trials, 1, n_actions)): The next trial's action; NaN after the end of a
+            session.
+    """
     xs = np.full((n_groups, max_trials, 1, n_features), np.nan)
     ys = np.full((n_groups, max_trials, 1, n_actions), np.nan)
 
@@ -161,13 +224,35 @@ def _build_arrays_standard(
     return xs, ys
 
 
-def _build_arrays_within_trial(
-    df, groupby_kw, df_trial, df_choice, df_feedback, df_time,
-    additional_inputs, n_actions, n_reward_cols, n_features,
-    n_groups, remove_failed_trials,
-    continuous_action=False, choice_columns=None,
-):
-    """Build 4D arrays with within-trial timesteps grouped by df_trial."""
+def _build_arrays_within_trial(df: pd.DataFrame, groupby_kw: list[str], df_trial: str, df_choice: str,
+                               df_feedback: tuple[str, ...] | None, df_time: str | None, additional_inputs: list[str],
+                               n_actions: int, n_reward_cols: int, n_features: int, n_groups: int,
+                               remove_failed_trials: bool, continuous_action: bool = False,
+                               choice_columns: list[str] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Build the inputs and targets of data with several rows per trial, grouped into trials by `df_trial`.
+
+    Args:
+        df (pd.DataFrame, one row per within-trial timestep): Prepared behavioural data.
+        groupby_kw (list[str]): Columns that identify a session.
+        df_trial (str): Column that identifies a trial within a session.
+        df_choice (str): Choice column (discrete actions).
+        df_feedback (tuple[str, ...] | None): Feedback columns.
+        df_time (str | None): Column of the time within the trial. None: linearly spaced values.
+        additional_inputs (list[str]): Columns of the additional inputs.
+        n_actions (int): Number of actions.
+        n_reward_cols (int): Number of reward columns.
+        n_features (int): Number of columns of xs.
+        n_groups (int): Number of sessions.
+        remove_failed_trials (bool): Drop trials with a missing choice.
+        continuous_action (bool): Actions are stored as they are instead of one-hot.
+        choice_columns (list[str] | None): Choice columns of continuous actions.
+
+    Returns:
+        xs (np.ndarray, float, (n_groups, max_outer_ts, max_within_ts, n_features)): Input features; NaN after the end
+            of a trial or session.
+        ys (np.ndarray, float, (n_groups, max_outer_ts, max_within_ts, n_actions)): Targets; NaN after the end of a
+            trial or session.
+    """
     groupby_trial_kw = groupby_kw + [df_trial]
     max_within_ts = df.groupby(groupby_trial_kw).size().max()
     max_outer_ts = df.groupby(groupby_kw)[df_trial].nunique().max()
@@ -234,7 +319,16 @@ def _build_arrays_within_trial(
 # ============================================================================
 
 def _infer_feature_layout(dataset: SpiceDataset) -> tuple[int, int, int]:
-    """Return (n_actions, n_reward_cols, n_additional_inputs) from dataset shape."""
+    """Work out how the columns of a dataset's xs are divided.
+
+    Args:
+        dataset (SpiceDataset, xs: (sessions, outer_ts, within_ts, features)): Dataset.
+
+    Returns:
+        n_actions (int): Number of action columns.
+        n_reward_cols (int): Number of reward columns.
+        n_additional_inputs (int): Number of columns left between the rewards and the 5 trailing columns.
+    """
     n_features = dataset.xs.shape[-1]
     n_actions = dataset.ys.shape[-1]
     n_trailing = 5
@@ -247,7 +341,16 @@ def _infer_feature_layout(dataset: SpiceDataset) -> tuple[int, int, int]:
 
 
 def _detect_full_feedback(xs: np.ndarray, n_actions: int, n_reward_cols: int) -> bool:
-    """True if unchosen actions have non-NaN feedback (counterfactual / full)."""
+    """Does the first valid trial of any session hold feedback for an action that was not chosen?
+
+    Args:
+        xs (np.ndarray, float, (sessions, outer_ts, within_ts, features)): Input features of discrete actions.
+        n_actions (int): Number of actions.
+        n_reward_cols (int): Number of reward columns.
+
+    Returns:
+        is_full (bool): True for full (counterfactual) feedback, False for partial or no feedback.
+    """
     if n_reward_cols == 0:
         return False
     for g in range(xs.shape[0]):
@@ -265,7 +368,16 @@ def _detect_full_feedback(xs: np.ndarray, n_actions: int, n_reward_cols: int) ->
 
 
 def _resolve_additional_input_names(provided: Optional[List[str]], n_expected: int) -> Optional[List[str]]:
-    """Validate or auto-generate additional-input column names for CSV export."""
+    """Column names of the additional inputs for the CSV export.
+
+    Args:
+        provided (Optional[List[str]], n_expected entries): Names given by the user, or None.
+        n_expected (int): Number of additional inputs in the dataset.
+
+    Returns:
+        names (Optional[List[str]], n_expected entries): The given names; 'additional_input_<i>' if none are given or
+            their number is wrong (with a warning); None without additional inputs.
+    """
     if n_expected == 0:
         return None
     generic = [f'additional_input_{i}' for i in range(n_expected)]
@@ -283,55 +395,46 @@ def _resolve_additional_input_names(provided: Optional[List[str]], n_expected: i
 # Public API
 # ============================================================================
 
-def csv_to_dataset(
-    file: Union[str, pd.DataFrame],
-    df_participant_id: str = 'participant',
-    df_block: str = 'block',
-    df_experiment_id: str = 'experiment',
-    df_choice: Union[str, Iterable[str]] = 'choice',
-    df_feedback: Optional[Union[str, Iterable[str]]] = 'reward',
-    df_time: Optional[str] = None,
-    df_trial: Optional[str] = None,
-    additional_inputs: Optional[Union[str, Iterable[str]]] = None,
-    device=None,
-    sequence_length: int = None,
-    timeshift_additional_inputs: Optional[Iterable[int]] = None,
-    remove_failed_trials: bool = True,
-    continuous_action: bool = False,
-) -> SpiceDataset:
+def csv_to_dataset(file: Union[str, pd.DataFrame], df_participant_id: str = 'participant', df_block: str = 'block',
+                   df_experiment_id: str = 'experiment', df_choice: Union[str, Iterable[str]] = 'choice',
+                   df_feedback: Optional[Union[str, Iterable[str]]] = 'reward', df_time: Optional[str] = None,
+                   df_trial: Optional[str] = None, additional_inputs: Optional[Union[str, Iterable[str]]] = None,
+                   device: torch.device | None = None, sequence_length: int = None,
+                   timeshift_additional_inputs: Optional[Iterable[int]] = None, remove_failed_trials: bool = True,
+                   continuous_action: bool = False) -> SpiceDataset:
     """Convert a behavioural CSV file to a SpiceDataset.
 
-    Output shape is 4D: ``(sessions, outer_ts, within_ts, features)``.
-    Feature layout: ``[actions, rewards, *additional_inputs, time_trial,
-    trial, block, experiment, participant]``
-
-    For discrete actions (default), actions are one-hot encoded and rewards are
-    mapped to action indices. For continuous actions (``continuous_action=True``),
-    raw float values are stored directly and rewards are independent columns.
+    The features of xs are ordered as [actions, rewards, *additional_inputs, time_trial, trial, block, experiment,
+    participant]. Discrete actions (default) are one-hot encoded and rewards mapped to the chosen action. With
+    `continuous_action=True` the raw action values are stored and rewards are independent columns.
 
     Args:
-        file: Path to CSV file, or a ``pd.DataFrame`` directly.
-        df_participant_id: Column name for participant IDs.
-        df_block: Column name for block IDs.
-        df_experiment_id: Column name for experiment IDs.
-        df_choice: Column name(s) for choice values. For continuous actions,
-            can be a list of column names for multivariate action spaces
-            (e.g. ``['magnitude', 'direction']``), giving ``n_actions = len(df_choice)``.
-        df_feedback: Column name(s) for reward/feedback. ``None`` to omit.
-        additional_inputs: Column name(s) for extra input signals.
-        df_time: Column for within-trial time values. Requires ``df_trial``.
-        df_trial: Column grouping rows into outer trials (enables within-trial
-            timesteps). Without ``df_time``, linearly spaced values are assigned.
-        device: Torch device for the returned dataset.
-        sequence_length: Optional BPTT truncation length.
-        timeshift_additional_inputs: Per-input shift direction (``-1``, ``0``, or ``1``).
-        remove_failed_trials: Drop trials containing NaN choices.
-        continuous_action: If True, treat actions as continuous float values
-            instead of discrete categories. Supports univariate (single column)
-            and multivariate (list of columns) action spaces.
+        file (Union[str, pd.DataFrame], one row per trial or within-trial timestep): Path to the CSV file, or the data
+            itself.
+        df_participant_id (str): Column of the participant ids.
+        df_block (str): Column of the block ids.
+        df_experiment_id (str): Column of the experiment ids.
+        df_choice (Union[str, Iterable[str]]): Column of the choices. Continuous actions may have several (e.g.
+            ``['magnitude', 'direction']``), giving n_actions = len(df_choice).
+        df_feedback (Optional[Union[str, Iterable[str]]]): Column(s) of the reward or feedback; None to omit.
+        df_time (Optional[str]): Column of the time within a trial; requires `df_trial`.
+        df_trial (Optional[str]): Column that groups rows into trials (within-trial timesteps). Without `df_time` the
+            time values are linearly spaced.
+        additional_inputs (Optional[Union[str, Iterable[str]]]): Column(s) of further input signals.
+        device (torch.device | None): Device of the dataset.
+        sequence_length (int): Cut the sessions into sequences of this many trials. None: whole sessions.
+        timeshift_additional_inputs (Optional[Iterable[int]], one per additional input): Shift of each input by -1, 0 or
+            1 trials (see ``_apply_timeshift``).
+        remove_failed_trials (bool): Drop trials without a choice.
+        continuous_action (bool): Actions are continuous values instead of categories.
 
     Returns:
-        SpiceDataset with shape ``(sessions, outer_ts, within_ts, features)``.
+        dataset (SpiceDataset, xs: (sessions, outer_ts, within_ts, features), ys: (sessions, outer_ts, within_ts,
+            n_actions)): The dataset; shorter sessions are padded with NaN.
+
+    Raises:
+        ValueError: If the number of time shifts differs from the number of additional inputs.
+        AssertionError: If several choice columns are given for discrete actions.
     """
     if (timeshift_additional_inputs is not None
         and additional_inputs is not None
@@ -407,16 +510,19 @@ def dataset_to_csv(
     df_feedback: str = 'reward',
     additional_inputs: Optional[List[str]] = None,
 ) -> None:
-    """Write a SpiceDataset to a CSV file.
+    """Write a SpiceDataset to a CSV file; steps padded with NaN are skipped.
 
-    Reconstructs the tabular representation from the 4D tensor layout
-    ``(sessions, outer_ts, within_ts, features)``. NaN-padded slots are skipped.
-
-    For continuous action datasets (``dataset.continuous_action == True``),
-    ``df_choice`` can be a list of column names for multivariate actions.
+    Args:
+        dataset (SpiceDataset, xs: (sessions, outer_ts, within_ts, features)): Dataset to write.
+        path (str): Path of the CSV file.
+        df_participant_id (str): Name of the participant column.
+        df_experiment_id (str): Name of the experiment column.
+        df_block (str): Name of the block column.
+        df_choice (Union[str, List[str]]): Name of the choice column; a list of names for several continuous actions.
+        df_feedback (str): Name of the reward column (prefix if there are several).
+        additional_inputs (Optional[List[str]]): Names of the additional inputs. None: generic names.
     """
     xs = dataset.xs.cpu().numpy() if hasattr(dataset.xs, 'cpu') else np.array(dataset.xs)
-    ys = dataset.ys.cpu().numpy() if hasattr(dataset.ys, 'cpu') else np.array(dataset.ys)
     n_groups, _, n_within_ts, _ = xs.shape
     is_continuous = getattr(dataset, 'continuous_action', False)
 
@@ -485,22 +591,22 @@ def dataset_to_csv(
 # Dataset splitting and reshaping utilities
 # ============================================================================
 
-def split_data_along_timedim(dataset: SpiceDataset, split_ratio: float, device: torch.device = torch.device('cpu')):
-    """Split the data along the time dimension (dim=1).
-    Each session (dim=0) can be of individual length and is therefore post-padded with -1.
-    To split the data into training and testing samples according to the split_ratio each session's individual length has to be considered.
-    E.g.:
-    1. session_length = len(session 0) -> 120
-    2. split_index = int(split_ratio * session length) -> 96
-    3. samples for training data -> 96
-    4. samples for testing data -> 24 = 120 - 96
+def split_data_along_timedim(dataset: SpiceDataset, split_ratio: float,
+                             device: torch.device = torch.device('cpu')) -> tuple[SpiceDataset, SpiceDataset]:
+    """Split every session in time: its first trials are training data, the rest test data.
+
+    Sessions differ in length, so the split point is computed for each session: with split_ratio 0.8 a session whose
+    last valid trial has index 120 is split at trial 96.
 
     Args:
-        data (torch.Tensor): Data containing all sessions in the shape (session, time, features)
-        split_ratio (float): Float number indicating the ratio to be used as training data
+        dataset (SpiceDataset, xs: (sessions, outer_ts, within_ts, features)): Dataset to split.
+        split_ratio (float): Share of each session's trials used for training.
+        device (torch.device): Device of the two datasets.
 
     Returns:
-        tuple(DatasetRNN, DatasetRNN): Training data and testing data splitted along time dimension (dim=1)
+        dataset_train (SpiceDataset, xs: (sessions, longest training part, within_ts, features)): Training data, padded
+            with NaN.
+        dataset_test (SpiceDataset, xs: (sessions, longest test part, within_ts, features)): Test data, padded with NaN.
     """
 
     dim = 1
@@ -542,27 +648,27 @@ def split_data_along_timedim(dataset: SpiceDataset, split_ratio: float, device: 
     )
 
 
-def split_data_along_blockdim(dataset: SpiceDataset, test_blocks: list[int] = None, device: torch.device = torch.device('cpu')):
-    """Split the data along the blocks.
-    Each block (dim=0) can be of individual length and is therefore post-padded with -1.
-    To split the data into training and testing samples according to the split_ratio each session's individual length has to be considered.
-    E.g.:
-    1. session_length = len(session 0) -> 120
-    2. split_index = int(split_ratio * session length) -> 96
-    3. samples for training data -> 96
-    4. samples for testing data -> 24 = 120 - 96
+def split_data_along_blockdim(dataset: SpiceDataset, test_blocks: list[int] = None,
+                              device: torch.device = torch.device('cpu')) -> tuple[SpiceDataset, SpiceDataset]:
+    """Split the sessions by their block id into training and test data.
 
     Args:
-        data (torch.Tensor): Data containing all sessions in the shape (session, time, features)
-        split_ratio (float): Float number indicating the ratio to be used as training data
+        dataset (SpiceDataset, xs: (sessions, outer_ts, within_ts, features)): Dataset to split.
+        test_blocks (list[int]): Block ids of the test data. None: no split.
+        device (torch.device): Device of the two datasets.
 
     Returns:
-        tuple(DatasetRNN, DatasetRNN): Training data and testing data splitted along time dimension (dim=1)
+        dataset_train (SpiceDataset, xs: (training sessions, outer_ts, within_ts, features)): Sessions of all other
+            blocks.
+        dataset_test (SpiceDataset, xs: (test sessions, outer_ts, within_ts, features)): Sessions of `test_blocks`.
+            Without `test_blocks` both outputs are the given dataset.
+
+    Raises:
+        ValueError: If a session belongs neither to the training nor to the test blocks.
     """
 
     if test_blocks is not None:
 
-        dim = 1
         xs, ys = dataset.xs.cpu(), dataset.ys.cpu()
 
         # get participant ids
@@ -616,51 +722,3 @@ def split_data_along_blockdim(dataset: SpiceDataset, test_blocks: list[int] = No
 
     else:
         return dataset, dataset
-
-
-def reshape_data_along_participantdim(dataset: SpiceDataset, device: torch.device = torch.device('cpu')):
-    """Reshape the data along the participant dim.
-
-    Args:
-        dataset (DatasetRNN): current dataset of shape (participants*sessions*, trial, features)
-        device (torch.device, optional): Defaults to torch.device('cpu').
-
-    Returns:
-        DatasetRNN: restructured dataset with shape (participant, session, trial, features)
-    """
-
-    xs, ys = dataset.xs.cpu(), dataset.ys.cpu()
-
-    # get participant ids
-    participants_ids = xs[:, 0, -1].unique()
-
-    # setup new variables
-    xs_new, ys_new = [], []
-    n_sessions_max = 0
-
-    # First pass: collect participant-level sessions and find max number of sessions
-    for pid in participants_ids:
-        mask_ids = xs[:, 0, -1] == pid
-        xs_new.append(xs[mask_ids])
-        ys_new.append(ys[mask_ids])
-        n_sessions_max = max(n_sessions_max, len(xs[mask_ids]))
-
-    # Second pass: pad all participants to have n_sessions_max sessions
-    for i in range(len(xs_new)):
-        if xs_new[i].shape[0] < n_sessions_max:
-            # Create padding for missing sessions
-            n_missing = n_sessions_max - xs_new[i].shape[0]
-            pad_sessions_xs = torch.zeros((n_missing, *xs_new[i].shape[1:]), device=xs_new[i].device)
-            # Set feature dimensions to -1 (except last 3 which are IDs)
-            pad_sessions_xs[..., :-3] = -1
-            # Set participant ID to match this participant
-            pad_sessions_xs[..., -1] = xs_new[i][0, 0, -1]
-            # Concatenate padding
-            xs_new[i] = torch.cat((xs_new[i], pad_sessions_xs), dim=0)
-
-            # Pad ys with -1
-            pad_sessions_ys = torch.full((n_missing, *ys_new[i].shape[1:]), -1.0, device=ys_new[i].device)
-            ys_new[i] = torch.cat((ys_new[i], pad_sessions_ys), dim=0)
-
-    # setup new dataset with shape (participant, session, trial, features)
-    return SpiceDataset(torch.stack(xs_new), torch.stack(ys_new), device=device)

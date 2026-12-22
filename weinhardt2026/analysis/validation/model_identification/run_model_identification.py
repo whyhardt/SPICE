@@ -1,220 +1,123 @@
 """Model confusion matrix of SPICE, the benchmark and the GRU, from the fits of fit_confusion_matrix.py.
 
-Every fitted model is scored on the simulated dataset it was fit to, by three criteria:
-    loglik  held-out log-likelihood per trial on the test blocks, per participant (discrete: of the chosen
-            actions; continuous: the study's own likelihood)
-    aic     AIC on the training blocks, per participant with the participant's own parameter count
-    bic     only for the interpretable models, the benchmark and SPICE-EQ
-kolff2025 is scored on its targets only, and its AIC/BIC on the pooled training data: both models are group
-models, their parameters are shared by all apes. For SPICE, each seed is represented by its ensemble member
-with the highest SPICE-EQ training likelihood on that dataset (AIC/BIC: that member's active coefficients);
-SPICE-EQ is compared with the benchmark, and SPICE-RNN (held-out likelihood only) in the same way alongside.
+Every fitted model is scored on the simulated dataset it was fitted to, as on the real data (utils/scoring.py):
+    loglik  held-out log-likelihood per trial, per participant
+    aic,    on the training blocks, per participant with the participant's own parameter count (group models: the pooled
+    bic     data); only for the interpretable models, the benchmark and SPICE-EQ
 
-Per study, generator, criterion and unit (participant; kolff2025's AIC/BIC: the pooled data), the competing fitted
-model with the best score (mean over its seeds) wins: by held-out likelihood SPICE-EQ, the benchmark and the GRU (and
-again with SPICE-RNN in place of SPICE-EQ), by AIC/BIC SPICE-EQ and the benchmark (COMPARISONS). The confusion matrix
-is P(fitted model wins | simulating model), the inversion matrix P(simulating model | fitted model wins) (equal
-priors: every generator simulates the same participants). The seed spread takes the k-th seed of every competing
-model (kolff2025's single closed-form benchmark with every k).
+Per study, generator, criterion and unit (participant, or the pooled data), the competing model with the best score (mean
+over its seeds) wins: by held-out likelihood SPICE-EQ, the benchmark and the GRU (and again with SPICE-RNN in place of
+SPICE-EQ), by AIC/BIC SPICE-EQ and the benchmark (COMPARISONS). The confusion matrix is P(fitted model wins | simulating
+model), the inversion matrix P(simulating model | fitted model wins) (equal priors: every generator simulates the same
+participants). The seed spread takes the k-th seed of every competing model.
 
-Written to <out_dir>/ (default weinhardt2026/results/model_identification/):
+Written to weinhardt2026/results/model_identification/:
     confusion_scores.csv   per (study, generator, model, seed, criterion, unit): n_trials, score
     confusion_matrix.csv   per (study, criterion, comparison, generator, fitted model): P(fitted model wins) (over
                            units; mean and SD over seed tuples), P(generator | fitted model wins)
-    confusion_matrix_<criterion>.csv   the confusion matrices: rows (study, simulating model), columns (comparison,
-                           fitted model, p / sd)
-    figure_confusion_matrix_<criterion>.png/.pdf   one matrix per study and comparison (rows: simulating model,
-                           columns: fitted models)
+    confusion_matrix_<criterion>.csv                  the confusion matrices
+    figure_confusion_matrix_<criterion>[_clean]       one matrix per study and comparison (rows: simulating model,
+                                                      columns: fitted models)
 
 Usage (from the repository root):
     python weinhardt2026/analysis/validation/model_identification/run_model_identification.py
-    python weinhardt2026/analysis/validation/model_identification/run_model_identification.py --cached   # re-aggregate confusion_scores.csv
+    python weinhardt2026/analysis/validation/model_identification/run_model_identification.py --cached   # from confusion_scores.csv
 """
 
-import sys
 import argparse
-import re
+import os
+import sys
+from functools import partial
 from glob import glob
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / 'weinhardt2026'))  # study modules import 'studies.<study>...' (as in run.py)
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..'))
+sys.path.insert(0, ROOT)
 
 import matplotlib.pyplot as plt
-from spice.utils.plotting import rate_cmap, text_color
 import numpy as np
 import pandas as pd
 import torch
 
-from spice import SpiceDataset, split_data_along_blockdim
-from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR as DEFAULT_RUNS_DIR
-from weinhardt2026.analysis.validation.model_identification.generate_datasets import GENERATORS, STUDIES, dataset_path, load_csv, predict, study_data
+from spice import SpiceDataset
+from spice.utils.plotting import rate_cmap, save_figure, text_color
+from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import RUNS_DIR
+from weinhardt2026.analysis.validation.model_identification.generate_datasets import DATA_DIR, dataset_path
+from weinhardt2026.utils.models import KINDS, Fit, checkpoint_seed, load_fits
+from weinhardt2026.utils.scoring import information_criteria, session_scores
+from weinhardt2026.utils.studies import STUDIES, analysis_settings, load_study, run_studies
+
+OUTPUT_DIR = os.path.join(ROOT, 'weinhardt2026', 'results', 'model_identification')
 
 
-DEFAULT_OUT_DIR = 'weinhardt2026/results/model_identification'
-SPICE_VARIANTS = ('SPICE-EQ', 'SPICE-RNN')
-CRITERIA = ('loglik', 'aic', 'bic')
-HIGHER_IS_BETTER = {'loglik': True, 'aic': False, 'bic': False}
-INFORMATION_CRITERIA_MODELS = ('Benchmark', 'SPICE-EQ')
-GROUP_MODEL_STUDIES = ('kolff2025',)   # parameters shared by all participants: AIC/BIC on the pooled data
+# ── Scores ──────────────────────────────────────────────────────────
 
+def score_fit(study: str, fit: Fit, dataset_train: SpiceDataset, dataset_test: SpiceDataset) -> pd.DataFrame:
+    """Score one fit per participant: held-out log likelihood per trial and, for models with a parameter count, AIC and
+    BIC of the training data (one value on the pooled data for a group model).
 
-# -------------------------------------------------------------------------------------------
-# DATA AND MODELS
-# -------------------------------------------------------------------------------------------
+    Args:
+        study (str): Name of the study.
+        fit (Fit): Fitted model.
+        dataset_train (SpiceDataset, xs: (B_train, T, W, F)): Training data.
+        dataset_test (SpiceDataset, xs: (B_test, T, W, F)): Held-out data.
 
-def simulated_splits(study: str, generator: str, data_dir: str) -> tuple[SpiceDataset, SpiceDataset]:
-    """Train and test blocks of a simulated dataset, split as for the fits (kolff2025: scored targets only)."""
-    dataset = load_csv(study, dataset_path(data_dir, study, generator))
-    train, test = split_data_along_blockdim(dataset, study_data(study)[1])
-    if study == 'kolff2025':
-        from weinhardt2026.studies.kolff2025.benchmarking_kolff2025 import evaluation_dataset
-        train, test = evaluation_dataset(train), evaluation_dataset(test)
-    return train, test
-
-
-def fit_paths(runs_dir: str, study: str, fitter: str, generator: str) -> list[Path]:
-    """Finished fits (with json) of `fitter` on the dataset of `generator`, by seed."""
-    paths = [Path(path).with_suffix('.pkl') for path in glob(str(Path(runs_dir) / study / f'{fitter}_{study}_sim{generator}_rs*.json'))]
-    return sorted(paths, key=lambda path: int(re.search(r'_rs(\d+)\.pkl$', path.name).group(1)))
-
-
-def seed_of(path: Path) -> int:
-    return int(re.search(r'_rs(\d+)\.pkl$', path.name).group(1))
-
-
-def load_benchmark(study: str, path: Path, dataset: SpiceDataset):
-    if study == 'kolff2025':
-        from weinhardt2026.studies.kolff2025.benchmarking_kolff2025 import LogisticRegressionModel
-        model = LogisticRegressionModel()
-        model.load_state_dict(torch.load(path, map_location='cpu'))
-        return model
-    from weinhardt2026.utils.studies import STUDIES as REGISTRY
-    return REGISTRY[study]['benchmark'](str(path), dataset.n_participants, dataset.n_actions)
-
-
-def load_gru_fit(study: str, path: Path, dataset: SpiceDataset):
-    """A GRU fit, loaded like the study's final GRUs (hidden size from the state dict)."""
-    from weinhardt2026.utils.final_models import model_setup
-    return model_setup(study, 'gru')[0](str(path)).eval()
-
-
-def load_spice_member(study: str, path: Path, train: SpiceDataset):
-    """The fit's member with the highest SPICE-EQ training likelihood, and its active coefficients per participant:
-    summed over the experiments the participant has training data in. SPICE allocates a coefficient set per
-    experiment; a model that passes no experiment index (all studies here) only uses the first, and the unused
-    ones stay zero, so this is the count of the set the model uses."""
-    from weinhardt2026.utils.study_models import EnsembleMember, member_train_loglik
-    from weinhardt2026.utils.final_models import model_setup
-    load, _ = model_setup(study, 'spice')
-    estimator = load(str(path))
-    member = int(np.argmax(member_train_loglik(study, estimator, train)))
-    n_coefficients = estimator.count_parameters(aggregate=False)[member].cpu()   # (n_participants, n_experiments)
-    observed = torch.zeros_like(n_coefficients, dtype=torch.bool)
-    participant, experiment = train.xs[:, 0, 0, -1].long().cpu(), train.xs[:, 0, 0, -2].long().cpu()
-    if n_coefficients.shape[0] == 1:   # group model
-        participant = torch.zeros_like(participant)
-    observed[participant, experiment.clamp_max(n_coefficients.shape[1] - 1)] = True
-    return EnsembleMember(estimator, member), (n_coefficients * observed).sum(dim=1)
-
-
-def n_benchmark_parameters(study: str, model, dataset: SpiceDataset) -> float:
-    """Parameters per participant (kolff2025: of the group model), as analysis/evaluation/run_model_evaluation.py counts them."""
-    if hasattr(model, 'count_parameters'):
-        return float(model.count_parameters())
-    return sum(p.numel() for p in model.parameters()) / dataset.n_participants
-
-
-# -------------------------------------------------------------------------------------------
-# PER-PARTICIPANT HELD-OUT LIKELIHOOD
-# -------------------------------------------------------------------------------------------
-
-def per_participant(values: torch.Tensor, dataset: SpiceDataset) -> pd.Series:
-    participant = dataset.xs[:, 0, 0, -1].long().numpy()
-    return pd.Series(values.numpy(), index=participant).groupby(level=0).sum()
-
-
-def participant_loglik(study: str, outputs_train: torch.Tensor, outputs_test: torch.Tensor,
-                       train: SpiceDataset, test: SpiceDataset) -> pd.DataFrame:
-    """Per participant (index): n_trials (test) and the held-out log-likelihood per trial (score)."""
-    from weinhardt2026.utils.studies import session_nll
-    nll, n_test = session_nll(outputs_test, test, study)
-    nll, n = per_participant(nll, test), per_participant(n_test, test)
-    loglik = -nll / n
-    table = pd.DataFrame({'n_trials': n, 'score': loglik})
-    table = table[table['n_trials'] > 0]
-    table.index = table.index.map(lambda participant: f'participant {participant}')
-    return table.assign(criterion='loglik')
-
-
-def participant_information_criteria(study: str, outputs_train: torch.Tensor, train: SpiceDataset, k_per_participant) -> pd.DataFrame:
-    """AIC and BIC on the training data per participant (group models: the pooled data).
-
-    k_per_participant: participant ids -> parameter counts of those participants.
+    Returns:
+        scores (pd.DataFrame, one row per criterion and unit): Columns unit, criterion, n_trials and score.
     """
-    from weinhardt2026.utils.studies import session_nll
-    pooled = study in GROUP_MODEL_STUDIES
-    participant = train.xs[:, 0, 0, -1].long()
-    if pooled:
-        participant = torch.zeros_like(participant)
-
-    def by_participant(values):
-        return pd.Series(values.numpy(), index=participant.numpy()).groupby(level=0).sum()
-
-    nll, n = session_nll(outputs_train, train, study)
-    two_nll, n = 2 * by_participant(nll), by_participant(n)
-    keep = n > 0
-    two_nll, n = two_nll[keep], n[keep]
-    k = pd.Series(np.asarray(k_per_participant(n.index.to_numpy()), dtype=float), index=n.index)
-
-    units = ['all' if pooled else f'participant {p}' for p in n.index]
-    frames = [pd.DataFrame({'n_trials': n.to_numpy(), 'score': (two_nll + 2 * k).to_numpy(), 'criterion': 'aic'}, index=units),
-              pd.DataFrame({'n_trials': n.to_numpy(), 'score': (two_nll + k * np.log(n)).to_numpy(), 'criterion': 'bic'}, index=units)]
-    return pd.concat(frames)
+    sessions = session_scores(study, fit.predict(dataset_test), dataset_test)
+    heldout = sessions.groupby('participant')[['nll', 'n_trials']].sum()
+    heldout = heldout[heldout['n_trials'] > 0]
+    tables = [pd.DataFrame(dict(criterion='loglik', n_trials=heldout['n_trials'], score=-heldout['nll'] / heldout['n_trials']))]
+    if fit.n_parameters is not None:
+        sessions = session_scores(study, fit.predict(dataset_train), dataset_train)
+        criteria = information_criteria(study, sessions, fit.n_parameters, by=('participant',))
+        tables += [pd.DataFrame(dict(criterion=name, n_trials=criteria['n_trials'], score=criteria[name])) for name in ('aic', 'bic')]
+    pooled = [STUDIES[study].group_model and name != 'loglik' for name in ('loglik', 'aic', 'bic')]
+    for table, is_pooled in zip(tables, pooled):
+        table.insert(0, 'unit', ['all' if is_pooled else f'participant {participant}' for participant in table.index])
+    return pd.concat(tables, ignore_index=True)
 
 
 def score_study(study: str, data_dir: str, runs_dir: str) -> pd.DataFrame:
-    """Per (generator, model, seed, criterion, unit) score of every fit of the study."""
+    """Score every finished fit of a study; a fit is finished when its json file exists.
+
+    Args:
+        study (str): Name of the study.
+        data_dir (str): Folder of the simulated data.
+        runs_dir (str): Folder of the fits.
+
+    Returns:
+        scores (pd.DataFrame, one row per generator, model, seed, criterion and unit): Rows of ``score_fit``.
+
+    Raises:
+        FileNotFoundError: If there are no finished fits.
+    """
+    analysis_settings(study, 'SIMULATED_DATA')      # studies without it are skipped
     frames = []
-
-    def add(table, generator, model, path):
-        frames.append(table.assign(study=study, generator=generator, model=model, seed=seed_of(path)))
-
-    for generator in GENERATORS:
-        train, test = simulated_splits(study, generator, data_dir)
-
-        for path in fit_paths(runs_dir, study, 'benchmark', generator):
-            model = load_benchmark(study, path, train)
-            outputs_train = predict(model, train)
-            k = n_benchmark_parameters(study, model, train)
-            add(participant_loglik(study, outputs_train, predict(model, test), train, test), generator, 'Benchmark', path)
-            add(participant_information_criteria(study, outputs_train, train, lambda p: np.full(len(p), k)), generator, 'Benchmark', path)
-
-        for path in fit_paths(runs_dir, study, 'gru', generator):
-            model = load_gru_fit(study, path, train)
-            add(participant_loglik(study, predict(model, train), predict(model, test), train, test), generator, 'GRU', path)
-
-        for path in fit_paths(runs_dir, study, 'spice', generator):
-            member, n_coefficients = load_spice_member(study, path, train)
-            for variant in SPICE_VARIANTS:
-                member.eval(use_sindy=variant == 'SPICE-EQ')
-                outputs_train = predict(member, train)
-                add(participant_loglik(study, outputs_train, predict(member, test), train, test), generator, variant, path)
-                if variant in INFORMATION_CRITERIA_MODELS:
-                    add(participant_information_criteria(study, outputs_train, train, lambda p: n_coefficients[p].numpy()),
-                        generator, variant, path)
-            del member
-            torch.cuda.empty_cache()
-        print(f'{study}: scored the fits on the data of {generator}', flush=True)
-
-    scores = pd.concat(frames).rename_axis('unit').reset_index()
-    return scores[['study', 'generator', 'model', 'seed', 'criterion', 'unit', 'n_trials', 'score']]
+    for generator in KINDS:
+        path_data = dataset_path(data_dir, study, generator)
+        # a fit is finished when its .json exists
+        finished = {}
+        for kind in KINDS:
+            checkpoints = []
+            for path in glob(os.path.join(runs_dir, study, f'{kind}_{study}_sim{generator}_rs*.json')):
+                checkpoints.append(path.removesuffix('.json') + '.pkl')
+            finished[kind] = sorted(checkpoints, key=checkpoint_seed)
+        if not any(finished.values()):
+            continue
+        dataset_train, dataset_test = load_study(study, path_data)
+        for kind, paths in finished.items():
+            for path in paths:
+                for fit in load_fits(study, kind, path, dataset_train, path_data):
+                    frames.append(score_fit(study, fit, dataset_train, dataset_test).assign(
+                        study=study, generator=generator, model=fit.name, seed=fit.seed))
+                torch.cuda.empty_cache()
+    if not frames:
+        raise FileNotFoundError(f'no finished fits in {os.path.join(runs_dir, study)}: run fit_confusion_matrix.py first')
+    return pd.concat(frames)[['study', 'generator', 'model', 'seed', 'criterion', 'unit', 'n_trials', 'score']]
 
 
-# -------------------------------------------------------------------------------------------
-# CONFUSION MATRIX
-# -------------------------------------------------------------------------------------------
+# ── Confusion matrix ────────────────────────────────────────────────
 
 # the fitted models competing per criterion: held-out likelihood for every model (SPICE as SPICE-EQ or SPICE-RNN),
 # AIC/BIC only for the interpretable ones
@@ -224,20 +127,37 @@ COMPARISONS = {
     'aic': {'SPICE-EQ, Benchmark': ('SPICE-EQ', 'Benchmark')},
     'bic': {'SPICE-EQ, Benchmark': ('SPICE-EQ', 'Benchmark')},
 }
+HIGHER_IS_BETTER = {'loglik': True, 'aic': False, 'bic': False}
 GENERATOR_LABELS = {'spice': 'SPICE-EQ', 'benchmark': 'Benchmark', 'gru': 'GRU'}
 CRITERION_LABELS = {'loglik': 'held-out log-likelihood per trial', 'aic': 'AIC', 'bic': 'BIC'}
 
 
 def winners(table: pd.DataFrame, criterion: str) -> pd.Series:
-    """Per unit (index) the winning model (columns: models, values: scores; units with every model only)."""
+    """Best model per unit; units without a score of every model are left out.
+
+    Args:
+        table (pd.DataFrame, (n_units, n_models)): Scores.
+        criterion (str): 'loglik', 'aic' or 'bic'.
+
+    Returns:
+        winners (pd.Series, (n_units,)): Name of the best model.
+    """
     table = table.dropna()
     return table.idxmax(axis=1) if HIGHER_IS_BETTER[criterion] else table.idxmin(axis=1)
 
 
 def confusion_matrix(scores: pd.DataFrame) -> pd.DataFrame:
-    """Per (study, criterion, comparison, generator, fitted model): P(fitted model wins | generator) over units (scores
-    averaged over seeds), its mean and SD over seed tuples (the k-th seed of every model; a single fit, kolff2025's
-    closed-form benchmark, with every k), and P(generator | fitted model wins) (equal priors)."""
+    """How often each fitted model wins, given the model that simulated the data.
+
+    Args:
+        scores (pd.DataFrame, one row per study, generator, model, seed, criterion and unit): Tables of ``score_study``.
+
+    Returns:
+        matrix (pd.DataFrame, one row per study, criterion, comparison, generator and fitted model): P(fitted model wins
+            | generator) over units with scores averaged over seeds, its mean and SD over seed tuples (the k-th seed of
+            every model; the single fit of a closed-form benchmark with every k), and P(generator | fitted model wins)
+            for equal priors.
+    """
     rows = []
     for (study, criterion, generator), group in scores.groupby(['study', 'criterion', 'generator'], sort=False):
         for comparison, models in COMPARISONS[criterion].items():
@@ -266,8 +186,15 @@ def confusion_matrix(scores: pd.DataFrame) -> pd.DataFrame:
 
 
 def confusion_tables(matrix: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Per criterion: rows (study, simulating model), columns (comparison, fitted model, 'p' / 'sd'): P(fitted model wins)
-    and its SD over seed tuples."""
+    """Arrange the confusion matrix for printing and plotting.
+
+    Args:
+        matrix (pd.DataFrame, as returned by ``confusion_matrix``): Confusion matrix.
+
+    Returns:
+        tables (dict[str, pd.DataFrame], {criterion: table}): Rows (study, simulating model), columns (comparison,
+            fitted model, 'p' or 'sd'): P(fitted model wins) and its SD over seed tuples.
+    """
     tables = {}
     for criterion, rows in matrix.groupby('criterion', sort=False):
         rows = rows.assign(simulated=rows['generator'].map(GENERATOR_LABELS))
@@ -280,28 +207,34 @@ def confusion_tables(matrix: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 
 def print_tables(tables: dict[str, pd.DataFrame]) -> None:
+    """Print the confusion tables.
+
+    Args:
+        tables (dict[str, pd.DataFrame]): Result of ``confusion_tables``.
+    """
     for criterion, table in tables.items():
         cells = table.xs('p', axis=1, level='value').map('{:.2f}'.format) + ' ± ' \
             + table.xs('sd', axis=1, level='value').map('{:.2f}'.format)
         print(f'\n{CRITERION_LABELS[criterion]}: P(fitted model wins | simulating model), per participant '
-              f'(kolff2025 AIC/BIC: pooled data); ± SD over seed tuples')
+              f'(group models, AIC/BIC: pooled data); ± SD over seed tuples')
         print(cells.to_string())
 
 
-COMPARISON_MODELS = {name: models for comparisons in COMPARISONS.values() for name, models in comparisons.items()}
-CMAP = rate_cmap()  # the shared rate colormap (spice.utils.plotting)
+COMPARISON_MODELS = COMPARISONS['loglik'] | COMPARISONS['aic'] | COMPARISONS['bic']
+CMAP = rate_cmap()
 INK_MUTED = '#6b6b6b'
 
 
-def study_label(study: str) -> str:
-    from weinhardt2026.utils.studies import STUDIES as REGISTRY
-    return REGISTRY[study]['label'] if study in REGISTRY else {'kolff2025': 'Chimpanzee Grooming\n(Kolff 2025)'}.get(study, study)
+def plot_confusion(table: pd.DataFrame, criterion: str, path: str, clean: bool = False) -> None:
+    """Draw one matrix per study and comparison: rows simulating model, columns fitted model (3 x 3 for the held-out
+    likelihood, 3 x 2 for AIC/BIC); the diagonal is the correct identification.
 
-
-def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool = False) -> None:
-    """One matrix per study and comparison: rows simulating model (SPICE-EQ, Benchmark, GRU), columns the competing
-    fitted models (3x3 held-out likelihood, 3x2 AIC/BIC; diagonal = correct identification where both exist). With
-    `clean`, also without values, titles and labels (<path>_clean)."""
+    Args:
+        table (pd.DataFrame, rows (study, simulating model)): Table of one criterion of ``confusion_tables``.
+        criterion (str): 'loglik', 'aic' or 'bic'.
+        path (str): Path of the figure without extension.
+        clean (bool): Also save it without values, titles and labels (<path>_clean).
+    """
     studies = list(dict.fromkeys(table.index.get_level_values('study')))
     comparisons = list(dict.fromkeys(table.columns.get_level_values('comparison')))
     for annotated in ((True, False) if clean else (True,)):
@@ -314,8 +247,10 @@ def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool 
                 cells = table.loc[study, comparison]
                 simulated = [label for label in GENERATOR_LABELS.values() if label in cells.index]
                 fitted = list(COMPARISON_MODELS[comparison])
-                p = np.array([[cells.loc[s, (f, 'p')] for f in fitted] for s in simulated])
-                sd = np.array([[cells.loc[s, (f, 'sd')] for f in fitted] for s in simulated])
+                # simulating models x fitted models
+                cells = cells.loc[simulated]
+                p = cells.xs('p', axis=1, level='value')[fitted].to_numpy()
+                sd = cells.xs('sd', axis=1, level='value')[fitted].to_numpy()
                 image = ax.imshow(p, cmap=CMAP, vmin=0, vmax=1)
                 for i in range(len(simulated) if annotated else 0):
                     for j in range(len(fitted)):
@@ -334,7 +269,7 @@ def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool 
                 if not annotated:
                     continue
                 if row == 0:
-                    ax.set_title(study_label(study), fontsize=8.5)
+                    ax.set_title(STUDIES[study].label, fontsize=8.5)
                 if col == 0:
                     ax.set_ylabel(f'{comparison}\nsimulated by', fontsize=8)
                 if row == len(comparisons) - 1:
@@ -346,45 +281,37 @@ def plot_confusion(table: pd.DataFrame, criterion: str, path: Path, clean: bool 
         if annotated:
             colorbar.set_label('P(fitted model wins)', fontsize=8)
             fig.suptitle(f'Model recovery by {CRITERION_LABELS[criterion]}: share of participants'
-                         + (' (Chimpanzee Grooming: pooled group model, one decision per seed pair)' if criterion != 'loglik' else '')
+                         + (' (group models: pooled data, one decision per seed pair)' if criterion != 'loglik' else '')
                          + '; ± SD over seed tuples', fontsize=9, y=0.995)
-        output = path if annotated else path.with_name(f'{path.name}_clean')
-        for extension in ('png', 'pdf'):
-            fig.savefig(f'{output}.{extension}', bbox_inches='tight', dpi=200)
-        plt.close(fig)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description='Confusion matrix of SPICE and the benchmark from the refits on simulated data.')
-    parser.add_argument('--studies', nargs='+', default=list(STUDIES), choices=STUDIES)
-    parser.add_argument('--data_dir', default=DEFAULT_DATA_DIR)
-    parser.add_argument('--runs_dir', default=DEFAULT_RUNS_DIR)
-    parser.add_argument('--out_dir', default=DEFAULT_OUT_DIR)
-    parser.add_argument('--cached', action='store_true', help='re-aggregate confusion_scores.csv instead of scoring')
-    return parser.parse_args()
+        save_figure(fig, path if annotated else f'{path}_clean')
 
 
 if __name__ == '__main__':
-    args = parse_args()
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path_scores = out_dir / 'confusion_scores.csv'
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('studies', nargs='*', help='study names (default: all)')
+    parser.add_argument('--data_dir', default=DATA_DIR)
+    parser.add_argument('--runs_dir', default=RUNS_DIR)
+    parser.add_argument('--out_dir', default=OUTPUT_DIR)
+    parser.add_argument('--cached', action='store_true', help='re-aggregate confusion_scores.csv instead of scoring')
+    args = parser.parse_args()
 
+    os.makedirs(args.out_dir, exist_ok=True)
+    path_scores = os.path.join(args.out_dir, 'confusion_scores.csv')
     if args.cached:
         scores = pd.read_csv(path_scores)
-        scores = scores[scores['study'].isin(args.studies)]
+        scores = scores[scores['study'].isin(args.studies or STUDIES)]
     else:
-        scores = pd.concat([score_study(study, args.data_dir, args.runs_dir) for study in args.studies], ignore_index=True)
-        if path_scores.exists():   # keep the scores of the other studies
+        new = run_studies(partial(score_study, data_dir=args.data_dir, runs_dir=args.runs_dir), args.studies)
+        scores = pd.concat(new.values(), ignore_index=True)
+        if os.path.exists(path_scores):     # keep the scores of the other studies
             existing = pd.read_csv(path_scores)
-            scores = pd.concat([existing[~existing['study'].isin(args.studies)], scores], ignore_index=True)
+            scores = pd.concat([existing[~existing['study'].isin(new)], scores], ignore_index=True)
         scores.to_csv(path_scores, index=False)
 
     matrix = confusion_matrix(scores)
-    matrix.to_csv(out_dir / 'confusion_matrix.csv', index=False)
+    matrix.to_csv(os.path.join(args.out_dir, 'confusion_matrix.csv'), index=False)
     tables = confusion_tables(matrix)
     for criterion, table in tables.items():
-        table.to_csv(out_dir / f'confusion_matrix_{criterion}.csv')
-        plot_confusion(table, criterion, out_dir / f'figure_confusion_matrix_{criterion}', clean=True)
+        table.to_csv(os.path.join(args.out_dir, f'confusion_matrix_{criterion}.csv'))
+        plot_confusion(table, criterion, os.path.join(args.out_dir, f'figure_confusion_matrix_{criterion}'), clean=True)
     print_tables(tables)
-    print(f'\nSaved to {out_dir}')

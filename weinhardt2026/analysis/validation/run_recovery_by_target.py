@@ -1,6 +1,6 @@
 """
 Parameter recovery by target: recall, precision, coefficient slope and coefficient SD of the Q-learning recovery
-(run_parameter_recovery.py) and the SPICE -> SPICE recovery (run_spice_recovery.py), binned by four targets:
+(studies/synthetic/parameter_recovery.py) and the SPICE -> SPICE recovery (run_spice_recovery.py), binned by four targets:
     trials per dataset       Q-learning: one bin per dataset size (8 datasets each); SPICE -> SPICE: one bin per study
     trials per participant   Q-learning: one bin (all datasets have 400 trials per participant); SPICE -> SPICE: per study.
                              A target with a single bin over the shown recoveries is left out (Q-learning alone)
@@ -44,18 +44,17 @@ import warnings
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, 'weinhardt2026'))  # study modules import 'studies.<study>...'
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from spice.utils.plotting import rate_cmap
-from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import DEFAULT_DATA_DIR
-from weinhardt2026.analysis.validation.model_identification.run_model_identification import simulated_splits
-from weinhardt2026.analysis.validation.run_spice_recovery import (GRID_EFFECT_LABELS, load_models, ordered_studies,
-                                                                   percentile_bin, term_cells, text_color)
-from weinhardt2026.utils.studies import DOMAINS, STUDY_DOMAINS
+from spice.utils.plotting import rate_cmap, save_figure, text_color
+from weinhardt2026.analysis.validation.model_identification.generate_datasets import DATA_DIR, dataset_path
+from weinhardt2026.analysis.validation.run_spice_recovery import (
+    GRID_EFFECT_LABELS, load_models, ordered_studies, percentile_bin, term_cells,
+)
+from weinhardt2026.utils.studies import STUDIES, load_study, run_studies
 
 OUTPUT_DIR = os.path.join(ROOT, 'weinhardt2026', 'results', 'parameter_recovery')
 QLEARNING_CELLS = os.path.join(OUTPUT_DIR, 'spice_synthetic_*_cells.csv')
@@ -63,8 +62,15 @@ QLEARNING_CELLS = os.path.join(OUTPUT_DIR, 'spice_synthetic_*_cells.csv')
 RECOVERIES = {'qlearning': 'Q-learning', 'spice': 'SPICE → SPICE'}
 
 
-def recovery_label(recovery):
-    """'qlearning', 'spice' or, split (SPLITS), '<recovery>_<dataset size or study>'."""
+def recovery_label(recovery: str) -> str:
+    """Label of a recovery in the figures.
+
+    Args:
+        recovery (str): 'qlearning', 'spice' or, after a split, '<recovery>_<dataset size or study>'.
+
+    Returns:
+        label (str): Label.
+    """
     return RECOVERIES.get(recovery, recovery.split('_', 1)[-1])
 
 
@@ -72,16 +78,25 @@ def recovery_label(recovery):
 SPLITS = {'qlearning': 'n_participants', 'spice': 'dataset'}
 
 
-def split_recoveries(cells, recovery):
-    """Relabel the cells of one recovery by dataset size (Q-learning) or study (SPICE -> SPICE); the lines from the
-    smallest to the biggest dataset."""
+def split_recoveries(cells: pd.DataFrame, recovery: str) -> tuple[pd.DataFrame, list[str]]:
+    """Split the cells of one recovery by dataset size (Q-learning) or study (SPICE).
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Cells of the recovery.
+        recovery (str): 'qlearning' or 'spice'.
+
+    Returns:
+        cells (pd.DataFrame, as given): Cells with the new names in 'recovery'.
+        order (list[str], one per part): Names from the smallest to the largest dataset; for SPICE grouped by the domain
+            of the task.
+    """
     column = SPLITS[recovery]
     suffix = cells[column].astype(str) + ('p' if column == 'n_participants' else '')
     cells = cells.assign(recovery=recovery + '_' + suffix)
     order = list(cells.groupby('recovery')['n_trials'].mean().sort_values().index)
     if recovery == 'spice':  # grouped by task domain, within a domain by trials per dataset
-        domains = list(DOMAINS)
-        order.sort(key=lambda name: domains.index(STUDY_DOMAINS[recovery_label(name)]))
+        domains = [study.domain for study in STUDIES.values()]
+        order.sort(key=lambda name: domains.index(STUDIES[recovery_label(name)].domain))
     return cells, order
 METRICS = {'recall': ('Recall', 1.), 'precision': ('Precision', 1.), 'slope': ('Coefficient slope', 1.), 'sd': ('Coefficient SD', 0.)}
 TARGETS = {
@@ -101,45 +116,101 @@ MIN_TERM_CELLS = 3  # true positives of a term for its slope / SD
 
 # ── Cells ───────────────────────────────────────────────────────────
 
-def dataset_size(study):
-    """Valid trials and participants with valid trials of the simulated training data of a study."""
-    train, _ = simulated_splits(study, 'spice', os.path.join(ROOT, DEFAULT_DATA_DIR))
+def dataset_size(study: str) -> tuple[int, int]:
+    """Size of the simulated training data of a study.
+
+    Args:
+        study (str): Name of the study.
+
+    Returns:
+        n_trials (int): Number of valid trials.
+        n_participants (int): Number of participants with valid trials.
+    """
+    train, _ = load_study(study, dataset_path(DATA_DIR, study, 'spice'))
     valid = ~train.xs[:, :, :, 0].isnan().all(dim=2)  # (B, T)
     participant_ids = train.xs[:, 0, 0, -1].long()  # metadata: participant id is the last column
     return int(valid.sum()), int(participant_ids[valid.any(dim=1)].unique().numel())
 
 
-def qlearning_cells(path_pattern):
+def qlearning_cells(path_pattern: str) -> pd.DataFrame:
+    """Load the term cells of the Q-learning recovery.
+
+    Args:
+        path_pattern (str): Path or glob pattern of the file written by studies/synthetic/parameter_recovery.py.
+
+    Returns:
+        cells (pd.DataFrame, one row per participant and signed term): Cells with 'recovery' and 'dataset_label'.
+
+    Raises:
+        FileNotFoundError: If the pattern does not match exactly one file.
+    """
     paths = glob.glob(path_pattern)
     if len(paths) != 1:
-        raise FileNotFoundError(f'Expected one Q-learning cells file for {path_pattern}, found {paths}; run run_parameter_recovery.py.')
+        raise FileNotFoundError(f'Expected one Q-learning cells file for {path_pattern}, found {paths}; run studies/synthetic/parameter_recovery.py.')
     cells = pd.read_csv(paths[0])
     return cells.assign(recovery='qlearning', dataset_label=cells['n_participants'].astype(str) + 'p')
 
 
-def spice_cells():
-    tables = []
-    for study in ordered_studies():
+def spice_cells() -> pd.DataFrame:
+    """Term cells of all studies with their dataset size; studies without a recovery are reported and left out
+    (``run_studies``).
+
+    Returns:
+        cells (pd.DataFrame, one row per study, participant and signed term): Cells of all studies.
+    """
+    def study_cells(study: str) -> pd.DataFrame:
+        """Term cells of one study with its dataset size.
+
+        Args:
+            study (str): Name of the study.
+
+        Returns:
+            cells (pd.DataFrame, one row per participant and signed term): Cells.
+        """
         n_trials, n_participants = dataset_size(study)
-        tables.append(term_cells(study, load_models(study)).assign(
-            recovery='spice', dataset=study, dataset_label=study, n_trials=n_trials, n_participants=n_participants))
-    return pd.concat(tables, ignore_index=True)
+        return term_cells(study, load_models(study)).assign(
+            recovery='spice', dataset=study, dataset_label=study, n_trials=n_trials, n_participants=n_participants)
+
+    return pd.concat(run_studies(study_cells, ordered_studies()).values(), ignore_index=True)
 
 
 # ── Metrics ─────────────────────────────────────────────────────────
 
-def metric_side(metric):
-    """The cells ('true' / 'found') a metric is computed on: precision the recovered model's, the others the ground truth's."""
+def metric_side(metric: str) -> str:
+    """Which model's terms is a metric computed on?
+
+    Args:
+        metric (str): 'precision', 'recall', 'slope' or 'sd'.
+
+    Returns:
+        side (str): 'found' (the recovered model's) for precision, else 'true' (the ground truth's).
+    """
     return 'found' if metric == 'precision' else 'true'
 
 
-def metric_cells(binned, metric):
-    """The binned cells of a metric: for slope and SD the true positives."""
+def metric_cells(binned: pd.DataFrame, metric: str) -> pd.DataFrame:
+    """Cells of a metric among the binned ones: for slope and SD only the correctly recovered terms.
+
+    Args:
+        binned (pd.DataFrame, one row per participant and signed term): Table of ``bin_cells``.
+        metric (str): 'precision', 'recall', 'slope' or 'sd'.
+
+    Returns:
+        cells (pd.DataFrame, rows of `binned`): Cells of the metric.
+    """
     return binned[binned['found']] if metric in ('slope', 'sd') else binned
 
 
-def term_fit(group):
-    """OLS of the recovered on the true coefficients of one term: (slope, residual SD / SD of the true coefficients)."""
+def term_fit(group: pd.DataFrame) -> tuple[float, float]:
+    """Linear regression of the recovered on the true coefficients of one term.
+
+    Args:
+        group (pd.DataFrame, one row per participant): Cells of the term.
+
+    Returns:
+        slope (float): Slope; NaN with fewer than MIN_TERM_CELLS participants or without variance.
+        sd (float): SD of the residuals / SD of the true coefficients; NaN as the slope.
+    """
     x, y = group['coefficient_true'].to_numpy(), group['coefficient_found'].to_numpy()
     if len(x) < MIN_TERM_CELLS or np.std(x) == 0:
         return np.nan, np.nan
@@ -147,8 +218,16 @@ def term_fit(group):
     return slope, np.std(y - (slope * x + intercept)) / np.std(x)
 
 
-def metric_value(selected, metric):
-    """Metric of one dataset in one bin; NaN without enough cells / terms."""
+def metric_value(selected: pd.DataFrame, metric: str) -> float:
+    """Metric of one dataset in one bin.
+
+    Args:
+        selected (pd.DataFrame, one row per participant and signed term): Cells of the metric.
+        metric (str): 'precision', 'recall', 'slope' or 'sd'.
+
+    Returns:
+        value (float): Share of hits, or median over terms of the slope or SD; NaN without enough cells or terms.
+    """
     if metric in ('precision', 'recall'):
         if len(selected) < MIN_CELLS:
             return np.nan
@@ -158,10 +237,18 @@ def metric_value(selected, metric):
     return np.nanmedian(values) if np.isfinite(values).any() else np.nan
 
 
-def bin_cells(cells, metric, target):
-    """The cells of one recovery a metric is computed on (its side: precision the recovered model's, the others the
-    ground truth's), with the bin and the bin value of one target, from the same side. Carriers, share and effect
-    quintiles over all cells of the side, so the true positives of slope and SD keep the ground truth's bins."""
+def bin_cells(cells: pd.DataFrame, metric: str, target: str) -> pd.DataFrame:
+    """Cells a metric is computed on, with their bin of one target. Bins are formed over all cells of the metric's side
+    (``metric_side``), so the correctly recovered terms of slope and SD keep the bins of the ground truth.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Cells of one recovery.
+        metric (str): 'precision', 'recall', 'slope' or 'sd'.
+        target (str): Variable of the bins: 'carriers', 'share', 'effect' or a number of trials (TARGETS).
+
+    Returns:
+        selected (pd.DataFrame, rows of `cells`): With 'bin' and 'bin_value'.
+    """
     side = metric_side(metric)
     selected = cells[cells[side]].copy()
     if target in ('carriers', 'share'):
@@ -185,7 +272,18 @@ def bin_cells(cells, metric, target):
     return selected
 
 
-def bin_label(recovery, target, bin_id, bin_value):
+def bin_label(recovery: str, target: str, bin_id: int | str, bin_value: float | None) -> str:
+    """Label of a bin.
+
+    Args:
+        recovery (str): Name of the recovery.
+        target (str): Variable of the bins.
+        bin_id (int | str): Bin; for numbers of trials the dataset.
+        bin_value (float | None): Value of the bin; needed only for numbers of trials.
+
+    Returns:
+        label (str): Label, e.g. '3–4', '20–40%', 'Q1' or '12.5k'.
+    """
     if target == 'carriers':
         low, high = 2 ** bin_id + 1 if bin_id else 1, 2 ** (bin_id + 1)
         return f'>{2 ** bin_id}' if bin_id == N_CARRIER_BINS - 1 else f'{low}–{high}'
@@ -199,16 +297,31 @@ def bin_label(recovery, target, bin_id, bin_value):
     return f'{bin_id}: {value}'
 
 
-def spurious_share(cells):
-    """Per recovery: share of the recovered cells on terms no participant of the dataset carries (mean over datasets)."""
+def spurious_share(cells: pd.DataFrame) -> pd.DataFrame:
+    """Share of the recovered terms that no participant of the dataset truly has.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Cells of all recoveries.
+
+    Returns:
+        table (pd.DataFrame, one row per recovery): Mean and SD over datasets, number of datasets.
+    """
     found = cells[cells['found']].copy()
     found['spurious'] = cells.groupby(['dataset', 'term_id'])['true'].transform('sum').loc[found.index] == 0
     per_dataset = found.groupby(['recovery', 'dataset'], sort=False)['spurious'].mean()
     return per_dataset.groupby('recovery', sort=False).agg(spurious_share='mean', sd_datasets='std', n_datasets='size').reset_index()
 
 
-def target_table(cells):
-    """One row per recovery, target, bin and metric: the mean over datasets of the per-dataset metric."""
+def target_table(cells: pd.DataFrame) -> pd.DataFrame:
+    """Every metric per recovery, target and bin: computed per dataset, then averaged over datasets.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Cells of all recoveries.
+
+    Returns:
+        table (pd.DataFrame, one row per recovery, target, bin and metric): Label and value of the bin, mean and SD over
+            datasets, numbers of datasets.
+    """
     rows = []
     for recovery, recovery_cells in cells.groupby('recovery', sort=False):
         for metric in METRICS:
@@ -235,10 +348,18 @@ GRID_METRICS = ('precision', 'recall')
 MEAN_UNIT = 'mean'  # the panel over all datasets
 
 
-def grid_table(cells, units):
-    """Precision and recall per dataset, share bin and effect quintile (within the dataset; both from the metric's side:
-    precision the recovered model's, recall the ground truth's), averaged per unit (dataset size / study) and over all datasets (MEAN_UNIT): every dataset weighs
-    equally."""
+def grid_table(cells: pd.DataFrame, units: list[str]) -> pd.DataFrame:
+    """Precision and recall per bin of share and quintile of effect size (within the dataset; both from the metric's
+    side), averaged per unit and over all datasets (MEAN_UNIT); every dataset weighs equally.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Cells of one recovery.
+        units (list[str], n_units entries): Dataset sizes or studies.
+
+    Returns:
+        grid (pd.DataFrame, one row per metric, unit, share bin and effect bin): Mean and SD over datasets, numbers of
+            datasets and terms.
+    """
     tables = []
     for metric in GRID_METRICS:
         selected = bin_cells(cells, metric, 'share').rename(columns={'bin': 'share_bin'})
@@ -256,8 +377,16 @@ def grid_table(cells, units):
     return pd.concat(tables, ignore_index=True)
 
 
-def plot_grid(grid, path, units, split_recovery):
-    """Share (x) x effect quintile (y): precision (first row) and recall (second row), one column per unit and the mean."""
+def plot_grid(grid: pd.DataFrame, path: str, units: list[str], split_recovery: str):
+    """Draw share x effect size: precision (first row) and recall (second row), one column per unit and one for the
+    mean; annotated and _clean.
+
+    Args:
+        grid (pd.DataFrame, one row per metric, unit, share bin and effect bin): Table of ``grid_table``.
+        path (str): Path of the figure without extension.
+        units (list[str], n_units entries): Order of the units.
+        split_recovery (str): 'qlearning' or 'spice'.
+    """
     cmap = rate_cmap()
     columns = list(units) + [MEAN_UNIT]
     mean_title = f'Mean over {"datasets" if split_recovery == "qlearning" else "studies"}'
@@ -291,17 +420,15 @@ def plot_grid(grid, path, units, split_recovery):
             colorbar.set_label('score')
             fig.supxlabel('share of participants carrying the term', fontsize=9)
             fig.suptitle(f'{RECOVERIES[split_recovery]} recovery by share carrying the term and effect size', fontsize=11.5)
-        suffix = '' if annotated else '_clean'
-        for extension in ('pdf', 'png'):
-            fig.savefig(f'{path}{suffix}.{extension}', dpi=300, bbox_inches='tight')
-        plt.close(fig)
+        save_figure(fig, path if annotated else f'{path}_clean')
 
 
 # ── Figure ──────────────────────────────────────────────────────────
 
 def main():
+    """Read the command line, compute the tables of the requested recoveries and draw the figures."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--qlearning-cells', default=QLEARNING_CELLS, help='cells file (glob) written by run_parameter_recovery.py')
+    parser.add_argument('--qlearning-cells', default=QLEARNING_CELLS, help='cells file (glob) written by studies/synthetic/parameter_recovery.py')
     parser.add_argument('--recoveries', nargs='+', choices=list(RECOVERIES), default=list(RECOVERIES),
                         help='recovery studies to show; a subset is written with its names as suffix')
     parser.add_argument('--split', action='store_true',

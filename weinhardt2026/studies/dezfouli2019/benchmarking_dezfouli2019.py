@@ -1,46 +1,13 @@
-import os
-import sys
+"""dezfouli2019: the benchmark (GQL) and the simulation of the task."""
 
-import numpy as np
-import pandas as pd
+from typing import Any
+
 import torch
-from typing import Union
 
-from spice import SpiceEstimator, SpiceDataset, csv_to_dataset, split_data_along_blockdim
-
-sys.path.append('../../..')
-from weinhardt2026.utils.task import Env, generate_behavior as _generate_behavior
-
-
-def get_dataset(path_data: str = None, test_blocks: tuple[int] = None, verbose: bool = False) -> tuple[SpiceDataset, SpiceDataset, dict]:
-
-    # Load your data
-    if path_data is None:
-        path_data = 'data/dezfouli2019.csv'
-
-    dataset = csv_to_dataset(
-        file = path_data,
-        )
-    dataset.normalize_rewards()
-
-    n_participants = dataset.n_participants
-    n_actions = dataset.n_actions
-
-    if verbose:
-        print(f"Shape of dataset: {dataset.xs.shape}")
-        print(f"Number of participants: {n_participants}")
-        print(f"Number of actions in dataset: {n_actions}")
-
-    if test_blocks is None:
-        test_blocks = (3, 6, 9)
-    dataset_train, dataset_test = split_data_along_blockdim(dataset, test_blocks)
-
-    info_dataset = {
-        'n_participants': n_participants,
-        'n_actions': n_actions,
-    }
-
-    return dataset_train, dataset_test, info_dataset
+from spice import SpiceDataset, csv_to_dataset
+from weinhardt2026.studies.dezfouli2019.data_dezfouli2019 import REWARD_COLUMNS
+from weinhardt2026.utils.task import Env, simulate_sessions
+from weinhardt2026.utils.studies import data_path
 
 
 class GQLModel(torch.nn.Module):
@@ -71,13 +38,19 @@ class GQLModel(torch.nn.Module):
         'h_values': 0.0,
     }
 
-    def __init__(self, n_actions: int = 2, n_participants: int = 1, d: int = 2, batch_first: bool = False):
+    def __init__(self, n_actions: int = 2, n_participants: int = 1, d: int = 2):
+        """Create the parameters, one set per participant.
+
+        Args:
+            n_actions (int): Number of actions A.
+            n_participants (int): Number of participants P.
+            d (int): Number of values and choice traces per action.
+        """
         super().__init__()
 
         self.n_actions = n_actions
         self.n_participants = n_participants
         self.d = d
-        self.batch_first = batch_first
 
         # Per-participant, per-dimension parameters (raw, transformed via properties)
         self.phi_raw = torch.nn.Parameter(torch.zeros(n_participants, d))
@@ -89,28 +62,64 @@ class GQLModel(torch.nn.Module):
         self.device = torch.device('cpu')
 
     @property
-    def phi(self):
+    def phi(self) -> torch.Tensor:
+        """Learning rates of the values.
+
+        Returns:
+            value (torch.Tensor, float, (P, d)): Values in [0.01, 0.99].
+        """
         return torch.clamp(torch.sigmoid(self.phi_raw), 0.01, 0.99)
 
     @property
-    def chi(self):
+    def chi(self) -> torch.Tensor:
+        """Learning rates of the choice traces.
+
+        Returns:
+            value (torch.Tensor, float, (P, d)): Values in [0.01, 0.99].
+        """
         return torch.clamp(torch.sigmoid(self.chi_raw), 0.01, 0.99)
 
     @property
-    def beta(self):
+    def beta(self) -> torch.Tensor:
+        """Weights of the values.
+
+        Returns:
+            value (torch.Tensor, float, (P, d)): Values in [0.1, 10].
+        """
         return torch.clamp(torch.nn.functional.softplus(self.beta_raw), 0.1, 10.0)
 
     @property
-    def kappa(self):
+    def kappa(self) -> torch.Tensor:
+        """Weights of the choice traces.
+
+        Returns:
+            value (torch.Tensor, float, (P, d)): Values in [-10, 10].
+        """
         return torch.clamp(self.kappa_raw, -10.0, 10.0)
 
     @property
-    def C(self):
+    def C(self) -> torch.Tensor:
+        """Weights of the interactions between choice traces and values.
+
+        Returns:
+            value (torch.Tensor, float, (P, d, d)): Values in [-10, 10].
+        """
         return torch.clamp(self.C_raw, -10.0, 10.0)
         
-    def forward(self, inputs, prev_state=None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Predict the next choice of every trial.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (B, A, d) per state): State to start from. None: initial state.
+
+        Returns:
+            logits (torch.Tensor, float, (B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], (B, A, d) per state): Values and choice traces after the last trial.
+        """
         input_variables, participant_ids, logits, timesteps = self.init_forward_pass(
-            inputs, prev_state, self.batch_first
+            inputs, prev_state
         )
         actions, rewards = input_variables
 
@@ -146,14 +155,25 @@ class GQLModel(torch.nn.Module):
         self.state['h_values'] = h_values
 
         logits = logits.unsqueeze(1)
-        if self.batch_first:
-            logits = logits.permute(2, 0, 1, 3)
+        logits = logits.permute(2, 0, 1, 3)
 
         return logits, self.get_state()
 
-    def init_forward_pass(self, inputs, prev_state, batch_first):
-        if batch_first:
-            inputs = inputs.permute(1, 2, 0, 3)
+    def init_forward_pass(self, inputs: torch.Tensor,
+                          prev_state: dict[str, torch.Tensor] | None) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read the signals of the model from the inputs and set the state.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F)): Input features.
+            prev_state (dict[str, torch.Tensor] | None, (B, A, d) per state): State to start from. None: initial state.
+
+        Returns:
+            signals (tuple[torch.Tensor, torch.Tensor], float, (T, B, A) each): One-hot actions and rewards; NaN is 0.
+            participant_ids (torch.Tensor, int, (B,)): Participant of every session.
+            logits (torch.Tensor, float, (T, B, A)): Zeros, to be filled.
+            timesteps (torch.Tensor, int, (T,)): Trials.
+        """
+        inputs = inputs.permute(1, 2, 0, 3)
         inputs = inputs[:, 0]
 
         inputs = inputs.nan_to_num(0.)
@@ -173,76 +193,61 @@ class GQLModel(torch.nn.Module):
 
         return (actions, rewards), participant_ids, logits, timesteps
 
-    def set_initial_state(self, batch_size=1):
+    def set_initial_state(self, batch_size: int = 1) -> dict[str, torch.Tensor]:
+        """Set the state to its initial values.
+
+        Args:
+            batch_size (int): Number of sessions B.
+
+        Returns:
+            state (dict[str, torch.Tensor], (B, A, d) per state): The new state.
+        """
         state = {}
         for key, val in self.init_values.items():
             state[key] = torch.full((batch_size, self.n_actions, self.d), val, dtype=torch.float32, device=self.phi_raw.device)
         self.set_state(state)
         return self.get_state()
 
-    def set_state(self, state_dict):
+    def set_state(self, state_dict: dict[str, torch.Tensor]):
+        """Replace the state.
+
+        Args:
+            state_dict (dict[str, torch.Tensor], (B, A, d) per state): New state.
+        """
         self.state = state_dict
 
-    def get_state(self, detach=False):
+    def get_state(self, detach: bool = False) -> dict[str, torch.Tensor]:
+        """Return the state.
+
+        Args:
+            detach (bool): Cut the state off from the gradient.
+
+        Returns:
+            state (dict[str, torch.Tensor], (B, A, d) per state): The state.
+        """
         state = self.state
         if detach:
             state = {key: state[key].detach() for key in state}
         return state
 
-    def count_parameters(self):
+    def count_parameters(self) -> int:
+        """Count the free parameters per participant: 4 * d weights and learning rates, and the matrix C (2 * d, i.e. d
+        * d for d = 2).
+
+        Returns:
+            n_parameters (int): Number of parameters.
+        """
         return 4 * self.d + 2 * self.d
 
 
-DATA_PATH = 'weinhardt2026/studies/dezfouli2019/data/dezfouli2019.csv'
-RAW_DATA_PATH = 'weinhardt2026/studies/dezfouli2019/data_raw/choices_diagno.csv'   # authors' raw data, see docs/studies.md
-# condition of a block (raw data of Dezfouli et al., 2019) -> reward probability of the better response; the other pays 0.05
-CONDITION_LEVELS = {1: 0.25, 2: 0.25, 3: 0.125, 4: 0.125, 5: 0.08, 6: 0.08}
-REWARD_WORSE = 0.05
-REWARD_COLUMNS = ('p_reward_0', 'p_reward_1')
+def session_reward_probabilities() -> torch.Tensor:
+    """Look up the reward probability of each arm per session. Indices follow ``csv_to_dataset`` (participant index, raw
+    block id).
 
-
-def add_reward_probabilities(path_raw: str = RAW_DATA_PATH, path_data: str = DATA_PATH) -> None:
-    """One-off: write each block's condition and the reward probability of each arm (condition, p_reward_0,
-    p_reward_1) into the data.
-
-    The published data (this study's dezfouli2019.csv) dropped the condition of a block; it is in the authors' raw
-    data (path_raw: data_raw/choices_diagno.csv from github.com/adezfouli/rnn_beh, see docs/studies.md). The
-    participants are matched by their complete trial sequences (block, key, reward, best response), which identify
-    all 101 participants uniquely. The block number is only the presentation order: each participant has every
-    condition twice, in varying positions. Which arm is better is read from best_action (the authors' 'R1' response),
-    the level from the condition (1, 2: 0.25; 3, 4: 0.125; 5, 6: 0.08), the other arm pays 0.05.
+    Returns:
+        table (torch.Tensor, float, (P, max_block + 1, 2)): Probabilities; NaN where a session does not exist.
     """
-    raw = pd.read_csv(path_raw)
-    raw['action'] = (raw['key'] == 'R2').astype(int)               # R1 (right) -> 0, as in the published data
-    raw['best'] = (raw['choice'] == 'R1').astype(int)
-    df = pd.read_csv(path_data).drop(columns=['condition', *REWARD_COLUMNS], errors='ignore')
-    trials = df.dropna(subset=['choice'])
-
-    def signatures(table, participant, block, action, best):
-        return {p: tuple(zip(g[block], g[action].astype(int), g['reward'].astype(int), g[best].astype(int)))
-                for p, g in table.groupby(participant, sort=False)}
-
-    raw_ids = {sequence: participant for participant, sequence in signatures(raw, 'ID', 'trial', 'action', 'best').items()}
-    matched = {p: raw_ids[sequence] for p, sequence in signatures(trials, 'participant', 'block', 'choice', 'best_action').items()}
-    condition = raw.groupby(['ID', 'trial'])['condition'].first()
-
-    sessions = trials.groupby(['participant', 'block'], sort=False).agg(best_action=('best_action', 'first'), choice=('choice', 'first')).reset_index()
-    sessions['condition'] = [condition[(matched[p], b)] for p, b in zip(sessions['participant'], sessions['block'])]
-    better = np.where(sessions['best_action'], sessions['choice'], 1 - sessions['choice']).astype(int)
-    level = sessions['condition'].map(CONDITION_LEVELS)
-    for arm, column in enumerate(REWARD_COLUMNS):
-        sessions[column] = np.where(better == arm, level, REWARD_WORSE)
-    df = df.merge(sessions[['participant', 'block', 'condition', *REWARD_COLUMNS]], on=['participant', 'block'], how='left')
-    temporary = path_data + '.tmp'
-    df.to_csv(temporary, index=False)
-    os.replace(temporary, path_data)
-
-
-def session_reward_probabilities(path_data: str = DATA_PATH) -> torch.Tensor:
-    """(n_participants, max_block + 1, 2) reward probability of each arm per session, from the data's columns
-    p_reward_0 / p_reward_1 (written from the authors' raw data by add_reward_probabilities). Indices follow
-    csv_to_dataset (participant index, raw block id)."""
-    dataset = csv_to_dataset(file=path_data, additional_inputs=list(REWARD_COLUMNS))
+    dataset = csv_to_dataset(file=data_path('dezfouli2019'), additional_inputs=list(REWARD_COLUMNS))
     xs = dataset.xs[:, 0, 0]
     participant, block = xs[:, -1].long(), xs[:, -3].long()
     table = torch.full((int(participant.max()) + 1, int(block.max()) + 1, 2), float('nan'))
@@ -261,33 +266,29 @@ class EnvironmentDezfouli2019(Env):
     Sessions are processed in parallel: one session per (participant, block) pair.
     """
 
-    def __init__(self, n_actions: int, n_participants: int, n_blocks: int = 12, path_data: str = DATA_PATH, id_divisor: int = 1):
-        """id_divisor: participant ids are divided by it before the lookup (virtual ids, e.g. id = participant * n_steps + step
-        in analysis_morphing)."""
-        super().__init__(n_actions, n_participants, n_blocks)
-        self.reward_probabilities = session_reward_probabilities(path_data)
-        self.id_divisor = id_divisor
+    def __init__(self):
+        """Read the reward probabilities of all sessions."""
+        self.reward_probabilities = session_reward_probabilities()
         self.session_reward_probs = None
 
-    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor = None, **kwargs) -> None:
-        """Set up per-session reward probabilities.
+    def reset(self, block_ids: torch.Tensor, participant_ids: torch.Tensor) -> None:
+        """Set the reward probabilities of the sessions.
 
         Args:
-            block_ids: (n_sessions,) block id per session (raw, 1-indexed, from dataset metadata).
-            participant_ids: (n_sessions,) participant index per session.
+            block_ids (torch.Tensor, int, (n_sessions,)): Raw block of every session (from 1), as in the metadata of the
+                dataset.
+            participant_ids (torch.Tensor, int, (n_sessions,)): Participant of every session.
         """
-        participants = participant_ids.long() // self.id_divisor
-        self.session_reward_probs = self.reward_probabilities[participants, block_ids.long()]  # (n_sessions, n_actions)
+        self.session_reward_probs = self.reward_probabilities[participant_ids.long(), block_ids.long()]  # (n_sessions, n_actions)
 
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sample Bernoulli reward for the chosen arm in each session.
+    def step(self, action: torch.Tensor) -> torch.Tensor:
+        """Sample the reward of the chosen arm in every session.
 
         Args:
-            action: (n_sessions,) integer action index (0 or 1) per session.
+            action (torch.Tensor, int, (n_sessions,)): Chosen arms.
 
         Returns:
-            reward: (n_sessions, 2) binary reward in the chosen arm's column (NaN elsewhere).
-            terminated: (n_sessions,) always False (trial count managed externally).
+            rewards (torch.Tensor, float, (n_sessions, 2)): 0 or 1 for the chosen arm, NaN for the other.
         """
         n_sessions = action.shape[0]
         probs = self.session_reward_probs[torch.arange(n_sessions), action]
@@ -295,41 +296,17 @@ class EnvironmentDezfouli2019(Env):
         reward_cols = torch.full((n_sessions, 2), float('nan'))
         reward_cols[torch.arange(n_sessions), action] = reward
 
-        terminated = torch.zeros(n_sessions, dtype=torch.bool)
-        return reward_cols, terminated
+        return reward_cols
 
 
-def generate_behavior(
-    model: Union[SpiceEstimator, torch.nn.Module],
-    path_data: str = None,
-    dataset: SpiceDataset = None,
-    save_dataset: str = None,
-    ) -> SpiceDataset:
-    """Generate synthetic behavior for the Dezfouli 2019 two-armed bandit task.
+def generate_behavior(model: Any, dataset: SpiceDataset) -> SpiceDataset:
+    """Simulate the task with a model.
 
     Args:
-        model: Fitted model (SpiceEstimator or torch.nn.Module).
-        path_data: Path to the original CSV data file.
-        dataset: Pre-loaded SpiceDataset (used if provided, otherwise loaded from path_data).
-        save_dataset: Optional path to save the generated dataset as CSV.
+        model (Any): Fitted model; for SPICE one ensemble member (``models.EnsembleMember``).
+        dataset (SpiceDataset, xs: (n_sessions, n_trials, 1, F)): Real sessions.
 
     Returns:
-        SpiceDataset with model-generated behavior.
+        dataset_sim (SpiceDataset, as `dataset`): Simulated sessions.
     """
-    if dataset is None:
-        dataset, _, _ = get_dataset(path_data=path_data)
-
-    environment = EnvironmentDezfouli2019(
-        n_actions=dataset.n_actions,
-        n_participants=dataset.n_participants,
-        n_blocks=12,
-    )
-
-    dataset_gen = _generate_behavior(
-        dataset=dataset,
-        model=model,
-        environment=environment,
-        save_dataset=save_dataset,
-    )
-
-    return dataset_gen
+    return simulate_sessions(model, dataset, EnvironmentDezfouli2019())

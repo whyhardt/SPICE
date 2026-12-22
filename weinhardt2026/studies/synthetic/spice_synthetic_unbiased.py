@@ -13,6 +13,11 @@ class SpiceModel(_ChoiceModel):
     unbiased_modules = ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice')
 
     def __init__(self, **kwargs):
+        """Create the model and set the modules in `unbiased_modules` up again without a constant.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
         for module in self.unbiased_modules:
             self.setup_module(key_module=module, include_bias=False)

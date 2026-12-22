@@ -5,49 +5,84 @@ import time
 import numpy as np
 import gc
 import torch
-import torch.nn as nn
 from tqdm import tqdm
-from torch.utils.data import DataLoader, RandomSampler
-from typing import Dict, Tuple, Union, Optional
+from torch.utils.data import DataLoader
+from typing import Dict, Tuple
 import shutil
-from torch.nn.functional import mse_loss  # using standard mse loss for spice should be fine most of the time
 
 from .model import BaseModel
 from .spice_utils import SpiceDataset
 from .sindy_differentiable import get_library_term_degrees
 
 
-# === DEBUG MODE: Set to False for live-updating display, True for line-by-line output ===
-DEBUG_MODE = False
-
-
 def _get_terminal_width() -> int:
+    """Width of the terminal.
+
+    Returns:
+        width (int): Number of columns; 160 if it cannot be determined.
+    """
     try:
         terminal_width = shutil.get_terminal_size().columns
     except:
         terminal_width = 160
     return terminal_width
 
-def _check_cuda_oom(exception) -> bool:
+def _check_cuda_oom(exception: Exception) -> bool:
+    """Is the error something other than running out of GPU memory? Such errors are raised again by the callers, the
+    others lead to a retry with a smaller batch.
+
+    Args:
+        exception (Exception): Caught error.
+
+    Returns:
+        is_other_error (bool): True for a RuntimeError that does not report missing GPU memory.
+    """
     return isinstance(exception, RuntimeError) and "out of memory" not in str(exception) and "CUBLAS_STATUS_ALLOC_FAILED" not in str(exception)
 
 def _expand_ensemble(x: torch.Tensor, ensemble_size: int) -> torch.Tensor:
-    """(B, T, W, F) -> (E, B, T, W, F) as a view (stride 0 along E): all members share one copy of the data."""
+    """Add the ensemble dimension as a view (stride 0 along E): all members share one copy of the data.
+
+    Args:
+        x (torch.Tensor, float, (B, T, W, F)): Data.
+        ensemble_size (int): Number of ensemble members E.
+
+    Returns:
+        x_expanded (torch.Tensor, float, (E, B, T, W, F)): View on x.
+    """
     return x.unsqueeze(0).expand(ensemble_size, *x.shape)
 
 def _is_shared_ensemble(x: torch.Tensor) -> bool:
-    """True if the members of 5D data share one copy of it (an expanded view, see _expand_ensemble)."""
+    """Do the ensemble members share one copy of the data (a view made by ``_expand_ensemble``)?
+
+    Args:
+        x (torch.Tensor, any, (E, ...)): Data.
+
+    Returns:
+        is_shared (bool): True for shared data.
+    """
     return x.shape[0] > 1 and x.stride(0) == 0
 
 def _select_sessions(x: torch.Tensor, session_idx: torch.Tensor) -> torch.Tensor:
-    """x[:, session_idx] of 5D data; shared data stays shared instead of becoming one copy per member."""
+    """Select sessions; shared data stays shared instead of becoming one copy per member.
+
+    Args:
+        x (torch.Tensor, float, (E, B, T, W, F)): Data.
+        session_idx (torch.Tensor, int, (n_selected,)): Indices of the sessions.
+
+    Returns:
+        x_selected (torch.Tensor, float, (E, n_selected, T, W, F)): Data of these sessions.
+    """
     if _is_shared_ensemble(x):
         return x[:1, session_idx].expand(x.shape[0], -1, -1, -1, -1)
     return x[:, session_idx]
 
-def _free_after_oom(model) -> None:
-    """Free the memory of a failed attempt before retrying with a smaller batch. Call it after the except block:
-    until that is left, the exception's traceback keeps the attempt's tensors alive."""
+def _free_after_oom(model: BaseModel) -> None:
+    """Free the memory of a failed attempt before retrying with a smaller batch. Call it after the except block: until
+    that is left, the exception's traceback keeps the attempt's tensors alive.
+
+    Args:
+        model (BaseModel): Model of the failed attempt; its gradients and state are dropped.
+    """
     model.zero_grad(set_to_none=True)
     model.state = None
     gc.collect()
@@ -55,30 +90,66 @@ def _free_after_oom(model) -> None:
         torch.cuda.empty_cache()
 
 def _flatten_samples(x: torch.Tensor) -> torch.Tensor:
-    """(E, a, b, c, F) -> (E, a*b*c, F); shared data stays shared instead of becoming one copy per member."""
+    """Fold sessions, trials and within-trial steps into one dimension of samples; shared data stays shared instead of
+    becoming one copy per member.
+
+    Args:
+        x (torch.Tensor, float, (E, a, b, c, F)): Data.
+
+    Returns:
+        x_flat (torch.Tensor, float, (E, a*b*c, F)): Samples.
+    """
     if _is_shared_ensemble(x):
         return x[:1].reshape(1, -1, x.shape[-1]).expand(x.shape[0], -1, -1)
     return x.reshape(x.shape[0], -1, x.shape[-1])
 
 def _select_samples(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-    """x[:, keep] of (E, N, ...) samples; shared data stays shared."""
+    """Select samples; shared data stays shared.
+
+    Args:
+        x (torch.Tensor, any, (E, N, ...)): Samples.
+        keep (torch.Tensor, bool, (N,)): Samples to keep.
+
+    Returns:
+        x_selected (torch.Tensor, as x, (E, n_kept, ...)): Kept samples.
+    """
     if _is_shared_ensemble(x):
         return x[:1, keep.to(x.device)].expand(x.shape[0], *([-1] * (x.dim() - 1)))
     return x[:, keep.to(x.device)]
 
 def _to_device(x: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """x.to(device) of 5D data; shared data is moved once and expanded again instead of becoming one copy per member."""
+    """Move data to a device; shared data is moved once and expanded again instead of becoming one copy per member.
+
+    Args:
+        x (torch.Tensor, float, (E, B, T, W, F)): Data.
+        device (torch.device): Target device.
+
+    Returns:
+        x (torch.Tensor, float, (E, B, T, W, F)): Data on the device.
+    """
     if _is_shared_ensemble(x):
         return x[:1].to(device).expand_as(x)
     return x.to(device)
 
 def _split_into_subblocks(xs: torch.Tensor, ys: torch.Tensor, n_trials: int, n_warmup: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Sessions (E, B, T, W, F) -> sub-blocks (E, B_sub, n_warmup + n_trials, W, F) for Stage 1.
+    """Cut the sessions into sub-blocks for Stage 1.
 
-    Every session is cut into consecutive blocks of n_trials trials; each block is preceded by the n_warmup
-    trials before it (fewer at the start of the session) and padded with NaN trials to the common length. The
-    warm-up trials have NaN targets, so only the block's own trials count in the loss (mask_missing_targets).
-    Blocks without any target are dropped. Shared data (an expanded view, see _expand_ensemble) stays shared.
+    Every session is cut into consecutive blocks of n_trials trials; each block is preceded by the n_warmup trials
+    before it (fewer at the start of the session) and padded with NaN trials to the common length. The warm-up trials
+    have NaN targets, so only the block's own trials count in the loss (mask_missing_targets). Blocks without any target
+    are dropped. Shared data (``_expand_ensemble``) stays shared.
+
+    Args:
+        xs (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        ys (torch.Tensor, float, (E, B, T, W, A)): Targets.
+        n_trials (int): Trials per sub-block.
+        n_warmup (int): Warm-up trials before every sub-block.
+
+    Returns:
+        xs_sub (Tuple[torch.Tensor, torch.Tensor], float, (E, B_sub, n_warmup + n_trials, W, F)): Input features of the
+            sub-blocks.
+        ys_sub (Tuple[torch.Tensor, torch.Tensor], float, (E, B_sub, n_warmup + n_trials, W, A)): Targets of the
+            sub-blocks.
     """
     if _is_shared_ensemble(xs) and _is_shared_ensemble(ys):
         xs_sub, ys_sub = _split_into_subblocks(xs[:1], ys[:1], n_trials, n_warmup)
@@ -104,6 +175,11 @@ def _split_into_subblocks(xs: torch.Tensor, ys: torch.Tensor, n_trials: int, n_w
     return xs_sub[:, has_targets], ys_sub[:, has_targets]
 
 def _is_notebook() -> bool:
+    """Does the code run in a Jupyter notebook?
+
+    Returns:
+        is_notebook (bool): True in a notebook; False elsewhere, also without IPython.
+    """
     try:
         from IPython import get_ipython
         return get_ipython().__class__.__name__ == 'ZMQInteractiveShell'
@@ -111,25 +187,31 @@ def _is_notebook() -> bool:
         return False
 
 
-def _print_training_status(
-    len_last_print: int,
-    model: BaseModel,
-    n_calls: int,
-    epochs: int,
-    loss_train: float,
-    loss_test_rnn: float,
-    loss_test_sindy: float,
-    time_elapsed: float,
-    convergence_value: float,
-    sindy_weight: float,
-    lr=None,
-    warmup_steps: int = 0,
-    converged: bool = False,
-    finished: bool = False,
-    keep_log: bool = False,
-    is_notebook: bool = False,
-):
-    """Print live-updating training status block."""
+def _print_training_status(model: BaseModel, n_calls: int, epochs: int, loss_train: float, loss_test_rnn: float,
+                           loss_test_sindy: float, time_elapsed: float, convergence_value: float, sindy_weight: float,
+                           lr: float | None = None, converged: bool = False, finished: bool = False,
+                           keep_log: bool = False, is_notebook: bool = False) -> int:
+    """Print the block with the current state of the training, over the previous one unless the log is kept.
+
+    Args:
+        model (BaseModel): Model in training; its equations are printed.
+        n_calls (int): Finished epochs.
+        epochs (int): Epochs in total.
+        loss_train (float): Training loss.
+        loss_test_rnn (float): Held-out loss of the RNN, or None.
+        loss_test_sindy (float): Held-out loss of the equations, or None.
+        time_elapsed (float): Seconds since the start.
+        convergence_value (float): Smoothed change of the loss.
+        sindy_weight (float): Weight of the SINDy regularization.
+        lr (float | None): Learning rate of the RNN.
+        converged (bool): The training has converged.
+        finished (bool): This is the last status.
+        keep_log (bool): Keep the earlier blocks.
+        is_notebook (bool): Print for a notebook instead of a terminal.
+
+    Returns:
+        n_lines (int): Number of printed lines.
+    """
     
     # Build comprehensive status display
     terminal_width = _get_terminal_width()
@@ -237,16 +319,18 @@ def _print_training_status(
     return current_line_count
 
 
-def cross_entropy_loss(
-    prediction: torch.Tensor,
-    target: torch.Tensor,
-    label_smoothing=0.,
-    weight: torch.Tensor = None,
-    ) -> torch.Tensor:
-    """Wrapper for torch's cross entropy loss which does all the reshaping when getting SpiceDataset.ys tensors as predicitons and targets.
+def cross_entropy_loss(prediction: torch.Tensor, target: torch.Tensor, label_smoothing: float = 0.,
+                       weight: torch.Tensor = None) -> torch.Tensor:
+    """Cross entropy between predicted logits and one-hot targets, averaged over all samples.
 
-    weight: Optional per-category loss weighting, shape (C,) or (1, C) -- passed straight
-        through to torch.nn.functional.cross_entropy's own `weight` argument.
+    Args:
+        prediction (torch.Tensor, float, (..., A)): Logits.
+        target (torch.Tensor, float, (..., A)): One-hot choices.
+        label_smoothing (float): Label smoothing of torch's cross entropy.
+        weight (torch.Tensor, float, (A,) or (1, A)): Weight of each action. None: equal weights.
+
+    Returns:
+        loss (torch.Tensor, float, scalar): Mean loss.
     """
     n_actions = target.shape[-1]
 
@@ -260,7 +344,15 @@ def cross_entropy_loss(
 
 
 def _setup_warmup_scaler(n_warmup_steps: int, exp_max: float = 1) -> torch.Tensor:
-    """Create exponential warmup scaler for SINDy weight."""
+    """Factors by which the SINDy weight rises exponentially during the warm-up.
+
+    Args:
+        n_warmup_steps (int): Number of warm-up epochs.
+        exp_max (float): Exponent at the end; larger values give a later, steeper rise.
+
+    Returns:
+        warmup_scaler (torch.Tensor, float, (n_warmup_steps,)): Factors from about 0 to 1; None without a warm-up.
+    """
     if n_warmup_steps <= 0:
         return None
     warmup_scaler = torch.exp(torch.linspace(0, exp_max, n_warmup_steps))
@@ -269,28 +361,34 @@ def _setup_warmup_scaler(n_warmup_steps: int, exp_max: float = 1) -> torch.Tenso
 
 
 
-def _run_batch_training(
-    model: BaseModel,
-    xs: torch.Tensor,
-    ys: torch.Tensor,
-    optimizer: torch.optim.Optimizer = None,
-    sindy_weight: float = 0.,
-    sindy_alpha: float = 0.,
-    gate_penalty: float = 0.,
-    dictionary_penalty: float = 0.,
-    n_steps: int = None,
-    loss_fn: callable = cross_entropy_loss,
-    loss_fn_kwargs: dict = {},
-    mask_missing_targets: bool = False,
-    ):
+def _run_batch_training(model: BaseModel, xs: torch.Tensor, ys: torch.Tensor, optimizer: torch.optim.Optimizer = None,
+                        sindy_weight: float = 0., sindy_alpha: float = 0., gate_penalty: float = 0.,
+                        dictionary_penalty: float = 0., n_steps: int = None, loss_fn: callable = cross_entropy_loss,
+                        loss_fn_kwargs: dict = {},
+                        mask_missing_targets: bool = False) -> tuple[BaseModel, torch.optim.Optimizer | None, float]:
 
-    """
-    Trains a model with the given batch.
-    xs/ys are 5D (E, B, T, W, F) — already bootstrapped.
-    mask_missing_targets: also leave out steps whose target is NaN (the warm-up trials of sub-blocks).
-    """
+    """Run one batch and, with an optimizer, update the model. The sequence is split into chunks of n_steps trials
+    (truncated BPTT) with one update each.
 
-    E, B = xs.shape[0], xs.shape[1]
+    Args:
+        model (BaseModel): Model.
+        xs (torch.Tensor, float, (E, B, T, W, F)): Input features, already bootstrapped.
+        ys (torch.Tensor, float, (E, B, T, W, A)): Targets.
+        optimizer (torch.optim.Optimizer): Optimizer. None: only compute the loss.
+        sindy_weight (float): Weight of the SINDy regularization of the RNN.
+        sindy_alpha (float): Strength of the L1 penalty on the coefficients.
+        gate_penalty (float): Strength of the penalty on the individual-level gates.
+        dictionary_penalty (float): Strength of the log penalty on the shared dictionary.
+        n_steps (int): Trials per chunk. None: the whole sequence.
+        loss_fn (callable): Loss of the behaviour.
+        loss_fn_kwargs (dict): Further arguments of `loss_fn`.
+        mask_missing_targets (bool): Also leave out steps whose target is NaN (the warm-up trials of sub-blocks).
+
+    Returns:
+        model (BaseModel): The model.
+        optimizer (torch.optim.Optimizer | None): The optimizer.
+        loss (float): Loss averaged over the chunks.
+    """
 
     if n_steps is None:
         n_steps = xs.shape[2]
@@ -334,7 +432,7 @@ def _run_batch_training(
                 loss_reported += sindy_weight * model.sindy_loss_reg.item()
 
             if sindy_weight > 0 and sindy_alpha > 0:
-                coefficient_penalty = model.compute_weighted_coefficient_penalty(sindy_alpha=sindy_alpha)
+                coefficient_penalty = model.compute_coefficient_penalty(sindy_alpha=sindy_alpha)
                 loss_step = loss_step + coefficient_penalty
                 loss_reported += coefficient_penalty.item()
 
@@ -350,14 +448,6 @@ def _run_batch_training(
             # backpropagation
             optimizer.zero_grad()
             loss_step.backward()
-            # torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            # Clip RNN and SINDy gradients independently so unweighted
-            # sindy_loss_fit doesn't starve RNN gradients via shared norm
-            # if len(optimizer.param_groups) > 1:
-            #     torch.nn.utils.clip_grad_norm_(optimizer.param_groups[0]['params'], max_norm=1.0)
-            #     torch.nn.utils.clip_grad_norm_(optimizer.param_groups[1]['params'], max_norm=1.0)
-            # else:
-            #     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
         loss_batch += loss_reported
@@ -367,11 +457,16 @@ def _run_batch_training(
 
 
 def _initial_session_states(model: BaseModel, xs_train: torch.Tensor) -> Dict[str, torch.Tensor]:
-    """Initial state of every session, with keys and shapes from model.init_state().
+    """Initial state of every session, with the keys and shapes of model.init_state(). Learned initial values of the
+    participants override the configured ones.
 
-    States are (W, E, B, ...): memory states end in n_items, but a model may add states of
-    other shapes in its init_state() (e.g. a density over a grid), which are carried along too.
-    Learnable per-participant initial values override the configured ones.
+    Args:
+        model (BaseModel): Model.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+
+    Returns:
+        session_states (Dict[str, torch.Tensor], float, (W, E, B, ...) per state): States without gradient. Memory
+            states end in I; a model may add states of other shapes in its init_state() (e.g. a density over a grid).
     """
     _E, B, _T, W, _F = xs_train.shape
     E = model.ensemble_size
@@ -391,22 +486,23 @@ def _vectorize_state(
     model: BaseModel,
     xs_train: torch.Tensor,
     ys_train: torch.Tensor,
-    verbose: bool = False,
 ) -> tuple:
-    """
-    Run the frozen RNN forward on the full training data to collect state buffers
-    for SINDy ridge solving.
+    """Run the frozen RNN over the training data and collect its states as independent samples for the ridge solve. Only
+    samples that are valid in at least one member are kept, in the order (trial, session, within-trial step).
 
     Args:
-        model: RNN model (should be in eval mode with use_sindy=False)
-        xs_train: 5D tensor (E, B, T, W, F)
-        ys_train: 5D tensor matching xs_train
-        verbose: unused
+        model (BaseModel): Model in evaluation mode with use_sindy=False.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        ys_train (torch.Tensor, float, (E, B, T, W, A)): Targets.
 
     Returns:
-        Tuple of (input_state_buffer, target_state_buffer, xs_flat, ys_flat, valid_mask) over the samples
-        that are valid in at least one member, in (trial, session, within-trial step) order; valid_mask
-        (E, n_samples) marks each member's non-padded samples.
+        state_buffer_current (dict[str, torch.Tensor], float, (1, E, n_samples, ...) per state): States before every
+            sample's step.
+        state_buffer_next (dict[str, torch.Tensor], float, (1, E, n_samples, ...) per state): States after every
+            sample's step.
+        xs_flat (torch.Tensor, float, (E, n_samples, 1, 1, F)): Input features of the samples.
+        ys_flat (torch.Tensor, float, (E, n_samples, 1, 1, A)): Targets of the samples.
+        valid_mask (torch.Tensor, bool, (E, n_samples)): Samples of each member that are no padding.
     """
     _E, B, T, W, F = xs_train.shape
     E = model.ensemble_size
@@ -437,7 +533,15 @@ def _vectorize_state(
     state_buffer_next = {s: torch.zeros((1, E, n_kept, *state_shapes[s]), dtype=torch.float32, device=model.device) for s in state_keys}
 
     def kept_samples(state_wb: torch.Tensor, t: int) -> torch.Tensor:
-        """(W, E, B, ...) state of trial t -> its kept samples (E, n_kept_t, ...) in (session, step) order."""
+        """Kept samples of one trial's state, in the order (session, step).
+
+        Args:
+            state_wb (torch.Tensor, float, (W, E, B, ...)): State of trial t.
+            t (int): Index of the trial.
+
+        Returns:
+            samples (torch.Tensor, float, (E, n_kept_t, ...)): Kept samples.
+        """
         state_bw = state_wb.transpose(0, 1).transpose(1, 2).reshape(E, B * W, *state_wb.shape[3:])
         return state_bw[:, keep_per_trial[t].to(state_bw.device)]
 
@@ -472,19 +576,22 @@ def _vectorize_state(
     return state_buffer_current, state_buffer_next, xs_flat, ys_flat, valid_mask
 
 
-def _ensemble_pruning(
-    model: BaseModel,
-    sindy_ensemble_pruning: float,
-    sindy_threshold_pruning: float,
-    verbose: bool,
-    n_terms_pruning: int = None,
-):
-    """Ensemble-based pruning with optional rate limiting.
+def _ensemble_pruning(model: BaseModel, sindy_ensemble_pruning: float, sindy_threshold_pruning: float, verbose: bool,
+                      n_terms_pruning: int = None) -> tuple[BaseModel, bool]:
+    """One pruning event with the ensemble ratio test (``_ensemble_ratio_test``): a term is removed from all members
+    once it has failed the test in two events in a row.
 
     Args:
-        n_terms_pruning: Max terms to prune per event (across all modules).
-            When set, only the smallest-magnitude candidates are pruned.
-            None = no limit (prune all that fail the test).
+        model (BaseModel): Model; its coefficients and masks are changed in place.
+        sindy_ensemble_pruning (float): Share of members that must support a term.
+        sindy_threshold_pruning (float): Smallest |coefficient| that counts as support. None: 0.
+        verbose (bool): Print how many terms pass the test.
+        n_terms_pruning (int): Remove at most this many terms per participant and event (the smallest ones), across all
+            modules. None: all that fail.
+
+    Returns:
+        model (BaseModel): The model.
+        pruned (bool): True if any term was removed.
     """
     pruned = False
     module_list = list(model.submodules_rnn.keys())
@@ -557,20 +664,24 @@ def _ridge_solve_sindy(
     ys_train: torch.Tensor,
     alpha: float = None,
 ) -> bool:
-    """
-    Lightweight ridge solve: snap SINDy coefficients to their MSE-optimal
-    values without touching the optimizer state.
+    """Set the coefficients to their least-squares optimum by a ridge regression on the states of the frozen RNN.
 
-    Runs a frozen RNN forward pass over flattened (trial, session) pairs, chunked with
-    automatic OOM backoff (mirrors _run_shooting_eval_batched) -- a single-shot pass over the
-    whole flattened dataset can OOM outright on models with large per-sample state (e.g.
-    SpiceDDM's evidence_pdf grid), even though the batched SGD loop elsewhere handles the same
-    dataset fine. Inside each call_module(), sindy_ridge_accumulate() scatter-adds this chunk's
-    contribution to each module's per-participant normal equations; sindy_ridge_finalize()
-    solves them once all chunks have been accumulated.
+    The RNN runs over the samples in chunks, which are halved until they fit into the GPU memory. Every ``call_module``
+    adds its chunk to the normal equations of its module (``sindy_ridge_accumulate``); ``sindy_ridge_finalize`` solves
+    them after the last chunk.
+
+    Args:
+        model (BaseModel): Model; its coefficients are changed in place, its modes are restored.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        ys_train (torch.Tensor, float, (E, B, T, W, A)): Targets.
+        alpha (float): Strength of the ridge penalty. None: model.sindy_alpha.
 
     Returns:
-        True if the ridge solve succeeded for all modules, False otherwise.
+        success (bool): True if the solve worked for all modules.
+
+    Raises:
+        RuntimeError: If even one sample does not fit into the GPU memory. Other errors of the forward pass are raised
+            again.
     """
     was_training = model.training
     prev_use_sindy = model.use_sindy
@@ -642,28 +753,20 @@ def _vectorize_state_sequential(
     model: BaseModel,
     xs_train: torch.Tensor,
     ys_train: torch.Tensor,
-    verbose: bool = False,
 ) -> tuple:
-    """
-    Run the frozen RNN forward on the full training data to collect sequential
-    state trajectories for multi-step shooting in SINDy refit.
-
-    Unlike _vectorize_state which flattens all (h_t, h_{t+1}) pairs into i.i.d.
-    samples, this function preserves the session x trial structure so that
-    multi-step windows can be extracted for shooting-based optimization.
+    """Run the frozen RNN over the training data and collect its states as whole trajectories, from which windows of
+    several trials can be cut for shooting (``_vectorize_state`` gives independent samples instead).
 
     Args:
-        model: RNN model (should be in eval mode with use_sindy=False)
-        xs_train: 5D tensor (E, B, T, W, F)
-        ys_train: 5D tensor matching xs_train
-        verbose: Print info
+        model (BaseModel): Model in evaluation mode with use_sindy=False.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        ys_train (torch.Tensor, float, (E, B, T, W, A)): Targets.
 
     Returns:
-        Tuple of (state_trajectories, nan_mask) where:
-        - state_trajectories: Dict[state_key -> (W, E, B, T+1, I)] containing the
-          full state trajectory including the initial state at t=0.
-        - nan_mask: (E, B, T) boolean mask where True = valid trial (per member,
-          since bootstrapped members hold different sessions)
+        state_trajectories (dict[str, torch.Tensor], float, (W, E, B, T+1, I) per state): States, starting with the
+            initial one.
+        nan_mask (torch.Tensor, bool, (E, B, T)): True for valid trials, per member because bootstrapped members hold
+            different sessions.
     """
     _E, B, T, W, F = xs_train.shape
     E = model.ensemble_size
@@ -706,34 +809,25 @@ def _flatten_state_trajectories_onestep(
     state_trajectories: dict,
     n_actions: int,
 ) -> tuple:
-    """
-    Flatten (W, T) state trajectories into independent one-step (T'=1, W'=1)
-    pseudo-sessions, so every within-trial and across-trial transition becomes
-    its own teacher-forced one-step regression sample -- regardless of whether
-    a given model's sequential structure lives in W (e.g. a within-trial DDM,
-    W>1 T=1) or T (standard multi-trial models, W=1 T>1). Feeding the result
-    into _run_shooting_epoch_vectorized with K=1 then does genuine one-step
-    fitting: init_forward_pass() seeds state from the given prev_state whenever
-    it's not None, bypassing memory_state-based initialization entirely, so each
-    pseudo-session's teacher-forced h_current is used as-is instead of being
-    overwritten by the model's own default initial value.
+    """Cut the trajectories into independent sessions of one step each, so that every within-trial and across-trial
+    transition becomes one sample of a one-step regression, whether a model's sequence lies in W (e.g. a DDM within a
+    trial) or in T.
 
-    Validity is per (trial, within-trial step): within-trial padding is not a
-    valid transition, and pseudo-sessions that are padding in every ensemble
-    member are dropped.
+    Used with K = 1 in ``_run_shooting_epoch_vectorized``: ``init_forward_pass`` starts from the given state, so every
+    sample starts from the RNN's state instead of the model's initial value. Steps that are padding in every member are
+    dropped.
 
     Args:
-        xs_train: 5D tensor (E, B, T, W, F)
-        state_trajectories: Dict[state_key -> (W, E, B, T+1, I)] from
-            _vectorize_state_sequential
-        n_actions: number of action columns (NaN there marks padding)
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        state_trajectories (dict, float, (W, E, B, T+1, I) per state): Trajectories of ``_vectorize_state_sequential``.
+        n_actions (int): Number of action columns; NaN there marks padding.
 
     Returns:
-        Tuple of (xs_flat, state_trajectories_flat, nan_mask_flat, B_flat):
-        - xs_flat: (E, B_flat, 1, 1, F)
-        - state_trajectories_flat: Dict[state_key -> (1, E, B_flat, 2, I)]
-        - nan_mask_flat: (E, B_flat, 1)
-        - B_flat: number of flattened pseudo-sessions
+        xs_flat (torch.Tensor, float, (E, B_flat, 1, 1, F)): Input features of the samples.
+        state_trajectories_flat (dict[str, torch.Tensor], float, (1, E, B_flat, 2, I) per state): State before and after
+            each step.
+        nan_mask_flat (torch.Tensor, bool, (E, B_flat, 1)): Valid samples of each member.
+        B_flat (int): Number of samples.
     """
     E, B, T, W, F = xs_train.shape
 
@@ -772,28 +866,24 @@ def _run_shooting_epoch_vectorized(
     batch_sessions: torch.Tensor,
     sindy_alpha: float = None,
 ) -> float:
-    """Vectorized shooting epoch: fold all windows into the batch dimension.
-
-    Instead of looping over windows one at a time (each with its own forward,
-    backward, and optimizer step), this function stacks all shooting windows
-    into the batch dimension and processes them in parallel.  For K=1 this
-    reduces T separate forward+backward passes to a single one; for K>1 it
-    reduces T/K × K passes to just K batched passes.  A single backward +
-    optimizer step is performed per call.
+    """One update of the coefficients by shooting: roll the equations out over K trials from the RNN's state at the
+    start of each window and compare them with the RNN's trajectory. All windows are folded into the batch and run in
+    parallel.
 
     Args:
-        model: Model in SINDy training mode (use_sindy=True, RNN frozen)
-        optimizer: SINDy coefficient optimizer
-        xs_train: 5D training data (E, B, T, W, F)
-        state_trajectories: Dict[state_key -> (W, E, B, T+1, I)]
-        nan_mask: (E, B, T) boolean validity mask
-        window_starts: List of trial indices where shooting windows begin
-        K: Shooting window size
-        batch_sessions: Session indices for this batch (tensor)
-        sindy_alpha: L1 penalty strength (None or 0 = disabled)
+        model (BaseModel): Model in SINDy training mode (use_sindy=True, RNN frozen).
+        optimizer (torch.optim.Optimizer): Optimizer of the coefficients. None: only compute the loss.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        state_trajectories (dict, float, (W, E, B, T+1, I) per state): States of the RNN.
+        nan_mask (torch.Tensor, bool, (E, B, T)): Valid trials.
+        window_starts (list, n_windows entries): First trial of every window.
+        K (int): Trials per window.
+        batch_sessions (torch.Tensor, int, (n_sessions,)): Sessions of this batch.
+        sindy_alpha (float): Strength of the L1 penalty on the coefficients. None or 0: off.
 
     Returns:
-        Mean loss over all valid steps
+        loss (float): Mean squared error over the steps, plus the L1 penalty if there is an optimizer; 0 without valid
+            steps.
     """
     T = nan_mask.shape[-1]
     B_batch = len(batch_sessions)
@@ -816,11 +906,6 @@ def _run_shooting_epoch_vectorized(
     }  # each value: (W, E, B_eff, I)
 
     state_noise_std = 0.05
-    # if state_noise_std > 0:
-    #     current_state = {
-    #         s: v + state_noise_std * torch.randn_like(v)
-    #         for s, v in current_state.items()
-    #     }
 
     model.zero_grad()
     total_loss = torch.tensor(0.0, device=model.device)
@@ -874,7 +959,7 @@ def _run_shooting_epoch_vectorized(
 
         if optimizer is not None:
             if sindy_alpha is not None and sindy_alpha > 0:
-                total_loss = total_loss + model.compute_weighted_coefficient_penalty(sindy_alpha=sindy_alpha)
+                total_loss = total_loss + model.compute_coefficient_penalty(sindy_alpha=sindy_alpha)
 
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -900,13 +985,27 @@ def _run_shooting_eval_batched(
     sindy_alpha: float,
     batch_size_sessions: int = None,
 ) -> tuple:
-    """No-grad ridge-solution evaluation over all B_total sessions, chunked and with
-    automatic OOM backoff -- mirrors the batching/backoff the SGD loops right after each
-    call site already do. The plain `batch_sessions=torch.arange(B_total)` single-shot
-    call this replaces has no such backoff, so on models with a large per-session state
-    (e.g. SpiceDDM's evidence_pdf grid) it can OOM outright on datasets the subsequent
-    (batched) SGD loop handles fine. Returns (mean_loss, safe_batch_size) so the caller
-    can seed the SGD loop's batch size with a value already known to fit.
+    """Shooting loss of the current coefficients over all sessions, in batches that are halved until they fit into the
+    GPU memory. Call it under torch.no_grad().
+
+    Args:
+        model (BaseModel): Model in SINDy mode.
+        xs_train (torch.Tensor, float, (E, B_total, T, W, F)): Input features.
+        state_trajectories (dict, float, (W, E, B_total, T+1, I) per state): States of the RNN.
+        nan_mask (torch.Tensor, bool, (E, B_total, T)): Valid trials.
+        window_starts (list, n_windows entries): First trial of every window.
+        K (int): Trials per window.
+        B_total (int): Number of sessions.
+        sindy_alpha (float): Strength of the L1 penalty; without effect here because there is no optimizer.
+        batch_size_sessions (int): First batch size to try. None: all sessions.
+
+    Returns:
+        loss (float): Loss averaged over the batches.
+        batch_size (int): Batch size that fitted, to start the training with.
+
+    Raises:
+        RuntimeError: If even one session does not fit into the GPU memory. Other errors of the forward pass are raised
+            again.
     """
     if batch_size_sessions is None or batch_size_sessions > B_total:
         batch_size_sessions = B_total
@@ -941,70 +1040,58 @@ def _run_shooting_eval_batched(
         batch_size_sessions = max(1, batch_size_sessions // 2)
 
 
-def _run_sindy_training(
-    model: BaseModel,
-    xs_train: torch.Tensor,
-    ys_train: torch.Tensor,
-    xs_train_original: torch.Tensor = None,
-    ys_train_original: torch.Tensor = None,
-    epochs: int = 1000,
-    n_warmup_steps: int = 100,
-    sindy_alpha: float = None,
-    sindy_pruning_frequency: int = None,
-    sindy_ensemble_pruning: float = None,
-    sindy_threshold_pruning: float = None,
-    sindy_pruning_terms: int = None,
-    shooting_steps: int = 20,
-    sindy_ridge: bool = True,
-    epochs_refit: int = None,
-    verbose: bool = True,
-    ):
+def _run_sindy_training(model: BaseModel, xs_train: torch.Tensor, ys_train: torch.Tensor,
+                        xs_train_original: torch.Tensor = None, ys_train_original: torch.Tensor = None,
+                        epochs: int = 1000, n_warmup_steps: int = 100, sindy_alpha: float = None,
+                        sindy_pruning_frequency: int = None, sindy_ensemble_pruning: float = None,
+                        sindy_threshold_pruning: float = None, sindy_pruning_terms: int = None,
+                        shooting_steps: int = 20, sindy_ridge: bool = True, epochs_refit: int = None,
+                        verbose: bool = True) -> BaseModel:
 
-    """
-    Two-phase SINDy refit on frozen RNN hidden states.
+    """Stage 2: refit the equations on the states of the frozen RNN, in two phases.
 
-    Stage 2.1 — Sparsity discovery:
-        Reset all presence masks to fully active, re-initialize coefficients,
-        and train with multi-step shooting (K=shooting_steps) + pruning + L1
-        penalty. Uses the same LR adaptation as Stage 1: warmup at 0.01, then
-        drop to 0.001, boost back to 0.01 after pruning events.
+    Stage 2.1 -- which terms: all terms are active again (except those masked by the model), the coefficients start from
+    a ridge regression and are trained one step ahead (K = 1) with pruning and L1 penalty. It runs only if a pruning
+    rule is given.
 
-    Stage 2.2 — Coefficient estimation:
-        Freeze the discovered sparsity pattern, re-initialize coefficients
-        within the support, and fit using multi-step shooting (K=shooting_steps)
-        without pruning or L1 penalty. Same LR schedule (warmup 0.01 -> 0.001).
+    Stage 2.2 -- coefficients: the found terms are fixed, the coefficients start again from a ridge regression (or at
+    random) and are trained by shooting over `shooting_steps` trials without pruning and L1 penalty.
 
-    Stage 2.1 uses bootstrapped data. Stage 2.2 optionally re-computes
-    trajectories on the full (non-bootstrapped) dataset and averages them
-    across ensemble members to create consensus targets.
+    Stage 2.1 uses the bootstrapped data. With the original data and more than one member, Stage 2.2 uses all sessions;
+    every member is fitted to the states of its own RNN.
 
     Args:
-        model: Trained RNN model with SINDy coefficients
-        xs_train: 5D training data (E, B, T, W, F) — bootstrapped
-        ys_train: 5D training targets — bootstrapped
-        xs_train_original: 4D original training data (B, T, W, F) before
-            bootstrapping. If provided and E > 1, Stage 2.2 re-computes
-            trajectories on full data with ensemble-averaged targets.
-        ys_train_original: 4D original training targets
-        epochs: Training epochs per stage (default: 1000)
-        n_warmup_steps: Warmup epochs per stage (default: 100)
-        sindy_alpha: Degree-weighted L1 penalty strength for Stage 2.1
-        sindy_pruning_frequency: Epochs between pruning events in Stage 2.1
-        sindy_ensemble_pruning: CI test alpha level for Stage 2.1
-        sindy_threshold_pruning: Minimum effect size delta for Stage 2.1
-        shooting_steps: Rollout horizon K for Stage 2.2. (default: 20)
-        epochs_refit: SGD epochs of Stage 2.2 (default None: epochs)
-        verbose: Print progress
+        model (BaseModel): Model with a trained RNN.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features, bootstrapped.
+        ys_train (torch.Tensor, float, (E, B, T, W, A)): Targets, bootstrapped.
+        xs_train_original (torch.Tensor, float, (B, T, W, F)): Input features before bootstrapping. None: Stage 2.2 uses
+            the bootstrapped data.
+        ys_train_original (torch.Tensor, float, (B, T, W, A)): Targets before bootstrapping.
+        epochs (int): Epochs of Stage 2.1.
+        n_warmup_steps (int): Epochs without pruning at the start.
+        sindy_alpha (float): Strength of the L1 penalty in Stage 2.1.
+        sindy_pruning_frequency (int): Epochs between two pruning events.
+        sindy_ensemble_pruning (float): Share of members that must support a term. None: no ensemble test.
+        sindy_threshold_pruning (float): Smallest |coefficient| that counts as support. None: no threshold.
+        sindy_pruning_terms (int): Terms removed at most per event. None: chosen such that all could be removed.
+        shooting_steps (int): Trials per window in Stage 2.2.
+        sindy_ridge (bool): Start Stage 2.2 from a ridge regression.
+        epochs_refit (int): Epochs of Stage 2.2. None: `epochs`.
+        verbose (bool): Print the progress.
 
     Returns:
-        BaseModel: Model with refitted SINDy coefficients
+        model (BaseModel): Model with refitted equations.
+
+    Raises:
+        RuntimeError: If even one session does not fit into the GPU memory; before that, the batch size is halved. Other
+            errors are raised again. A KeyboardInterrupt ends only the current phase.
     """
     _E, B, T, W, F = xs_train.shape
     E = model.ensemble_size
 
     # Collect RNN state trajectories (shared across both stages)
     model.eval(use_sindy=False)
-    state_trajectories, nan_mask = _vectorize_state_sequential(model, xs_train, ys_train, verbose=verbose)
+    state_trajectories, nan_mask = _vectorize_state_sequential(model, xs_train, ys_train)
 
     # LR constants (same schedule as Stage 1)
     lr_base = 0.01
@@ -1200,7 +1287,7 @@ def _run_sindy_training(
         ys_full_5d = _expand_ensemble(ys_train_original, E)
         model.eval(use_sindy=False)
         state_trajectories, nan_mask = _vectorize_state_sequential(
-            model, xs_full_5d, ys_full_5d, verbose=verbose
+            model, xs_full_5d, ys_full_5d
         )
         xs_train = xs_full_5d
         ys_train = ys_full_5d
@@ -1391,27 +1478,49 @@ def _run_joint_training(
     sindy_threshold_pruning: float = None,
     sindy_ensemble_pruning: float = None,
     sindy_pruning_terms: int = None,
-    sindy_reconditioning_epochs: int = 3,
 
     convergence_threshold: float = 0,
     verbose: bool = False,
     keep_log: bool = False,
-    path_save_checkpoints: str = None,
 ) -> Tuple[BaseModel, torch.optim.Optimizer, float, float, float]:
-    """
-    Joint RNN-SINDy optimization with ensemble pruning.
+    """Stage 1: train the RNN on the behaviour together with its equations, with regular pruning of the terms.
 
-    Trains RNN to predict behavior while SINDy regularization pushes
-    dynamics toward sparse equations. Periodic pruning via minimum-effect
-    CI test: a term survives iff |mean| - t_crit * SE > delta, combining
-    statistical significance and practical significance in one test.
-    Optional participant filtering for cross-participant consistency.
-    After each pruning event, SINDy coefficients are ridge-recalibrated.
+    Loss: behaviour + sindy_weight * distance of the RNN to the equations + distance of the equations to the RNN +
+    sindy_alpha * L1 of the coefficients + gate and dictionary penalties. Pruning takes place only if sindy_weight > 0.
 
-    Objective: L_total = L_CE(y, ŷ) + λ_sindy * L_SINDy + α * L_penalty
+    Args:
+        model (BaseModel): Model.
+        xs_train (torch.Tensor, float, (E, B, T, W, F)): Input features.
+        ys_train (torch.Tensor, float, (E, B, T, W, A)): Targets.
+        dataset_test (SpiceDataset, xs: (B_test, T, W, F)): Held-out data, scored after every epoch. None: no scoring.
+        optimizer (torch.optim.Optimizer): Optimizer of the RNN and the coefficients.
+        epochs (int): Highest number of epochs.
+        batch_size (int): Sessions per batch.
+        n_warmup_steps (int): Epochs over which the SINDy weight rises; no pruning before.
+        n_steps (int): Trials per backward pass. None: the whole sequence.
+        loss_fn (callable): Loss of the behaviour.
+        loss_fn_kwargs (dict): Further arguments of `loss_fn`.
+        mask_missing_targets (bool): Leave out steps whose target is NaN.
+        sindy_weight (float): Weight of the SINDy regularization of the RNN.
+        sindy_alpha (float): Strength of the L1 penalty on the coefficients.
+        gate_penalty (float): Strength of the penalty on the individual-level gates.
+        dictionary_penalty (float): Strength of the log penalty on the shared dictionary.
+        sindy_pruning_frequency (int): Epochs between two pruning events.
+        sindy_threshold_pruning (float): Smallest |coefficient| that counts as support of a term.
+        sindy_ensemble_pruning (float): Share of members that must support a term. None (or one member): terms are
+            pruned per member by the threshold.
+        sindy_pruning_terms (int): Terms removed at most per event.
+        convergence_threshold (float): Stop once the smoothed change of the loss falls below this value.
+        verbose (bool): Print the progress.
+        keep_log (bool): Keep every line of the log.
 
     Returns:
-        Tuple of (model, optimizer, loss_train, loss_test_rnn, loss_test_sindy)
+        model (BaseModel): Trained model.
+        optimizer (torch.optim.Optimizer): The optimizer.
+        loss_train (float): Training loss of the last epoch.
+        loss_test_rnn (float | None): Held-out loss of the RNN; None without held-out data.
+        loss_test_sindy (float | None): Held-out loss of the equations; None without held-out data or SINDy weight. A
+            KeyboardInterrupt ends the training early and returns the state so far.
     """
     
     B_total = xs_train.shape[1]
@@ -1430,12 +1539,6 @@ def _run_joint_training(
         min_lr=[optimizer.param_groups[0]['lr']] + [1e-5] * (len(optimizer.param_groups) - 1), # SINDy stays at 0.01, RNN groups can reduce to 1e-5
     )
 
-    # Handle zero epochs case
-    # if epochs == 0:
-    #     if verbose:
-    #         print('No training epochs specified. Model will not be trained.')
-    #     return model, optimizer, 0., 0.
-
     # Training state
     continue_training = True
     converged = False
@@ -1443,7 +1546,6 @@ def _run_joint_training(
     convergence_value = 1
     last_loss = 1
     recency_factor = 0.5
-    len_last_print = 0
     t_start_total = time.time()
     loss_train = 0
     loss_test_rnn = None
@@ -1453,12 +1555,8 @@ def _run_joint_training(
     # Main training loop
     while continue_training:
         try:  # try because of possibility for manual early stopping via keyboard interrupt
-            # --- Learning rate adaptation ---
-            # lr_scheduler.step(n_calls_to_train_model)
-
             if epochs > 0:
                 loss_train = 0
-                t_start = time.time()
 
                 # Compute warmup-scaled SINDy weights
                 if n_calls_to_train_model >= n_warmup_steps:
@@ -1524,10 +1622,9 @@ def _run_joint_training(
 
                 model = model.train()
             
-            # Unified pruning event with ridge recalibration
+            # Pruning event
             if (sindy_weight > 0
                 and sindy_pruning_frequency is not None
-                # and n_calls_to_train_model >= n_warmup_steps
                 ):
 
                 if ((sindy_ensemble_pruning is None or model.ensemble_size==1)
@@ -1540,21 +1637,15 @@ def _run_joint_training(
                 
                 if (n_calls_to_train_model % sindy_pruning_frequency == 0
                     or n_calls_to_train_model == 1
-                    # and n_calls_to_train_model >= n_warmup_steps
                     ):
                     
                     # pruning
                     if n_calls_to_train_model >= n_warmup_steps:       
                         
-                        # Ridge solve before pruning: snap coefficients to MSE-optimal
-                        # so pruning decisions are based on clean estimates
-                        # _ridge_solve_sindy(model, xs_train, ys_train)
-                        
-                        pruned = False
                         if (sindy_ensemble_pruning is not None 
                             and model.ensemble_size > 1
                             ):
-                            model, pruned = _ensemble_pruning(
+                            model, _ = _ensemble_pruning(
                                 model=model,
                                 sindy_ensemble_pruning=sindy_ensemble_pruning,
                                 sindy_threshold_pruning=sindy_threshold_pruning,
@@ -1565,11 +1656,7 @@ def _run_joint_training(
                         elif sindy_threshold_pruning is not None and sindy_threshold_pruning > 0:
                             # Fallback: per-member threshold pruning only (no ensemble test)
                             model.sindy_coefficient_pruning(patience=sindy_pruning_frequency, n_terms_pruning=sindy_pruning_terms)
-                            pruned = True
 
-                        # Reset coefficients + optimizer state, ridge solve + reconditioning
-                        # if pruned:
-                        #     _ridge_recalibrate_sindy(model, xs_train, ys_train, optimizer, n_reconditioning_epochs=sindy_reconditioning_epochs)
 
             # Check convergence
             dloss = last_loss - (loss_test_rnn if dataloader_test is not None else loss_train)
@@ -1580,8 +1667,7 @@ def _run_joint_training(
 
             # Display training status
             if verbose:
-                len_last_print = _print_training_status(
-                    len_last_print=len_last_print,
+                _print_training_status(
                     model=model,
                     n_calls=n_calls_to_train_model,
                     epochs=epochs,
@@ -1592,7 +1678,6 @@ def _run_joint_training(
                     convergence_value=convergence_value,
                     sindy_weight=sindy_weight,
                     lr=optimizer.param_groups[1]["lr"],
-                    warmup_steps=n_warmup_steps,
                     converged=converged,
                     finished=not continue_training,
                     keep_log=keep_log,
@@ -1613,20 +1698,16 @@ def _ensemble_ratio_test(
     threshold: float = 0.0,
     ratio: float = 0.6,
 ) -> torch.Tensor:
-    """
-    Ensemble ratio test: a term survives iff a sufficient fraction of
-    ensemble members have |coefficient| > threshold.
+    """A term passes if a sufficient share of the ensemble members holds it with |coefficient| > threshold.
 
     Args:
-        coefficients: [E, P, X, terms] raw coefficient values
-        presence: [E, P, X, terms] boolean presence mask
-        threshold: minimum absolute coefficient value for a member to
-                   count as supporting the term (default: 0.0)
-        ratio: minimum fraction of ensemble members that must exceed
-               the threshold for the term to survive (default: 0.6)
+        coefficients (torch.Tensor, float, (E, P, X, n_terms)): Coefficients.
+        presence (torch.Tensor, bool, (E, P, X, n_terms)): Active terms.
+        threshold (float): Smallest |coefficient| that counts as support.
+        ratio (float): Share of members that must support the term.
 
     Returns:
-        [P, X, terms] boolean mask — True where term passes the ratio test
+        significant (torch.Tensor, bool, (P, X, n_terms)): Terms that pass.
     """
     effective_coeffs = (coefficients * presence.float()).detach()
     E = effective_coeffs.shape[0]
@@ -1645,20 +1726,15 @@ def _compute_ensemble_masks(
     verbose: bool = True,
     **test_fn_kwargs,
 ) -> dict:
-    """
-    Per-participant ensemble confidence filtering via the ensemble ratio test.
-
-    For each (participant, experiment, term), tests whether a sufficient
-    fraction of ensemble members agree the term is non-zero.
+    """Run the ensemble ratio test for every module.
 
     Args:
-        model: trained model with SINDy coefficients
-        verbose: print filtering results
-        **test_fn_kwargs: keyword arguments passed to _ensemble_ratio_test
-            (threshold, ratio)
+        model (BaseModel): Model.
+        verbose (bool): Print how many terms pass.
+        **test_fn_kwargs (float): `threshold` and `ratio` of ``_ensemble_ratio_test``.
 
     Returns:
-        Dict mapping module names to [P, X, terms] boolean masks
+        ensemble_masks (dict, bool, (P, X, n_terms) per module): Terms that pass.
     """
     ensemble_masks = {}
 
@@ -1686,17 +1762,16 @@ def _compute_pruning_masks(
     ensemble_test_kwargs: dict = None,
     verbose: bool = True,
 ) -> dict:
-    """
-    Ensemble ratio-test filtering per (participant, experiment, term).
+    """Terms that survive a pruning event.
 
     Args:
-        model: trained model with SINDy coefficients
-        ensemble_test_kwargs: keyword arguments passed to _ensemble_ratio_test
-            (threshold, ratio). None skips ensemble filtering.
-        verbose: print filtering results
+        model (BaseModel): Model.
+        ensemble_test_kwargs (dict): `threshold` and `ratio` of ``_ensemble_ratio_test``. None: no test, a term survives
+            if any member holds it.
+        verbose (bool): Print how many terms pass.
 
     Returns:
-        Dict mapping module names to [P, X, terms] boolean masks
+        masks (dict, bool, (P, X, n_terms) per module): Terms that survive.
     """
     if ensemble_test_kwargs is not None:
         return _compute_ensemble_masks(model, verbose=verbose, **ensemble_test_kwargs)
@@ -1734,7 +1809,6 @@ def fit_spice(
     sindy_threshold_pruning: float = None,
     sindy_ensemble_pruning: float = None,
     sindy_pruning_terms: int = None,
-    sindy_reconditioning_epochs: int = 3,
     sindy_refit: bool = True,
     sindy_ridge: bool = True,
     sindy_shooting_steps: int = 20,
@@ -1744,73 +1818,65 @@ def fit_spice(
     keep_log: bool = False,
     path_save_checkpoints: str = None,
 ) -> Tuple[BaseModel, torch.optim.Optimizer, float]:
-    """
-    Two-stage SPICE training pipeline with ensemble pruning.
+    """Train a SPICE model in two stages.
 
-    Stage 1 (Joint Training with Minimum-Effect CI Pruning):
-        Train RNN + SINDy jointly with L_CE + λ_sindy * L_SINDy + α * L_penalty.
-        Periodic pruning via minimum-effect CI test: a term survives iff
-        |mean| - t_crit * SE > delta, where delta = sindy_threshold_pruning.
-        This unifies statistical significance and practical significance in
-        a single test, avoiding the cascade where per-member threshold pruning
-        erodes ensemble consensus. Terms must fail 2 consecutive pruning events
-        before permanent removal. After each pruning event, SINDy coefficients
-        are ridge-recalibrated and the optimizer is reconditioned.
+    Stage 1 (``_run_joint_training``): the RNN learns to predict the behaviour, together with its equations. A term is
+    pruned after it has failed the ensemble ratio test in two events in a row.
 
-    Stage 2 (Final SINDy Refit):
-        Freeze RNN weights and refit SINDy coefficients via ridge solve on
-        stable hidden states. Single-pass: solve → prune → refit.
+    Stage 2 (``_run_sindy_training``): the RNN is frozen and the equations are refitted on its states.
 
     Args:
-        model: RNN model with SINDy integration
-        dataset_train: Training dataset
-        dataset_test: Validation dataset (optional)
-        optimizer: PyTorch optimizer
-        epochs: Total training epochs
-        batch_size: Training batch size (None = auto-detect max via GPU probing, int = fixed)
-        bootstrap: Resample training sessions with replacement per ensemble member
-            (only when ensemble_size > 1). False = every member sees the full dataset,
-            so members differ only by initialization and dropout.
-        n_steps: BPTT truncation length
-        subblock_trials: Stage 1 trains on sub-blocks of this many trials instead of whole sessions: the
+        model (BaseModel): Model.
+        dataset_train (SpiceDataset, xs: (B, T, W, F), ys: (B, T, W, A)): Training data.
+        dataset_test (SpiceDataset, xs: (B_test, T, W, F), ys: (B_test, T, W, A)): Held-out data, scored during the
+            training. None: no scoring.
+        optimizer (torch.optim.Optimizer): Optimizer of the RNN and the coefficients.
+        epochs (int): Epochs of Stage 1; 0 skips it.
+        batch_size (int): Sessions per batch. None: all sessions. Halved until it fits into the GPU memory.
+        n_warmup_steps (int): Epochs over which the SINDy weight rises; no pruning before. None: a quarter of the
+            epochs.
+        bootstrap (bool): Resample the training sessions with replacement for every member (only if E > 1). False: every
+            member sees the full dataset, so members differ only by their initialization and dropout.
+        n_steps (int): Trials per backward pass (truncated BPTT). None: the whole sequence.
+        subblock_trials (int): Stage 1 trains on sub-blocks of this many trials instead of whole sessions: the
             sub-blocks of all sessions run in parallel, so a batch steps through subblock_warmup + subblock_trials
-            trials instead of a session's. None = whole sessions. Stage 2, the validation and the final losses
-            use whole sessions.
-        subblock_warmup: Trials before every sub-block that run (from the initial state) but do not count in the
+            trials. None: whole sessions. Stage 2, the validation and the final losses use whole sessions.
+        subblock_warmup (int): Trials before every sub-block that run (from the initial state) but do not count in the
             loss, to bring the state to where the sub-block starts.
-        checkpoint_trials: Gradient checkpointing of the trials in Stage 1 (models that run their trials through
-            BaseModel.run_trial): same gradients, the backward pass keeps one trial's intermediate results instead
-            of all, at the cost of recomputing every trial's forward pass once.
-        convergence_threshold: Early stopping threshold
-        loss_fn: Loss function for behavioral prediction
-        sindy_weight: λ_sindy regularization strength
-        sindy_alpha: Degree-weighted L1 penalty strength
-        gate_penalty: L1 penalty on the individual-level gates sigmoid(U @ embedding) of the RNN modules (0 = disabled)
-        dictionary_penalty: Log penalty on the group-level feature weights of the RNN modules (0 = disabled)
-        sindy_threshold_pruning: Minimum |coefficient| for a member to count as
-            supporting a term in the ensemble ratio test. When
-            sindy_ensemble_pruning is None, falls back to per-member hard
-            thresholding. (None or 0 to disable; default: None)
-        sindy_pruning_frequency: Epochs between pruning events
-        sindy_ensemble_pruning: Minimum fraction of ensemble members that must
-            exceed sindy_threshold_pruning for a term to survive (ensemble
-            ratio test). Primary pruning mechanism. None to disable.
-        sindy_reconditioning_epochs: Number of pure SINDy SGD epochs after each
-            ridge recalibration to warm-start the optimizer. Uses one-shot
-            gradient seeding on the first epoch. (default: 3, 0 to disable)
-        sindy_refit_epochs: SGD epochs of Stage 2.2 (coefficient estimation). (default: 1000)
-        sindy_shooting_steps: Number of consecutive trials to roll out in SINDy
-            mode during Stage 2 coefficient fitting before computing loss.
-            1 = one-step-ahead. Values > 1 enable multi-step shooting which
-            penalizes error accumulation and produces more stable autoregressive
-            rollouts. (default: 20)
-        verbose: Print progress
-        keep_log: Keep full training log (vs. live update)
-        n_warmup_steps: Warmup epochs for SINDy weight (no pruning during warmup)
-        path_save_checkpoints: Path for saving checkpoints
+        checkpoint_trials (bool): Gradient checkpointing of the trials in Stage 1 (models that run their trials through
+            ``BaseModel.run_trial``): same gradients, the backward pass keeps one trial's intermediate results instead
+            of all, at the cost of computing every trial's forward pass once more.
+        convergence_threshold (float): Stage 1 stops once the smoothed change of the loss falls below this value.
+        loss_fn (callable): Loss of the behaviour.
+        loss_fn_kwargs (dict): Further arguments of `loss_fn`.
+        sindy_weight (float): Weight of the SINDy regularization of the RNN.
+        sindy_alpha (float): Strength of the L1 penalty on the coefficients.
+        gate_penalty (float): Strength of the penalty on the individual-level gates sigmoid(U @ embedding). 0: off.
+        dictionary_penalty (float): Strength of the log penalty on the group-level feature weights. 0: off.
+        sindy_pruning_frequency (int): Epochs between two pruning events.
+        sindy_threshold_pruning (float): Smallest |coefficient| with which a member counts as supporting a term. Without
+            `sindy_ensemble_pruning` terms are pruned per member by this threshold. None or 0: no threshold.
+        sindy_ensemble_pruning (float): Share of members that must support a term for it to survive; the main pruning
+            mechanism. None: off.
+        sindy_pruning_terms (int): Terms removed at most per event. None: chosen such that all could be removed within
+            the epochs after the warm-up.
+        sindy_refit (bool): Run Stage 2.
+        sindy_ridge (bool): Start Stage 2.2 from a ridge regression.
+        sindy_shooting_steps (int): Trials rolled out in Stage 2.2 before the error is measured. 1: one step ahead;
+            larger values penalize errors that add up and give more stable rollouts.
+        sindy_refit_epochs (int): Epochs of Stage 2.2.
+        verbose (bool): Print the progress.
+        keep_log (bool): Keep every line of the log instead of updating one block.
+        path_save_checkpoints (str): Path (.pkl) of the final model; the model after Stage 1 is saved next to it as
+            <name>_stage1.pkl. None: not saved.
 
     Returns:
-        Tuple of (trained_model, optimizer)
+        model (BaseModel): Trained model, set to evaluation with its equations.
+        optimizer (torch.optim.Optimizer): The optimizer.
+
+    Raises:
+        RuntimeError: If even one session does not fit into the GPU memory. Other errors of the training are raised
+            again.
     """
 
     print(f"CUDA available: {torch.cuda.is_available()}; training on {model.device}")
@@ -1923,11 +1989,9 @@ def fit_spice(
                     sindy_pruning_frequency=sindy_pruning_frequency,
                     sindy_ensemble_pruning=sindy_ensemble_pruning,
                     sindy_pruning_terms=sindy_pruning_terms,
-                    sindy_reconditioning_epochs=sindy_reconditioning_epochs,
 
                     verbose=verbose,
                     keep_log=keep_log,
-                    path_save_checkpoints=path_save_checkpoints,
                 )
                 model, optimizer, loss_train, loss_test_rnn, loss_test_sindy = results
                 break
@@ -2031,7 +2095,6 @@ def fit_spice(
 
                 verbose=False,
                 keep_log=False,
-                path_save_checkpoints=None,
             )
            
         if dataset_test is not None:
@@ -2058,7 +2121,6 @@ def fit_spice(
 
                 verbose=False,
                 keep_log=False,
-                path_save_checkpoints=None,
             )
 
             msg_result = "\t         Training    Validation"

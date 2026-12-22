@@ -6,8 +6,7 @@ import time
 import torch
 import numpy as np
 from sklearn.base import BaseEstimator
-from typing import Dict, Optional, Tuple, List, Union
-from copy import copy
+from typing import Dict, List, Optional, Union
 
 from .spice_training import fit_spice, cross_entropy_loss
 from .model import BaseModel
@@ -72,7 +71,6 @@ class SpiceEstimator(BaseEstimator):
         sindy_threshold_pruning: Optional[float] = 0.05,  # Optional per-member threshold pruning (None to disable)
         sindy_ensemble_pruning: Optional[float] = 0.5,  # Minimum ensemble ratio for a term to survive (primary pruning mechanism)
         sindy_pruning_terms: Optional[int] = None, # Number of pruned terms per pruning event (Defaults to None: Computed automatically such that n_coefficients can reach 0 within 'epochs-epochs_warmup' epochs)
-        sindy_reconditioning_epochs: Optional[int] = 3,  # Pure SINDy SGD epochs after ridge recalibration
         sindy_refit: Optional[bool] = True,  # Enable Stage 2 Training (SINDy refit on frozen RNN parameters)
         sindy_ridge: Optional[bool] = True,  # Use ridge regression initialization in Stage 2.2 (falls back to SGD on failure)
         sindy_shooting_steps: Optional[int] = 100,  # Multi-step shooting horizon for Stage 2 (1 = one-step-ahead)
@@ -85,68 +83,77 @@ class SpiceEstimator(BaseEstimator):
         
         kwargs_spice_class: Optional[dict] = {},
     ):
-        """
+        """Create the model and its optimizer.
+
         Args:
-            spice_class: RNN class. Can be one of the precoded models or a custom BaseModel subclass.
-            spice_config: SpiceConfig defining submodules, memory states, and logit mapping.
-            n_actions: Number of observable actions.
-            n_items: Number of internal item representations (defaults to n_actions if None).
-            n_participants: Number of participants in the dataset.
-            n_experiments: Number of experiments.
-            n_reward_features: Number of reward feature columns in the dataset.
-            epochs: Number of training epochs.
-            warmup_steps: Epochs of exponential SINDy weight warmup (no pruning during warmup).
-            bootstrap: Resample training sessions with replacement per ensemble member
-                (only when ensemble_size > 1). False = every member sees the full dataset.
-            n_steps_per_call: BPTT truncation length (None = full sequence).
-            subblock_trials: Stage 1 trains on sub-blocks of this many trials, run in parallel, instead of whole
-                sessions (see fit_spice). None = whole sessions.
-            subblock_warmup: Warm-up trials before every sub-block that do not count in the loss.
-            checkpoint_trials: Gradient checkpointing of the trials in Stage 1, for models that run their trials
-                through BaseModel.run_trial (same gradients, far less memory, one extra forward pass).
-            batch_size: Training batch size (None = auto-detect max via GPU probing).
-            learning_rate: Learning rate for RNN parameters.
-            convergence_threshold: Early stopping threshold (0 = disabled).
-            device: Compute device (default: 'cpu').
-            ensemble_size: Number of independent RNN ensemble members.
-            l2_rnn: L2 weight decay for RNN parameters.
-            feature_penalty: Additional L2 weight decay on the RNN modules' group-level weights (feature
-                weights/biases, readout weights/bias); keeps shrinking individual-level gates from being
-                compensated by larger group-level weights and favors the minimum-norm solution among
-                behaviorally equivalent ones (e.g. constant drives equal for all options).
-            gate_penalty: L1 penalty on the individual-level gates sigmoid(U @ embedding) in Stage 1;
-                gates near 0 switch features (and with all of them the module) off per individual.
-            gate_norm: Norm of the gate penalty: 'l1' (indifferent to how an effect is split over gates) or
-                'log' (normalized log(1 + g/0.1): one open gate is cheaper than several half-open ones).
-            dictionary_penalty: Strength of a normalized log penalty on the group-level feature weights
-                (inputs and state -> features, the shared dictionary), which then leave feature_penalty's L2;
-                concentrates every feature on few inputs. 0 = disabled (L2 via feature_penalty).
-            dictionary_bias: With dictionary_penalty > 0, the feature biases get the log penalty as well (and leave
-                feature_penalty's L2): an offset is then carried by few features (and modules), not spread.
-            module_gate: Individual-level module gates. False fixes them to 1 and drops them from the gate penalty:
-                a module is then switched off by closing all its feature gates, at no extra cost per module.
-            dropout: Dropout rate in GRU modules.
-            loss_fn: Behavioral loss function (prediction, target) -> scalar.
-            use_sindy: Enable SINDy integration.
-            sindy_weight: Lambda for SINDy regularization loss.
-            sindy_alpha: Degree-weighted L1 penalty strength.
-            sindy_library_polynomial_degree: Max polynomial degree for SINDy candidate library.
-            sindy_pruning_frequency: Epochs between pruning events.
-            sindy_threshold_pruning: Minimum |coefficient| for a member to count as
-                supporting a term in the ensemble ratio test (None = disabled).
-            sindy_ensemble_pruning: Minimum fraction of ensemble members that must
-                exceed sindy_threshold_pruning for a term to survive. Primary pruning mechanism.
-            sindy_reconditioning_epochs: Pure SINDy SGD epochs after ridge recalibration to warm-start the optimizer (0 = disable).
-            sindy_ridge: Use closed-form ridge regression to initialize SINDy coefficients in Stage 2.2.
-                Falls back to SGD on failure. Set False to use pure SGD. (default: True)
-            sindy_shooting_steps: Multi-step shooting horizon for Stage 2 SINDy refit.
-                1 = one-step-ahead. Values > 1 roll out K steps to penalize compounding error. (default: 20)
-            sindy_refit_epochs: SGD epochs of Stage 2.2 (coefficient estimation). (default: 1000)
-            verbose: Print training progress.
-            keep_log: Keep full training log (vs. live terminal update).
-            save_path_spice: File path (.pkl) to auto-save SPICE model after training.
-            compiled_forward: Use @torch.compile for forward loops.
-            kwargs_rnn_class: Extra keyword arguments forwarded to spice_class.__init__().
+            spice_class (BaseModel): Class of the model: a precoded model or your own subclass of BaseModel.
+            spice_config (SpiceConfig): Modules, memory states and inputs of the model.
+            n_actions (int): Number of observable actions.
+            n_participants (int): Number of participants in the dataset.
+            n_experiments (int): Number of experiments in the dataset.
+            n_items (int): Number of internal item representations. None: n_actions.
+            n_reward_features (int): Number of reward columns in the dataset. None: n_actions.
+            epochs (Optional[int]): Epochs of Stage 1.
+            warmup_steps (Optional[int]): Epochs over which the SINDy weight rises exponentially; no pruning during the
+                warm-up.
+            bootstrap (Optional[bool]): Resample the training sessions with replacement for every ensemble member (only
+                if ensemble_size > 1). False: every member sees the full dataset.
+            n_steps_per_call (Optional[int]): Trials per backward pass (truncated BPTT). None: the full sequence.
+            subblock_trials (Optional[int]): Stage 1 trains on sub-blocks of this many trials, run in parallel, instead
+                of whole sessions (see ``fit_spice``). None: whole sessions.
+            subblock_warmup (Optional[int]): Warm-up trials before every sub-block that do not count in the loss.
+            checkpoint_trials (Optional[bool]): Gradient checkpointing of the trials in Stage 1, for models that run
+                their trials through ``BaseModel.run_trial`` (same gradients, far less memory, one extra forward pass).
+            batch_size (Optional[int]): Sessions per training batch. None: all sessions, halved until they fit into the
+                GPU memory.
+            learning_rate (Optional[float]): Learning rate of the RNN parameters.
+            convergence_threshold (Optional[float]): Stage 1 stops early once the smoothed change of the loss falls
+                below this value; 0: never.
+            device (Optional[torch.device]): Device of the model.
+            ensemble_size (Optional[int]): Number of ensemble members.
+            l2_rnn (Optional[float]): L2 weight decay on the RNN parameters.
+            feature_penalty (Optional[float]): Additional L2 weight decay on the group-level weights of the RNN modules
+                (feature weights and biases, readout weights and bias). It keeps shrinking gates from being compensated
+                by larger group-level weights and favours the solution with the smallest weights among those with equal
+                behaviour.
+            gate_penalty (Optional[float]): Penalty on the individual-level gates sigmoid(U @ embedding) in Stage 1.
+                Gates near 0 switch features (and with all of them the module) off for a participant.
+            gate_norm (Optional[str]): Norm of the gate penalty: 'l1' (indifferent to how an effect is split over gates)
+                or 'log' (normalized log(1 + g/0.1): one open gate is cheaper than several half-open ones).
+            dictionary_penalty (Optional[float]): Strength of a normalized log penalty on the group-level feature
+                weights (inputs and state -> features, the shared dictionary), which then leave the L2 of
+                `feature_penalty`; concentrates every feature on few inputs. 0: off.
+            dictionary_bias (Optional[bool]): With dictionary_penalty > 0 the feature biases get the log penalty as well
+                (and leave the L2 of `feature_penalty`), so that an offset is carried by few features and modules.
+            module_gate (Optional[bool]): Individual-level gates of whole modules. False fixes them to 1 and leaves them
+                out of the gate penalty: a module is then switched off by closing all its feature gates, at no extra
+                cost per module.
+            dropout (Optional[float]): Dropout rate of the RNN modules and embeddings.
+            loss_fn (Optional[callable]): Loss of the behaviour, (prediction, target, **loss_fn_kwargs) -> scalar.
+            loss_fn_kwargs (Optional[dict]): Further arguments of `loss_fn`.
+            embedding_size (Optional[int]): Size of the participant embedding.
+            use_sindy (Optional[bool]): Forward passes run through the equations instead of the RNN.
+            sindy_weight (Optional[float]): Weight of the SINDy regularization of the RNN in Stage 1.
+            sindy_alpha (Optional[float]): Strength of the L1 penalty on the SINDy coefficients.
+            sindy_library_polynomial_degree (Optional[int]): Highest polynomial degree of the candidate terms.
+            sindy_pruning_frequency (Optional[int]): Epochs between two pruning events.
+            sindy_threshold_pruning (Optional[float]): Smallest |coefficient| with which a member counts as supporting a
+                term in the ensemble ratio test. None: no threshold.
+            sindy_ensemble_pruning (Optional[float]): Share of ensemble members that must support a term for it to
+                survive; the main pruning mechanism.
+            sindy_pruning_terms (Optional[int]): Terms removed at most per pruning event. None: chosen such that all
+                terms could be removed within the epochs after the warm-up.
+            sindy_refit (Optional[bool]): Run Stage 2 (refit of the equations on the frozen RNN).
+            sindy_ridge (Optional[bool]): Start the coefficients of Stage 2.2 from a closed-form ridge regression; falls
+                back to SGD from a random start if it fails. False: only SGD.
+            sindy_shooting_steps (Optional[int]): Trials rolled out in Stage 2.2 before the error is measured. 1: one
+                step ahead; larger values penalize errors that add up.
+            sindy_refit_epochs (Optional[int]): SGD epochs of Stage 2.2 (coefficient estimation).
+            verbose (Optional[bool]): Print the progress of the training.
+            keep_log (Optional[bool]): Keep every line of the training log instead of updating one block.
+            save_path_spice (Optional[str]): File (.pkl) to save the model to after the training.
+            compiled_forward (Optional[bool]): Compile the forward pass of the modules with torch.compile.
+            kwargs_spice_class (Optional[dict]): Further arguments of `spice_class`.
         """
         
         super(BaseEstimator, self).__init__()
@@ -165,7 +172,6 @@ class SpiceEstimator(BaseEstimator):
         self.device = device
         self.verbose = verbose
         self.keep_log = keep_log
-        self.deterministic = False
         self.loss_fn = loss_fn
         self.loss_fn_kwargs = loss_fn_kwargs
         self.compiled_forward = compiled_forward
@@ -183,7 +189,6 @@ class SpiceEstimator(BaseEstimator):
         self.sindy_threshold_pruning = sindy_threshold_pruning
         self.sindy_ensemble_pruning = sindy_ensemble_pruning
         self.sindy_pruning_terms = sindy_pruning_terms
-        self.sindy_reconditioning_epochs = sindy_reconditioning_epochs
         self.sindy_refit = sindy_refit
         self.sindy_ridge = sindy_ridge
         self.sindy_shooting_steps = sindy_shooting_steps
@@ -205,7 +210,6 @@ class SpiceEstimator(BaseEstimator):
         # SPICE attributes
         self.spice_config = spice_config
         self.spice_class = spice_class
-        self.spice_features = None
         self.kwargs_spice_class = kwargs_spice_class
         self.model = spice_class(
             n_actions=n_actions,
@@ -255,12 +259,15 @@ class SpiceEstimator(BaseEstimator):
             )
         
     def fit(self, data: np.ndarray, targets: np.ndarray, data_test: np.ndarray = None, target_test: np.ndarray = None):
-        """
-        Fit the RNN and SPICE models to given data.
-        
+        """Fit the RNN and its equations (``fit_spice``) and save the model if `save_path_spice` is set.
+
         Args:
-            conditions: Array of shape (n_participants, n_trials, n_features)
-            targets: Array of shape (n_participants, n_trials, n_actions)
+            data (np.ndarray, float, (sessions, outer_ts, within_ts, features)): Training inputs, xs of a SpiceDataset.
+            targets (np.ndarray, float, (sessions, outer_ts, within_ts, n_actions)): Training targets, ys of a
+                SpiceDataset.
+            data_test (np.ndarray, float, (test sessions, outer_ts, within_ts, features)): Held-out inputs, scored
+                during the training. None: no scoring.
+            target_test (np.ndarray, float, (test sessions, outer_ts, within_ts, n_actions)): Held-out targets.
         """
         
         dataset = SpiceDataset(data, targets)
@@ -299,7 +306,6 @@ class SpiceEstimator(BaseEstimator):
             sindy_threshold_pruning=self.sindy_threshold_pruning,
             sindy_ensemble_pruning=self.sindy_ensemble_pruning,
             sindy_pruning_terms=self.sindy_pruning_terms,
-            sindy_reconditioning_epochs=self.sindy_reconditioning_epochs,
             sindy_refit=self.sindy_refit,
             sindy_ridge=self.sindy_ridge,
             sindy_shooting_steps=self.sindy_shooting_steps,
@@ -322,16 +328,20 @@ class SpiceEstimator(BaseEstimator):
             self.save_spice(self.save_path_spice)
    
     def predict(self, conditions: np.ndarray) -> np.ndarray:
-        """
-        Make predictions using both RNN and SPICE models.
-        
+        """Outputs of the model (logits of the next choice), from the equations or the RNN (see ``eval``).
+
+        Predictions of the equations are those of ensemble member 0, predictions of the RNN the mean over the members.
+
         Args:
-            conditions: Array of shape (n_participants, n_trials, n_features)
-            
+            conditions (np.ndarray, float, (sessions, outer_ts, within_ts, features)): Inputs, xs of a SpiceDataset;
+                array or tensor.
+
         Returns:
-            Tuple containing:
-            - RNN predictions
-            - SPICE predictions
+            prediction (np.ndarray, float, (sessions, outer_ts, 1, n_actions)): Logits (or the outputs of the model at
+                hand).
+
+        Raises:
+            TypeError: If `conditions` is neither an array nor a tensor.
         """
         
         if isinstance(conditions, np.ndarray):
@@ -339,10 +349,10 @@ class SpiceEstimator(BaseEstimator):
         elif isinstance(conditions, torch.Tensor):
             pass
         else:
-            raise TypeError(f"conditions must be either of type numpy.ndarray or torch.Tensor.")
+            raise TypeError("conditions must be either of type numpy.ndarray or torch.Tensor.")
         
         logits = self.model(conditions)[0]
-        # SINDy mode: use member 0 (all members fitted to consensus targets)
+        # SINDy mode: use member 0
         # RNN mode: use ensemble mean (no single member saw all data)
         if logits.dim() == 5:
             prediction = logits[0] if self.model.use_sindy else logits.mean(dim=0)
@@ -352,41 +362,80 @@ class SpiceEstimator(BaseEstimator):
         return prediction
     
     def print_spice_model(self, participant_id: int = 0, experiment_id: int = 0) -> None:
-        """
-        Get the learned SPICE features and equations.
+        """Print the equations of one participant.
+
+        Args:
+            participant_id (int): Index of the participant.
+            experiment_id (int): Index of the experiment.
         """
         
         self.model.print(participant_id=participant_id, experiment_id=experiment_id)
 
-    def get_participant_embeddings(self, ensemble_id: int = 0) -> Dict:
-        if hasattr(self.model, 'participant_embedding'):
-            participant_ids = torch.arange(self.n_participants, device=self.device, dtype=torch.int32)
-            embeddings = self.model.participant_embedding(participant_ids)  # (E, P, D)
-            embeddings = embeddings[ensemble_id]  # (P, D)
-            return {pid: embeddings[pid] for pid in range(self.n_participants)}
-        else:
-            print(f'RNN model has no participant_embedding module.')
-            return None
-
     def get_sindy_coefficients(self, key_module: Optional[str] = None, aggregate: bool = False) -> Dict[str, np.ndarray]:
-        """Returns a dict of modules holding a numpy array with the sindy coefficients of shape (ensemble, participant, experiment, coefficient)."""
+        """Coefficients of the equations, 0 for removed terms.
+
+        Args:
+            key_module (Optional[str]): Module to return. None: all modules.
+            aggregate (bool): Average the coefficients over the ensemble members that hold the term.
+
+        Returns:
+            coefficients (dict[str, torch.Tensor], float, (E, P, X, n_terms) per module; (P, X, n_terms) with
+                `aggregate`): Coefficients of each module.
+        """
         
         return self.model.get_sindy_coefficients(key_module=key_module, aggregate=aggregate)
     
-    def count_sindy_coefficients(self, aggregate: bool = True):
+    def count_sindy_coefficients(self, aggregate: bool = True) -> torch.Tensor:
+        """Number of active coefficients.
+
+        Args:
+            aggregate (bool): Count in the ensemble-averaged equations instead of each member's.
+
+        Returns:
+            counts (torch.Tensor, float, (P, X) with `aggregate`, else (E, P, X)): Active coefficients per participant
+                and experiment.
+        """
         return self.model.count_sindy_coefficients(aggregate=aggregate)
 
-    def count_parameters(self, aggregate: bool = True):
-        """Active SINDy coefficients plus constants per (participant, experiment)."""
+    def count_parameters(self, aggregate: bool = True) -> torch.Tensor:
+        """Number of free parameters: the active coefficients plus the constants.
+
+        Args:
+            aggregate (bool): Count in the ensemble-averaged equations instead of each member's.
+
+        Returns:
+            counts (torch.Tensor, float, (P, X) with `aggregate`, else (E, P, X)): Parameters per participant and
+                experiment.
+        """
         return self.model.count_parameters(aggregate=aggregate)
 
-    def get_modules(self):
+    def get_modules(self) -> list[str]:
+        """Names of the discovered modules.
+
+        Returns:
+            modules (list[str], n_modules entries): Module names.
+        """
         return self.model.get_modules()
     
     def get_candidate_terms(self, key_module: Optional[str] = None) -> Union[Dict[str, List[str]], List[str]]:
+        """Candidate terms of the equations.
+
+        Args:
+            key_module (Optional[str]): Module to return. None: all modules.
+
+        Returns:
+            terms (Union[Dict[str, List[str]], List[str]], n_terms entries per module): Term names of the module, or a
+                dict of them for all modules.
+        """
         return self.model.get_candidate_terms(key_module=key_module)
         
-    def load_spice(self, path_model: str, deterministic: bool = True):
+    def load_spice(self, path_model: str):
+        """Load a saved model (``save_spice``). The model is rebuilt with the ensemble size of the file and set to
+        evaluation with its equations.
+
+        Args:
+            path_model (str): Path of the .pkl file.
+        """
         
         # LOAD RNN MODEL AND OPTIMIZER
                 
@@ -413,7 +462,7 @@ class SpiceEstimator(BaseEstimator):
             **self.kwargs_spice_class,
             )
         
-        # the model built above holds its theory-driven prior mask (set in its __init__, e.g. preprocess_coefficients); a
+        # the model built above holds its theory-driven prior mask (set in its __init__, mask_redundant_terms); a
         # mask saved with the checkpoint can only narrow it further (checkpoints saved before the mask was kept in
         # them carry none, or an all-ones one)
         self.model.sindy_coefficients_presence = loaded_parameters['sindy_coefficients_presence']
@@ -429,12 +478,11 @@ class SpiceEstimator(BaseEstimator):
         self.model = self.model.to(self.model.device)
         self.model.eval()
             
-    def save_spice(self, path_rnn: str):
-        """
-        Save the SPICE model (RNN weights, optimizer state, and SINDy coefficient masks) to a .pkl file.
+    def save_spice(self, path: str):
+        """Save the weights, the state of the optimizer and the masks of the active terms.
 
         Args:
-            path_rnn: File path to save the model.
+            path (str): Path of the .pkl file.
         """
         
         # Save RNN model
@@ -446,24 +494,47 @@ class SpiceEstimator(BaseEstimator):
             # module gates switched off (set_regularization(module_gate=False)) are not in the state dict
             'module_gate': {name: rnn_module.use_module_gate for name, rnn_module in self.model.submodules_rnn.items()},
             }
-        torch.save(state_dict, path_rnn)
+        torch.save(state_dict, path)
         
-    def set_device(self, device: torch.device):
-        self.model.to(device)
-        self.device = device
-    
     def set_use_sindy(self, mode: bool = True):
-        """Forward passes through the SINDy equations (True) or the RNN (False)."""
+        """Choose whether forward passes run through the equations or the RNN.
+
+        Args:
+            mode (bool): True: equations, False: RNN.
+        """
         self.use_sindy = mode
         self.model.use_sindy = mode
     
     def eval(self, use_sindy: bool = True):
+        """Set the model to evaluation.
+
+        Args:
+            use_sindy (bool): Run forward passes through the equations (True) or the RNN (False).
+        """
         self.model.eval(use_sindy=use_sindy)
         self.set_use_sindy(mode=use_sindy)
         
     def train(self, mode: bool = True, use_sindy: bool = False):
+        """Set the model to training.
+
+        Args:
+            mode (bool): True: training, False: evaluation.
+            use_sindy (bool): Run forward passes through the equations (True) or the RNN (False).
+        """
         self.model.train(mode=mode, use_sindy=use_sindy)
         self.set_use_sindy(mode=use_sindy)
     
     def __call__(self, conditions: torch.Tensor, state: torch.Tensor = None) -> torch.Tensor:
+        """Run the model.
+
+        Args:
+            conditions (torch.Tensor, float, (sessions, outer_ts, within_ts, features) or with a leading E): Inputs, xs
+                of a SpiceDataset.
+            state (dict[str, torch.Tensor] | None, (W, E, sessions, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, sessions, outer_ts, 1, n_actions)): Outputs of every ensemble member.
+            state (dict[str, torch.Tensor], float, (W, E, sessions, I) per state): Memory states after the last trial.
+        """
         return self.model(conditions, state)

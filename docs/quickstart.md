@@ -4,145 +4,75 @@ title: Quick Start
 nav_order: 3
 ---
 
-# Quick Start Guide
+# Quick Start
 
-This guide will help you get started with SPICE by walking through a complete example using a two-armed bandit task.
-
-## Basic Usage
-
-Here's a complete example that demonstrates the core functionality of SPICE:
+SPICE needs a table with one row per trial: who (`participant`), which session (`block`), what they chose (`choice`) and what
+they got (`reward`). This example simulates one: 20 learners on a two-armed bandit.
 
 ```python
-from spice.estimator import SpiceEstimator
-from spice.precoded import RescorlaWagnerRNN, RESCOLA_WAGNER_CONFIG
-from spice.resources.bandits import BanditsDrift, AgentQ, create_dataset
+import numpy as np
+import pandas as pd
 
-# Step 1: Create a simulated environment
-environment = BanditsDrift(
-    sigma=0.2,  # Noise level in the environment
-    n_actions=2  # Number of possible actions (arms)
-)
-
-# Step 2: Create a Q-learning agent
-agent = AgentQ(
-    n_actions=2,
-    alpha_reward=0.6,   # Learning rate for positive rewards
-    alpha_penalty=0.6,  # Learning rate for negative rewards
-    forget_rate=0.3,    # Rate at which the agent forgets previous learning
-)
-
-# Step 3: Generate synthetic data
-dataset, _, _ = create_dataset(
-    agent=agent,
-    environment=environment,
-    n_trials=200,    # Number of trials per session
-    n_sessions=256,  # Number of sessions to simulate
-)
-
-# Step 4: Create and configure SPICE estimator
-spice_estimator = SpiceEstimator(
-    spice_class=RescorlaWagnerRNN,           # Type of RNN to use
-    spice_config=RESCOLA_WAGNER_CONFIG,     # Configuration for SPICE
-    learning_rate=5e-3,                     # Learning rate for training
-    epochs=16,                              # Number of training epochs
-    n_steps_per_call=16,                    # Steps per training iteration
-    verbose=True,                           # Enable progress output
-)
-
-# Step 5: Train the model
-spice_estimator.fit(dataset.xs, dataset.ys)
-
-# Step 6: Extract learned features
-features = spice_estimator.spice_agent.get_spice_features()
-for id, feat in features.items():
-    print(f"\nAgent {id}:")
-    for model_name, (feat_names, coeffs) in feat.items():
-        print(f"  {model_name}:")
-        for name, coeff in zip(feat_names, coeffs):
-            print(f"    {name}: {coeff}")
-
-# Step 7: Make predictions
-pred_rnn, pred_spice = spice_estimator.predict(dataset.xs)
+rng = np.random.default_rng(0)
+rows = []
+for participant in range(20):
+    learning_rate, inverse_temperature = rng.uniform(0.2, 0.6), 5.
+    for block in (1, 2):
+        value, p_reward = np.full(2, 0.5), rng.permutation([0.8, 0.2])
+        for trial in range(100):
+            p_second = 1 / (1 + np.exp(-inverse_temperature * (value[1] - value[0])))
+            choice = int(rng.random() < p_second)
+            reward = float(rng.random() < p_reward[choice])
+            value[choice] += learning_rate * (reward - value[choice])
+            rows.append((participant, block, choice, reward))
+pd.DataFrame(rows, columns=['participant', 'block', 'choice', 'reward']).to_csv('bandit.csv', index=False)
 ```
 
-## Understanding the Components
-
-### Environment Setup
-The `BanditsDrift` class creates a two-armed bandit environment where:
-- Each arm has a reward probability that drifts over time
-- `sigma` controls the noise level in the environment
-- `n_actions` specifies the number of possible actions (arms)
-
-### Agent Configuration
-The `AgentQ` class implements a Q-learning agent with:
-- Separate learning rates for rewards and penalties
-- A forgetting mechanism that gradually decays learned values
-- Support for multiple actions
-
-### SPICE Estimator
-The `SpiceEstimator` class is the main interface to SPICE, combining:
-- An RNN for learning behavioral patterns
-- SINDy for discovering interpretable equations
-- Scikit-learn compatible interface
-
-## Working with Real Data
-
-When working with real data instead of simulated data, your input should be structured as:
+Now fit SPICE to the first block of every participant and test it on the second:
 
 ```python
-# X: Input features (trials × features)
-# y: Target variables (trials × targets)
-spice_estimator.fit(X, y)
-```
+from spice import SpiceEstimator, csv_to_dataset, split_data_along_blockdim
+from spice.precoded.rescorlawagner import SpiceModel, CONFIG
 
-The exact structure of X and y will depend on your specific task.
-
-## Next Steps
-
-Now that you've seen the basics, you might want to:
-
-1. Check out the [tutorials](tutorials.html) for more complex examples
-2. Read the [API documentation](api.html) for detailed information
-3. Learn about [customizing SPICE](customization.html) for your specific needs
-
-## Common Patterns
-
-Here are some common patterns you might find useful:
-
-### Custom RNN Architecture
-```python
-from spice.estimator import SpiceEstimator
-from your_module import CustomRNN, CUSTOM_CONFIG
+dataset = csv_to_dataset('bandit.csv', df_participant_id='participant', df_block='block',
+                         df_choice='choice', df_feedback='reward')
+train, test = split_data_along_blockdim(dataset, test_blocks=[2])
 
 estimator = SpiceEstimator(
-    spice_class=CustomRNN,
-    spice_config=CUSTOM_CONFIG,
-    # ... other parameters
+    spice_class=SpiceModel,
+    spice_config=CONFIG,
+    n_actions=train.n_actions,
+    n_participants=train.n_participants,
+    epochs=100,
+    ensemble_size=5,
+    sindy_refit_epochs=100,
+    compiled_forward=False,
+    save_path_spice='bandit.pkl',
+    verbose=True,
 )
+estimator.fit(train.xs, train.ys, test.xs, test.ys)
+
+estimator.print_spice_model(participant_id=0)            # the equations of one participant
+coefficients = estimator.get_sindy_coefficients()        # {module: coefficients of all participants}
+
+estimator.eval(use_sindy=True)                           # equations; use_sindy=False: the RNN
+logits = estimator.predict(test.xs)                      # for the choice after every trial
 ```
 
-### Multiple Participants
-```python
-# Train on multiple participants
-estimator = SpiceEstimator(
-    n_participants=5,  # Number of participants
-    # ... other parameters
-)
-estimator.fit(X, y)
+The result is one equation per module and participant, for example
+
+```
+value_reward_chosen[t+1] = -0.341 1 + 0.449 value_reward_chosen[t] + 1.683 reward + 0.887 reward^2
 ```
 
-### Hyperparameter Tuning
-```python
-from sklearn.model_selection import GridSearchCV
+`reward` is 0 or 1 here, so `reward^2` is the same signal. In your own model you can leave such terms out
+(`BaseModel.mask_redundant_terms`).
 
-param_grid = {
-    'n_steps_per_call': [4, 8, 16],
-    'learning_rate': [1e-3, 5e-3, 1e-2],
-}
+These settings are small, to try things out. For real data use more epochs (the paper: 1000) and ten ensemble members; a GPU
+helps (`device=torch.device('cuda')`).
 
-grid_search = GridSearchCV(
-    estimator=SpiceEstimator(),
-    param_grid=param_grid,
-    cv=5
-)
-``` 
+## Next steps
+
+- [API](api.html): the main classes and functions
+- [How SPICE is trained, and all settings](https://github.com/whyhardt/SPICE/blob/main/docs/training.md)
+- [How to design your own model](https://github.com/whyhardt/SPICE/blob/main/docs/guidelines_polynomial_amenable_architectures.md)

@@ -32,17 +32,16 @@ BaseModel(
 
 **Key components:**
 - `submodules_rnn` — `ModuleDict` of RNN submodules (residual architecture), each learning one cognitive mechanism
-- `submodules_eq` — registry for hard-coded (non-learned) equation modules, an alternative to `submodules_rnn` for mechanisms you want to specify by hand instead of fit
+- fixed modules and constants (`SpiceConfig`) — equations written by hand, and one value per participant, as alternatives to a discovered module
 - `sindy_coefficients` — Learnable `Dict[module_name, Tensor]` with shape `(E, P, X, n_terms)`
 - `sindy_coefficients_presence` — Binary masks for active coefficients (same shape); flipped by pruning
 - `sindy_coefficients_prior_mask` — Binary masks for theory-driven exclusions (e.g. forcing `binary^2 = 0` for one-hot features). **Never** reset by pruning, unlike `sindy_coefficients_presence`
 - `sindy_pruning_patience_counters` — Per-`(E,P,X,term)` counters; a term must accumulate 2 consecutive failed pruning checks before removal
-- `sindy_candidate_terms` / `sindy_degree_weights` — Library of basis functions and complexity penalties (degree weighting is currently disabled — see Known Inert Code below)
+- `sindy_candidate_terms` / `sindy_degree_weights` — Library of basis functions, and the degree weights of the ridge penalty
 - `use_sindy` — Boolean toggle: `True` = equation mode, `False` = RNN mode
 - `fit_sindy` — Independent of `use_sindy`: controls whether `call_module` computes the SINDy fit/regularization losses during training at all
 - `ridge_mode` — Internal flag toggled by the training pipeline during Stage 2 ridge solves; when `True`, `call_module` bypasses normal RNN/SINDy branching and solves SINDy coefficients directly against the RNN's own predictions
-- `sindy_loss_reg` / `sindy_loss_fit` — Two scalar loss accumulators computed per forward pass from the same squared difference between the RNN's next state and the SINDy prediction. `sindy_loss_reg` keeps **full gradients to both sides**: it regularizes the RNN toward SINDy-discoverable dynamics and fits the SINDy coefficients at the same time. It is the only one of the two that enters the Stage 1 loss, scaled by `sindy_weight`. `sindy_loss_fit` (RNN side detached, gradients only to the coefficients) is computed but **not used**: its term in the loss is commented out.
-- `sindy_norm` — `1` (L1, default) or `2` (L2) penalty norm used by `compute_weighted_coefficient_penalty`
+- `sindy_loss_reg` / `sindy_loss_fit` — Two scalar loss accumulators computed per forward pass from the same squared difference between the RNN's next state and the SINDy prediction, with **decoupled gradients**: `sindy_loss_reg` reaches only the RNN (a weak pull toward SINDy-discoverable dynamics, scaled by `sindy_weight`), `sindy_loss_fit` only the SINDy coefficients (unweighted). Both enter the Stage 1 loss only if `sindy_weight > 0`.
 - `learnable_initial_values` — For any `memory_state` entry whose initial value is `None` in `SpiceConfig`, a per-`(ensemble, participant)` learnable scalar parameter instead of a fixed constant; applied in `init_forward_pass` only when no `prev_state` is passed
 - `embedding_fusion` — How multiple registered embeddings (participant + experiment, etc.) are combined; `torch.cat` by default, or a learned `EnsembleEmbeddingFusion` layer once more than one embedding is registered
 
@@ -50,7 +49,7 @@ BaseModel(
 
 ```python
 setup_module(
-    key_module: str,          # Module name (must match a key in SpiceConfig.library_setup)
+    key_module: str,          # Module name (must match a key in SpiceConfig.discovered_modules)
     input_size: int = None,   # Number of control signals (excludes embeddings and own state; None → from SpiceConfig)
     embedding_size: int = None,     # Per-module override of the model-level embedding_size
     dropout: float = None,          # Dropout rate in the RNN module
@@ -62,7 +61,7 @@ setup_module(
 )
 ```
 
-Creates an `EnsembleRNNModule` and initializes SINDy coefficients + candidate library for this module. `input_size` counts the control signals only. The embedding is concatenated at call time but split off inside the module, where it only drives the individual-level gates (see the architecture below). **Important:** `input_size` defines the RNN's feature input dimension, NOT the SINDy library features. The SINDy library is constructed only from the control signals (defined in `SpiceConfig.library_setup`) + the module's own state (if `include_state=True`), up to `polynomial_degree`. Embeddings are NOT included in the SINDy library — they feed the RNN only, while participant variation in SINDy is handled via per-participant coefficients.
+Creates an `EnsembleRNNModule` and initializes SINDy coefficients + candidate library for this module. `input_size` counts the control signals only. The embedding is concatenated at call time but split off inside the module, where it only drives the individual-level gates (see the architecture below). **Important:** `input_size` defines the RNN's feature input dimension, NOT the SINDy library features. The SINDy library is constructed only from the control signals (defined in `SpiceConfig.discovered_modules`) + the module's own state (if `include_state=True`), up to `polynomial_degree`. Embeddings are NOT included in the SINDy library — they feed the RNN only, while participant variation in SINDy is handled via per-participant coefficients.
 
 - `include_state=False` makes the module stateless: its own previous state is zeroed every step (not just at t=0), so it's purely a function of external inputs.
 - `dt` scales both the RNN residual update (`h = h + dt * n`) and the SINDy update/ridge-solve target (`(h_next - h_current) / dt`), so discovered coefficients are per-unit-time rates rather than per-step deltas. Use `dt < 1` for modules meant to represent continuous/physical time.
@@ -72,7 +71,7 @@ Creates an `EnsembleRNNModule` and initializes SINDy coefficients + candidate li
 
 ```python
 call_module(
-    key_module: str,                          # Module to execute (in submodules_rnn or submodules_eq)
+    key_module: str,                          # Module to execute (discovered, fixed or constant)
     key_state: Optional[str] = None,          # Memory state key to update (in self.state)
     action_mask: torch.Tensor = None,         # Binary mask [E,B,I] or [W or 1,E,B,I]: 1=update, 0=hold
     inputs: Union[Tensor, Tuple[Tensor]] = None,  # Control signals, each broadcastable to [W,E,B,I]
@@ -84,7 +83,7 @@ call_module(
 ) -> torch.Tensor  # [W,E,B,I] updated state
 ```
 
-Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. For `submodules_rnn` entries: runs the RNN branch when `not use_sindy or ridge_mode` (with the ridge-mode variant additionally solving SINDy coefficients directly against the RNN's prediction), and the SINDy branch (looping per within-trial timestep, calling `forward_sindy`) when `use_sindy`. For `submodules_eq` entries, calls the hard-coded equation on the last within-trial step only. Computes `sindy_loss_reg`/`sindy_loss_fit` whenever `fit_sindy and training and not use_sindy` (i.e. normal RNN training with SINDy fitting enabled). Clips output to `[-10, 10]`, applies `action_mask` (only masked items updated, unmasked retain previous state), and writes back into `self.state[key_state]` if provided.
+Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. For `submodules_rnn` entries: runs the RNN branch when `not use_sindy or ridge_mode` (with the ridge-mode variant additionally solving SINDy coefficients directly against the RNN's prediction), and the SINDy branch (looping per within-trial timestep, calling `forward_sindy`) when `use_sindy`. For fixed modules, calls the hand-written function. Computes `sindy_loss_reg`/`sindy_loss_fit` whenever `fit_sindy and training and not use_sindy` (i.e. normal RNN training with SINDy fitting enabled). Clips output to `[-10, 10]`, applies `action_mask` (only masked items updated, unmasked retain previous state), and writes back into `self.state[key_state]` if provided.
 
 `action_mask` applies per within-trial step: where it is 0 the state holds its last value (the last updated step of this call, else the state before the call; `hold_unmasked`), so a `[W,E,B,I]` mask also covers within-trial padding and the state carried into the next trial is the last valid step's. A state updated on one step (`W = 1`) while it spans `W > 1` steps is broadcast over them. Held steps are left out of the Stage 1 SINDy loss, the ridge solves and the Stage 2 shooting loss. Outside RNN training (SINDy branch, ridge solve, frozen RNN; not while the RNN trains, whose dropout depends on the number of rows), a discovered module is computed only on the batch rows its mask updates (`active_rows`), so a once-per-trial module is not evaluated on Stage 2.1's one-step samples of later within-trial steps.
 
@@ -94,9 +93,9 @@ Broadcasts and concatenates inputs + fused embeddings to `[W,E,B,I,features]`. F
 - `init_state()` / `set_state()` / `get_state(detach=False)` — Hidden-state management, shape `(within_ts, ensemble, batch, n_items)` per state key
 - `forward_sindy()` — Compute state update using sparse polynomial equations
 - `compute_sindy_loss_for_module()` — Computes `sindy_loss_reg`/`sindy_loss_fit` for a module
-- `sindy_ridge_solve()` — Accumulates per-`(participant, experiment)` normal equations via scatter-add and solves in closed form (float64, ridge-penalized); used by Stage 2 refit and `ridge_mode`
+- `sindy_ridge_accumulate()` / `sindy_ridge_finalize()` — Accumulates per-`(participant, experiment)` normal equations via scatter-add and solves in closed form (float64, ridge-penalized); used by Stage 2 refit and `ridge_mode`
 - `sindy_coefficient_pruning(patience=1, n_terms_pruning=None)` / `sindy_coefficient_patience(threshold)` — Patience-gated hard thresholding fallback (used when ensemble pruning is unavailable)
-- `compute_weighted_coefficient_penalty(sindy_alpha)` — Degree-weighted L1/L2 penalty on coefficients
+- `compute_coefficient_penalty(sindy_alpha)` — L1 penalty on the coefficients
 - `print(participant_id=0, experiment_id=0)` / `get_spice_model_string(...)` — Human-readable equations per module, e.g. `"value[t+1] = 0.92 value[t] + 0.14 reward[t]"`
 - `get_modules()` / `get_candidate_terms(key_module=None)` / `get_sindy_coefficients(key_module=None, aggregate=False)` / `count_sindy_coefficients(aggregate=True)` (`(P, X)` of the ensemble-aggregated model, or `(E, P, X)` per member with `aggregate=False`) / `count_parameters(aggregate=True)` (active SINDy terms + one per constant, the count used for AIC/BIC everywhere) — Introspection (see [SpiceEstimator](#spiceestimator-spiceresourcesestimatorpy))
 - `eval(use_sindy=True)` / `train(mode=True, use_sindy=False)` — Override `nn.Module`'s eval/train to also set `self.use_sindy` (eval defaults to SINDy-mode-on, train defaults to SINDy-mode-off)
@@ -119,12 +118,9 @@ The gates get no dropout: dropping a gate output switches off a feature that the
 
 ### Known Inert Code
 
-A few attributes/parameters exist in the model but are not currently wired into the active forward path — present for a planned feature or an experiment that didn't pan out, not active behavior:
-- `sindy_damping_raw` (per-module learnable damping, `sigmoid(raw) ∈ (0,1)`) — the multiplication into `forward_sindy` is commented out.
-- `weight_out_scale` in `EnsembleRNNModule` — bounded-tanh rescaling of the output is commented out.
-- Degree-weighting in `compute_weighted_coefficient_penalty` — currently overridden to uniform weights (`degree_weights = torch.ones_like(...)`, marked `TODO: REMOVE IF NOT HELPING` in the code).
-
-Do not describe these as active behavior in code you write against this model; if you need them, they'll need to be re-enabled and tested first.
+Two parameters are created but used nowhere. They are part of every saved checkpoint, so removing them would make the fitted models unloadable:
+- `sindy_damping_raw` (per-module learnable damping, `sigmoid(raw) ∈ (0,1)`) — not used in `forward_sindy`.
+- `weight_out_scale` in `EnsembleRNNModule` — not used in the forward pass.
 
 ---
 
@@ -134,29 +130,31 @@ Architecture specification for a SPICE model. This is the central configuration 
 
 ```python
 SpiceConfig(
-    library_setup: Dict[str, Iterable[str]],
+    discovered_modules: Dict[str, Iterable[str]],
     memory_state: Union[List[str], Dict[str, float]],
-    states_in_logit: List[str] = None,
+    fixed_modules: Dict[str, Tuple[Callable, Iterable[str]]] = None,
+    constants: Dict[str, Optional[Callable]] = None,
     additional_inputs: List[str] = None,
 )
 ```
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `library_setup` | `Dict[str, Iterable[str]]` | *required* | Maps each RNN submodule name to its input control signals (excluding self-references — the module's own state is added automatically). Module names must match keys used in `setup_module()`. Control signals are features from the input data (e.g., `'reward'`, `'choice'`). |
-| `memory_state` | `Dict[str, float]` or `List[str]` | *required* | Defines the model's latent memory state variables and their initial values. If a list, all initial values default to `0.0`. A value of `None` creates a learnable per-participant initial value instead of a fixed constant (see `learnable_initial_values` above). Each key names a state variable that can be updated by `call_module()` via `key_state`. |
-| `states_in_logit` | `List[str]` | `None` (= all states) | Subset of `memory_state` keys that feed into the output logits. If `None`, all memory states are used. Use this to exclude auxiliary states (e.g., working memory buffers) from the action-selection computation. |
-| `additional_inputs` | `List[str]` | `None` | Extra named control-signal columns beyond the standard actions/rewards (e.g. task-specific metadata like dominance rank). Sliced out in `init_forward_pass()` and exposed via `spice_signals.additional_inputs[name]`. |
+| Parameter | Description |
+|-----------|-------------|
+| `discovered_modules` | `{module: its control signals}` (without the module's own state, which is added automatically). RNN and SINDy; an equation is found for each. The names are the keys of `setup_module()`. |
+| `memory_state` | `{state: initial value}`, or a list (all start at 0). `None` as initial value: one learnable value per participant (see `learnable_initial_values` above). `call_module()` updates a state via `key_state`. |
+| `fixed_modules` | `{module: (function, input labels)}`: an equation you write by hand. The function receives the inputs of `call_module` in this order (its own state only if you pass it) and returns the new state. Use a module-level function, not a lambda, so that the config can be pickled. |
+| `constants` | `{constant: activation}`: one value per participant, computed from the participant embedding once per forward pass (activation `None` = identity). Can be an input to any module. |
+| `additional_inputs` | Names of the extra input columns beyond actions and rewards, in the order of the dataset; available as `spice_signals.additional_inputs[name]`. |
 
 **Derived attributes** (computed from inputs):
 - `control_signals` — `tuple` of all unique input signal names across all modules
-- `modules` — `tuple` of all module names (keys of `library_setup`)
+- `modules` — `tuple` of all module names (keys of `discovered_modules`)
 - `all_features` — `tuple` of `modules + control_signals` (complete feature list)
 
 **Example:**
 ```python
 CONFIG = SpiceConfig(
-    library_setup={
+    discovered_modules={
         'value_chosen':   ('reward',),       # learns value update for chosen action
         'value_unchosen': ('reward',),       # learns value update for unchosen action
         'choice':         (),                # learns choice perseveration (no control signals)
@@ -165,7 +163,6 @@ CONFIG = SpiceConfig(
         'value': 0.5,     # initial action value
         'choice_value': 0.0,  # initial choice perseveration value
     },
-    states_in_logit=['value', 'choice_value'],
 )
 ```
 
@@ -198,7 +195,7 @@ PyTorch Dataset with auto-promotion (2D→3D→4D: unsqueezes a session dim, the
 
 **Other methods:** `normalize_column(index, range=None)` / `normalize_rewards(range=None)` — in-place min-max normalization of xs feature columns (auto-detects `(0,1)`, `(-1,0)`, or `(-1,1)` range from the column's sign).
 
-**`SpiceSignals`** — the plain container `init_forward_pass()` fills and hands to `forward()`: `participant_ids, experiment_ids, blocks, actions, feedback, trials, time_trial, additional_inputs, logits, sindy_loss_timesteps, mask_valid_trials, mask_valid_steps` (`[T,W,E,B,1]`: the step holds data, read before padding is zeroed).
+**`SpiceSignals`** — the plain container `init_forward_pass()` fills and hands to `forward()`: `participant_ids, experiment_ids, blocks, actions, feedback, trials, time_trial, additional_inputs, logits, mask_valid_trials, mask_valid_steps` (`[T,W,E,B,1]`: the step holds data, read before padding is zeroed).
 
 ---
 
@@ -206,7 +203,7 @@ PyTorch Dataset with auto-promotion (2D→3D→4D: unsqueezes a session dim, the
 
 Main user-facing class implementing sklearn's estimator interface.
 
-**Methods:** `fit(data, targets, data_test, target_test)`, `predict(conditions)` → single prediction array (ensemble mean in RNN mode, member-0 in SINDy mode — **not** a `(rnn_pred, spice_pred)` tuple), `save_spice(path)`, `load_spice(path)`, `get_sindy_coefficients()`, `get_participant_embeddings()`, `print_spice_model()`, `count_sindy_coefficients(aggregate=True)`, `count_parameters(aggregate=True)`, `get_modules()`, `get_candidate_terms()`
+**Methods:** `fit(data, targets, data_test, target_test)`, `predict(conditions)` → single prediction array (ensemble mean in RNN mode, member-0 in SINDy mode — **not** a `(rnn_pred, spice_pred)` tuple), `save_spice(path)`, `load_spice(path)`, `get_sindy_coefficients()`, `print_spice_model()`, `count_sindy_coefficients(aggregate=True)`, `count_parameters(aggregate=True)`, `get_modules()`, `get_candidate_terms()`
 
 **Constructor arguments:**
 
@@ -224,7 +221,7 @@ Main user-facing class implementing sklearn's estimator interface.
 | `n_reward_features` | `int` | `None` | Number of reward feature columns (auto-detected if `None`) |
 | **RNN training** ||||
 | `epochs` | `int` | `1` | Total Stage-1 training epochs |
-| `bootstrap` | `bool` | `True` | Resample training sessions with replacement per ensemble member (only when `ensemble_size > 1`); `False` = every member sees the full dataset (`weinhardt2026/run.py` default: off, enabled with `--bootstrap`) |
+| `bootstrap` | `bool` | `True` | Resample training sessions with replacement per ensemble member (only when `ensemble_size > 1`); `False` = every member sees the full dataset |
 | `warmup_steps` | `int` | `0` | Epochs of exponential SINDy weight warmup (no pruning during warmup) |
 | `learning_rate` | `float` | `1e-2` | Learning rate for RNN parameters |
 | `batch_size` | `int` | `None` | Training batch size (`None` = auto-detect max via GPU probing) |
@@ -233,25 +230,32 @@ Main user-facing class implementing sklearn's estimator interface.
 | `embedding_size` | `int` | `8` | Participant/experiment embedding dimensionality |
 | `dropout` | `float` | `0.1` | Dropout rate in RNN modules |
 | `l2_rnn` | `float` | `0` | L2 weight decay for RNN parameters |
-| `feature_penalty` | `float` | `0` | Additional L2 weight decay on the RNN modules' group-level weights; keeps shrinking gates from being compensated by larger group-level weights |
-| `gate_penalty` | `float` | `0` | L1 penalty on the individual-level feature and module gates in Stage 1 |
+| `feature_penalty` | `float` | `1e-4` | Additional L2 weight decay on the RNN modules' group-level weights; keeps shrinking gates from being compensated by larger group-level weights |
+| `gate_penalty` | `float` | `1e-2` | Penalty on the individual-level feature and module gates in Stage 1 |
+| `gate_norm` | `str` | `'l1'` | Norm of the gate penalty: `'l1'` or `'log'` (concentrates an effect on few gates) |
+| `dictionary_penalty` | `float` | `0` | Log penalty on the shared feature weights; `0` = only the L2 of `feature_penalty` |
+| `dictionary_bias` | `bool` | `False` | The dictionary penalty covers the feature biases as well |
+| `module_gate` | `bool` | `True` | Individual-level module gates; `False`: only the feature gates switch |
+| `subblock_trials` | `int` | `None` | Train Stage 1 on sub-blocks of this many trials, run in parallel, instead of whole sessions |
+| `subblock_warmup` | `int` | `0` | Warm-up trials before every sub-block, not in the loss |
+| `checkpoint_trials` | `bool` | `False` | Gradient checkpointing of the trials in Stage 1, for models that use `BaseModel.run_trial` |
 | `convergence_threshold` | `float` | `0` | Early stopping threshold (0 = disabled) |
 | `loss_fn` | `callable` | `cross_entropy_loss` | Behavioral loss function `(prediction, target) → scalar` |
 | `loss_fn_kwargs` | `dict` | `{'label_smoothing': 0.01}` | Extra kwargs forwarded to `loss_fn` |
 | `device` | `torch.device` | `cpu` | Compute device |
 | **SPICE / SINDy** ||||
 | `use_sindy` | `bool` | `False` | Enable SINDy integration (forward predictions use equations instead of the RNN). The attribute holds the current mode; switch it with `set_use_sindy(mode)`, `eval(use_sindy=...)` or `train(use_sindy=...)` |
-| `sindy_weight` | `float` | `0.01` | Lambda for SINDy regularization loss (`sindy_loss_reg`) |
-| `sindy_alpha` | `float` | `1e-4` | Degree-weighted L1 penalty strength (also used as ridge alpha in Stage 2) |
+| `sindy_weight` | `float` | `0` | Lambda for the SINDy regularization loss (`sindy_loss_reg`); 0 = Stage 1 trains the RNN alone |
+| `sindy_alpha` | `float` | `5e-4` | L1 penalty strength (also used as ridge alpha in Stage 2) |
 | `sindy_library_polynomial_degree` | `int` | `2` | Max polynomial degree for SINDy candidate library |
 | `sindy_pruning_frequency` | `int` | `100` | Epochs between pruning events |
-| `sindy_threshold_pruning` | `float` | `0.01` | Minimum `\|coefficient\|` for a member to count as supporting a term in the ensemble ratio test (`None` disables) |
+| `sindy_threshold_pruning` | `float` | `0.05` | Minimum `\|coefficient\|` for a member to count as supporting a term in the ensemble ratio test (`None` disables) |
 | `sindy_ensemble_pruning` | `float` | `0.5` | Minimum fraction of ensemble members that must exceed `sindy_threshold_pruning` for a term to survive (ensemble ratio test); primary pruning mechanism |
 | `sindy_pruning_terms` | `int` | `None` | Max terms pruned per event, across all modules (`None` = auto-computed so pruning can reach zero terms within the available epochs) |
-| `sindy_reconditioning_epochs` | `int` | `3` | Pure SINDy SGD epochs after ridge recalibration (currently unused — see [Two-Stage Training Pipeline](#two-stage-training-pipeline-spiceresourcesspice_trainingpy)) |
 | `sindy_refit` | `bool` | `True` | Enable Stage 2 (SINDy refit on frozen RNN parameters). If `False`, the estimator returns whatever Stage 1 produced. |
 | `sindy_ridge` | `bool` | `True` | Use closed-form ridge regression to initialize Stage 2 coefficients (falls back to SGD on failure/non-finite loss) |
 | `sindy_shooting_steps` | `int` | `100` | Multi-step "shooting" rollout horizon for Stage 2 (`1` = one-step-ahead; larger values penalize compounding error over more trials) |
+| `sindy_refit_epochs` | `int` | `1000` | SGD epochs of Stage 2.2 |
 | **Output / misc** ||||
 | `verbose` | `bool` | `False` | Print training progress |
 | `keep_log` | `bool` | `False` | Keep full training log (vs. live terminal update) |
@@ -278,7 +282,7 @@ Main user-facing class implementing sklearn's estimator interface.
 | X | Experiments | |
 | C | Candidate terms | SINDy library size |
 
-**Items vs. Actions:** Items and actions can be decoupled. `n_items` is the number of latent value representations the model maintains internally (state shape uses I). `n_actions` is the observable action space (logits shape uses A). By default `n_items = n_actions`, but they can differ — e.g., in a two-armed bandit with multiple symbol pairs, items might be contrast-specific values (low vs. high) while actions are position-specific (left vs. right). See `weinhardt2026/studies/ganesh2024a/spice_ganesh2024a.py` for an example.
+**Items vs. Actions:** Items and actions can be decoupled. `n_items` is the number of latent value representations the model maintains internally (state shape uses I). `n_actions` is the observable action space (logits shape uses A). By default `n_items = n_actions`, but they can differ — e.g., in a two-armed bandit with multiple symbol pairs, items might be contrast-specific values (low vs. high) while actions are position-specific (left vs. right). 
 
 **Canonical internal shapes:**
 - Input: `(T, W, E, B, F)` — after `init_forward_pass()` promotes from batch-first `(B, T, W, F)`
@@ -334,7 +338,7 @@ SpiceDataset: shape (sessions, outer_ts, within_ts, features)
 
 **Round-trip export:** `dataset_to_csv()` reconstructs a tabular CSV from a `SpiceDataset`, auto-detecting full vs. partial feedback and reward-column naming.
 
-**Splitting utilities** (also in `spice/utils/convert_dataset.py`, not `spice_utils.py`): `split_data_along_timedim(dataset, split_ratio, device)`, `split_data_along_blockdim(dataset, test_blocks=None, device)`, `reshape_data_along_participantdim(dataset, device)`.
+**Splitting utilities** (also in `spice/utils/convert_dataset.py`, not `spice_utils.py`): `split_data_along_timedim(dataset, split_ratio, device)`, `split_data_along_blockdim(dataset, test_blocks=None, device)`.
 
 **Dataset metadata conventions:** block and participant IDs in metadata (`xs[..., -3]` and `xs[..., -1]`) — participant IDs are 0-indexed (remapped by `csv_to_dataset`); block IDs are kept as-is from the CSV (typically 1-indexed).
 
@@ -351,8 +355,8 @@ Main function: `fit_spice()`, called by `SpiceEstimator.fit()`. Returns `model.e
 $$\mathcal{L} = \mathcal{L}_{\text{beh}} + \lambda_{\text{sindy}}(t)\,\mathcal{L}_{\text{sindy}} + \alpha\,\mathcal{L}_{\text{L1}} + \lambda_{\text{gate}}\,\mathcal{L}_{\text{gate}} + \lambda_{\text{feature}}\,\lVert\theta_{\text{group}}\rVert_2^2$$
 
 - $\mathcal{L}_{\text{beh}}$ — behavioral loss (`loss_fn`, default cross-entropy with label smoothing 0.01) on non-padded trials.
-- $\mathcal{L}_{\text{sindy}}$ — `sindy_loss_reg`: for every `call_module` call, the squared difference between the RNN's next state and the SINDy prediction from the same current state, in rate space (divided by `dt`), averaged over the masked items and over `(W, E, B)`, divided by the number of modules and clamped at 100; summed over all calls of the forward pass. **Gradients flow to both the RNN and the SINDy coefficients.** $\lambda_{\text{sindy}}$ = `sindy_weight`, ramped up by the warmup scaler during the first `n_warmup_steps` epochs.
-- $\mathcal{L}_{\text{L1}}$ — `compute_weighted_coefficient_penalty`: per module $\sum_c |\xi_c|$, averaged over ensemble members, participants and experiments, summed over modules (degree weighting currently disabled). $\alpha$ = `sindy_alpha`.
+- $\mathcal{L}_{\text{sindy}}$ — `sindy_loss_reg`: for every `call_module` call, the squared difference between the RNN's next state and the SINDy prediction from the same current state, in rate space (divided by `dt`), averaged over the masked items and over `(W, E, B)`, divided by the number of modules and clamped at 100; summed over all calls of the forward pass. **Its gradients reach only the RNN**; the coefficients are fitted by the same difference with the RNN side detached (`sindy_loss_fit`, unweighted), so their balance of fit and L1 does not depend on `sindy_weight`. $\lambda_{\text{sindy}}$ = `sindy_weight`, ramped up by the warmup scaler during the first `n_warmup_steps` epochs.
+- $\mathcal{L}_{\text{L1}}$ — `compute_coefficient_penalty`: per module $\sum_c |\xi_c|$, averaged over ensemble members, participants and experiments, summed over modules. $\alpha$ = `sindy_alpha`.
 - $\mathcal{L}_{\text{gate}}$ — `model.gate_loss`: per module the mean feature gate plus the mean module gate, divided by the number of modules and summed over modules; computed once per forward pass (the gates are time-invariant). $\lambda_{\text{gate}}$ = `gate_penalty`.
 - $\lambda_{\text{feature}}\lVert\theta_{\text{group}}\rVert_2^2$ — `feature_penalty` on the group-level RNN weights (`weight_feature`, `bias_feature`, `weight_n`). **It counterbalances the gate penalty:** without it, the L1 pressure on the gates could be absorbed by larger group-level weights (gates shrink, features grow, behavior unchanged), so the gates would not actually switch features off. With both, the fit favors the minimum-norm solution among behaviorally equivalent ones.
 
@@ -361,18 +365,19 @@ SINDy coefficients get no L2 term. A general L2 penalty on all RNN parameters (`
 **Implementation.** The first four terms are summed in `_run_batch_training()`:
 ```python
 loss = loss_fn(ys_pred, ys_step, **loss_fn_kwargs)                        # behavioral loss
-loss = loss + sindy_weight * model.sindy_loss_reg                         # SINDy regularization (gradients to RNN and SINDy)
-loss = loss + model.compute_weighted_coefficient_penalty(sindy_alpha)     # L1 penalty on SINDy coefficients
-loss = loss + gate_penalty * model.gate_loss                              # L1 on the individual-level gates
+loss = loss + sindy_weight * model.sindy_loss_reg + model.sindy_loss_fit  # pull on the RNN; fit of the coefficients
+loss = loss + model.compute_coefficient_penalty(sindy_alpha)     # L1 penalty on SINDy coefficients
+loss = loss + gate_penalty * model.gate_loss                              # individual-level gates
+loss = loss + dictionary_penalty * model.compute_dictionary_penalty()     # shared feature weights
 ```
-`sindy_weight * model.sindy_loss_reg` is only added when `sindy_weight > 0` and `model.sindy_loss_reg != 0`; the penalty term only when `sindy_weight > 0 and sindy_alpha > 0`; the gate term only when `gate_penalty > 0`. The feature penalty is applied as **decoupled weight decay** of the AdamW optimizer rather than added to the loss: three parameter groups — SINDy coefficients (fixed LR 0.01, no decay), group-level RNN weights (decay `feature_penalty`, plus `l2_rnn` if set), all other RNN parameters including gates and embeddings (decay `l2_rnn` if set). With Adam, decoupled decay is not exactly equivalent to an L2 term in the loss (it is not rescaled by the adaptive learning rate), but it plays the same role.
+The SINDy terms are only added when `sindy_weight > 0` and `model.sindy_loss_reg != 0`; the penalty term only when `sindy_weight > 0 and sindy_alpha > 0`; the gate term only when `gate_penalty > 0`; the dictionary term only when `dictionary_penalty > 0`. The feature penalty is applied as **decoupled weight decay** of the AdamW optimizer rather than added to the loss: three parameter groups — SINDy coefficients (fixed LR 0.01, no decay), group-level RNN weights (decay `feature_penalty`, plus `l2_rnn` if set), all other RNN parameters including gates and embeddings (decay `l2_rnn` if set). With Adam, decoupled decay is not exactly equivalent to an L2 term in the loss (it is not rescaled by the adaptive learning rate), but it plays the same role.
 
 **Epoch flow (matching the actual code):**
 1. **SINDy weight warmup**: for the first `n_warmup_steps` epochs, the effective SINDy weight is scaled by an exponential warmup curve (`_setup_warmup_scaler`) instead of applied at full strength immediately.
 2. **Batching**: sessions are randomly batched (5D tensors `(ensemble, sessions, trials, within_ts, features)`); each batch runs through `_run_batch_training`, accumulating the average training loss for the epoch.
 3. **LR scheduling**: `torch.optim.lr_scheduler.ReduceLROnPlateau` (`mode='min', factor=0.5, patience=50`) steps on the epoch's training loss. RNN params can decay to `min_lr=1e-5`; SINDy params are effectively pinned at their base LR (`0.01`).
 4. **Validation** (only if `dataset_test` is given): one no-grad forward pass in RNN mode (`loss_test_rnn`) and, if `sindy_weight > 0`, one in SINDy mode (`loss_test_sindy`).
-5. **Pruning** (only if `sindy_weight > 0` and `sindy_pruning_frequency` is set, and only past warmup): fires when the epoch count hits `sindy_pruning_frequency` (or on the first call). Uses `_ensemble_pruning` (the ensemble ratio test, `_ensemble_ratio_test`: a term survives iff at least `sindy_ensemble_pruning` fraction of ensemble members have `|coefficient| > sindy_threshold_pruning`) when `ensemble_size > 1` and `sindy_ensemble_pruning` is set; otherwise falls back to per-member hard thresholding (`model.sindy_coefficient_pruning`). A term must fail **2 consecutive** pruning checks before permanent removal (patience counter resets on success). Pruning only masks/zeroes coefficients — it does **not** currently ridge-recalibrate them within Stage 1 (that code path is present but commented out).
+5. **Pruning** (only if `sindy_weight > 0` and `sindy_pruning_frequency` is set, and only past warmup): fires when the epoch count hits `sindy_pruning_frequency` (or on the first call). Uses `_ensemble_pruning` (the ensemble ratio test, `_ensemble_ratio_test`: a term survives iff at least `sindy_ensemble_pruning` fraction of ensemble members have `|coefficient| > sindy_threshold_pruning`) when `ensemble_size > 1` and `sindy_ensemble_pruning` is set; otherwise falls back to per-member hard thresholding (`model.sindy_coefficient_pruning`). A term must fail **2 consecutive** pruning checks before permanent removal (patience counter resets on success). Pruning only masks/zeroes coefficients.
 6. **Convergence check**: an exponentially-smoothed estimate of `|Δloss|` (recency factor 0.5) is compared against `convergence_threshold`; training stops early once below threshold.
 7. Auto batch-size probing: the whole batch loop is wrapped in a retry loop that halves `batch_size` on CUDA OOM.
 8. `KeyboardInterrupt` is caught, allowing manual early stop while still returning a usable model.
@@ -389,8 +394,6 @@ Freezes RNN weights and refits SINDy coefficients via multi-step "shooting" rath
 If `E > 1` (ensemble), Stage 2.2 re-computes state trajectories on the full (non-bootstrapped) dataset with per-ensemble-member targets before fitting, so all members converge toward a consensus.
 
 **Module cleanup** (`model.module_cleanup`, after Stage 2): one backward pass of the SINDy model over the training data with a random projection of the centered logits. Every active term whose gradient is below `1e-6` relative to the largest gradient of its ensemble member and participant is removed (presence and coefficient set to 0). This catches terms without any influence on the predicted choice probabilities — e.g. decay terms on states that never leave a pinned initial value, modules whose updates never reach the logits, and constants that shift all options equally.
-
-`sindy_reconditioning_epochs` is accepted by `fit_spice`/`SpiceEstimator` but not currently used by the Stage 2 code path described above — it is a leftover constructor parameter from an earlier design and has no effect.
 
 ### Custom Loss Functions
 
@@ -433,16 +436,16 @@ class MyModel(BaseModel):
 
     def forward(self, inputs, prev_state=None):
         spice_signals = self.init_forward_pass(...)
-        embeddings = self.participant_embedding(spice_signals.participants_ids)
+        embeddings = self.participant_embedding(spice_signals.participant_ids)
 
-        for trial in spice_signals.trials:
+        for timestep in spice_signals.trials:
             # this module could update the item values which were selected
             self.call_module(
                 key_module='module_A',
                 key_state='some_state_value',
-                action_mask=spice_signals.actions[trial],
+                action_mask=spice_signals.actions[timestep],
                 inputs=(...),
-                participant_index=spice_signals.participants_ids,
+                participant_index=spice_signals.participant_ids,
                 participant_embedding=embeddings,
                 # can also add experiment specific information to capture participant-specific information across different experiments
                 experiment_index=None,
@@ -452,9 +455,9 @@ class MyModel(BaseModel):
             self.call_module(
                 key_module='module_B',
                 key_state='some_state_value',
-                action_mask=1-spice_signals.actions[trial],
+                action_mask=1-spice_signals.actions[timestep],
                 inputs=(...),
-                participant_index=spice_signals.participants_ids,
+                participant_index=spice_signals.participant_ids,
                 participant_embedding=embeddings,
             )
             # this module could update the another item value in the memory state (also applicable for both values at the same time)
@@ -463,7 +466,7 @@ class MyModel(BaseModel):
                 key_state='another_state_value',
                 action_mask=None,
                 inputs=(...),
-                participant_index=spice_signals.participants_ids,
+                participant_index=spice_signals.participant_ids,
                 participant_embedding=embeddings,
             )
             
@@ -510,9 +513,8 @@ When designing `BaseModel` subclasses for SPICE, the architecture determines how
 - **`SpiceEstimator.predict()` returns a single array**, not `(rnn_pred, spice_pred)` — check `estimator.model.use_sindy` (or call `estimator.eval(use_sindy=...)` first) to control which mode it reflects
 - **Pruning compares raw coefficients with the threshold** (default 0.05), so module input and output scales decide what survives. Scale inputs into $[-1, 1]$; if a module's output is added in small units (e.g. an anchor of a few pixels in screen units), multiply it by a scale in the forward pass (bruckner2025's `ANCHOR_SCALE`), else all its terms are pruned
 - **A logit that runs into the state clip dominates the stage-2 trajectory loss** (stage 2 fits the RNN states by MSE): scale the module's input so the state stays bounded (bruckner2025's `PERSEVERATION_SCALE`)
-- **`n_experiments` adds one coefficient set per experiment slot.** When conditions are module inputs, pass `n_experiments=1` (`ESTIMATOR_KWARGS` of the SPICE module); otherwise unused slots inflate the parameter count and coefficients are fitted per condition
+- **`n_experiments` adds one coefficient set per experiment slot.** When conditions are module inputs, pass `n_experiments=1` ; otherwise unused slots inflate the parameter count and coefficients are fitted per condition
 - **NaN in Stage 1 after removing a module constant**: a bias-free module maps an exact-0 state to 0; `OUTPUT_NOISE` guards this in training (see [`EnsembleRNNModule` architecture](#basemodel-spiceresourcesmodelpy)). If it recurs, look for a stateless writer with closed gates feeding a bias-free stateful module before blaming the learning rate
 - **Parameter counts include constants**: report `count_parameters()`, not `count_sindy_coefficients()`, for AIC/BIC
 - **Continuous likelihoods are densities**: their NLL level depends on the units (≈3 per trial for positions or angles vs ≈0.4 cross-entropy), so compare only differences between models. The penalties compete with the loss's gradients, not its level, so the defaults still apply
 - **`sindy_refit=False`** skips Stage 2 entirely — coefficients returned are whatever Stage 1's joint training converged to, not a dedicated refit
-- Some attributes exist but are currently inert (see [Known Inert Code](#known-inert-code)) — don't assume every constructor parameter or model attribute is on the active path; check before relying on it

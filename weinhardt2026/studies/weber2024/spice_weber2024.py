@@ -1,4 +1,4 @@
-"""weber2024 at frame resolution (laser-shield task): data conventions, the per-frame likelihood and the SPICE model.
+"""weber2024 at frame resolution (laser-shield task): the SPICE model.
 
 Task (Weber et al.): a laser beam lands on a circle around a hidden mean, which jumps at change points; the
 participant holds a shield (20 degrees wide) in continuous time and catches a beam if it is within 10 degrees of the
@@ -6,7 +6,7 @@ shield's center when the beam appears. Blocks cross volatility (change-point rat
 stochasticity (beam s.d.: 10 or 20 degrees). The shield moves exactly 1 degree per frame (20 frames per second) while a
 key is held, so every frame is a choice among three moves: -1 degree, stay, +1 degree.
 
-Data (data_raw/data_processing.py, data/weber2024.csv): one trial (outer step T) per beam, its frames
+Data (data_weber2024.py): one trial (outer step T) per beam, its frames
 on the within-trial axis W (padded to the longest beam, cut at MAX_FRAMES = 60). The action of a frame is the move that brought the shield
 there (the key state), its target the next frame's move (`prepare_dataset`), so the prediction of the move from frame
 f to f+1 sees everything up to frame f. The model runs at FRAMES_PER_BIN = 2 frames per step (100 ms, `bin_frames`):
@@ -19,7 +19,7 @@ Variables (angles in degrees; wrap maps a difference to [-180, 180)):
     caught_t    the beam fell on the shield at its onset (additional input 'laser_caught')
 
 Likelihood: every model outputs log probabilities of the three moves per frame [-1, stay, +1], scored by the
-categorical log likelihood of the next frame's move (`log_likelihood`, `frame_nll`); padded frames and frames without
+categorical log likelihood of the next frame's move (config_weber2024.py); padded frames and frames without
 target are not scored. Per beam: the sum over the beam's frames.
 
 SPICE model (one trial per beam; the beam-level modules update on the beam's onset frame only, action_mask = onset;
@@ -43,172 +43,61 @@ The move count ('move_steps', steps per item) is bookkeeping of the observed key
 shield keeps moving in the item's direction, 0 otherwise (`count_move_steps`).
 """
 
-import pandas as pd
 import torch
 
-from spice import BaseModel, SpiceConfig, SpiceDataset
+from spice import BaseModel, SpiceConfig
+from spice.resources.spice_utils import SpiceSignals
+from weinhardt2026.studies.weber2024.data_weber2024 import ADDITIONAL_INPUTS, FRAMES_PER_BIN
 from weinhardt2026.utils.circular_response import wrap_degrees
 
 
-N_ACTIONS = 3               # moves: -1 degree, stay, +1 degree
-STAY = 1
-
-ADDITIONAL_INPUTS = (
-    'shield',                   # shield position at the frame (degrees)
-    'laser',                    # the current beam's position (degrees)
-    'frame',                    # frames since the beam's onset
-    'laser_caught',             # the beam fell on the shield at its onset
-    'volatility',               # 1: change-point rate 1/11 per beam, 0: 1/30
-    'stochasticity',            # 1: beam s.d. 20 degrees, 0: 10
-    'trueMean',                 # generative mean (hidden from participants): diagnostics only
-    'ideal_location',           # the normative change-point learner's ideal shield after the beam: benchmark only
-)
-AI_START = N_ACTIONS        # no reward columns: the beam is an additional input
-AI = {name: AI_START + index for index, name in enumerate(ADDITIONAL_INPUTS)}
-
-# Beams are cut at 60 frames (3 s; 99th percentile 58, longest 90): bounds the within-trial loop that torch.compile
-# unrolls (W = 90 took > 13 min to compile); the cut frames are mostly a held key or a resting shield
-MAX_FRAMES = 60
-# Time resolution of the model (2026-12-11): one step per FRAMES_PER_BIN frames (100 ms) halves the within-trial loop
-# (W = 30); a key press changes within 1.3 % of the bins (8.8 % of the bins with a move), dated to 100 ms then
-FRAMES_PER_BIN = 2
-FRAMES_PER_SECOND = 20
-
-DATA_KWARGS = dict(
-    df_participant_id='participant', df_experiment_id='experiment', df_block='block',
-    df_choice='move', df_feedback=None, df_trial='step', df_time='frame',
-    additional_inputs=list(ADDITIONAL_INPUTS),
-)
+ANGLE_SCALE = 180.                  # largest error or distance on the circle (degrees): scales them to [0, 1]
+MOVE_DURATION_SCALE = 20.           # frames (1 s): longer moves count as 1; presses last at least ~8 frames, then stop at a constant rate
+DIRECTIONS = (-1., 0., 1.)          # items: the moves [-1 degree, stay, +1 degree]
+FIRST_ITEM = (True, False, False)   # the beam-level states (learning rate, belief) live in the first item
+MOVE_ITEMS = (True, False, True)    # the move module updates -1 and +1; stay stays at logit 0
+BINARY_SIGNALS = ('caught', 'volatility', 'stochasticity', 'move_continue', 'move_other')       # 0/1: no squares in the equations
+EXCLUSIVE_GROUPS = (('move_continue', 'move_other'), ('move_duration', 'move_other'))           # product always 0: left out
+DUPLICATE_TERMS = ('move_duration*move_continue',)      # equals move_duration (0 unless move_continue is 1): left out
 
 
-# -------------------------------------------------------------------------------------------
-# LIKELIHOOD
-# -------------------------------------------------------------------------------------------
-
-def log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Per-frame log likelihood of the next move; NaN where the target is missing.
+def belief_update(belief: torch.Tensor, learning_rate: torch.Tensor, outcome: torch.Tensor) -> torch.Tensor:
+    """Hard-coded delta rule on the circle.
 
     Args:
-        prediction: (..., 3) logits (log probabilities) of the moves [-1, stay, +1]
-        target: (..., 3) one-hot next move (NaN: no target)
+        belief (torch.Tensor, float, any): Current belief (degrees).
+        learning_rate (torch.Tensor, float, as `belief`): Learning rate.
+        outcome (torch.Tensor, float, as `belief`): Beam position (degrees).
+
+    Returns:
+        belief (torch.Tensor, float, as `belief`): Updated belief in degrees, [0, 360).
     """
-    log_probability = torch.log_softmax(prediction, dim=-1)
-    return (log_probability * target.nan_to_num(0.)).sum(dim=-1).masked_fill(torch.isnan(target).any(dim=-1), float('nan'))
-
-
-def frame_nll(prediction: torch.Tensor, target: torch.Tensor, **kwargs) -> torch.Tensor:
-    """Mean negative log likelihood per scored frame (frames without target are dropped)."""
-    scored = ~torch.isnan(target).any(dim=-1)
-    return -(torch.log_softmax(prediction[scored], dim=-1) * target[scored]).sum(dim=-1).mean()
-
-
-# -------------------------------------------------------------------------------------------
-# DATA
-# -------------------------------------------------------------------------------------------
-
-def next_step_targets(xs: torch.Tensor, n_actions: int) -> torch.Tensor:
-    """The action of the next valid (trial, within-trial step) of every session as the target of each step.
-
-    xs: (B, T, W, F) with NaN padding; returns ys (B, T, W, n_actions), NaN where there is no next step.
-    """
-    B, T, W, _ = xs.shape
-    actions = xs[..., :n_actions].reshape(B, T * W, n_actions)
-    valid = ~torch.isnan(actions).any(dim=-1)
-    order = torch.argsort((~valid).int(), dim=1, stable=True)                  # valid steps first, in time order
-    compact = actions.gather(1, order.unsqueeze(-1).expand(-1, -1, n_actions))
-    following = torch.cat((compact[:, 1:], torch.full_like(compact[:, :1], float('nan'))), dim=1)
-    ys = torch.full_like(actions, float('nan'))
-    ys.scatter_(1, order.unsqueeze(-1).expand(-1, -1, n_actions), following)
-    ys[~valid] = float('nan')
-    return ys.reshape(B, T, W, n_actions)
-
-
-def bin_frames(xs: torch.Tensor, frames_per_bin: int) -> torch.Tensor:
-    """Every frames_per_bin-th frame of each beam (frames 0, k, 2k, ... since the onset), with the net move since the
-    session's previous kept frame as its action: the sign of the summed moves (-1, stay, +1), so a short press within
-    a bin still counts as a move. A beam's last frames up to the next onset fall into the onset's bin.
-
-    xs: (B, T, W, F) frames with NaN padding; returns (B, T, ceil(W / frames_per_bin), F).
-    """
-    if frames_per_bin == 1:
-        return xs
-    B, T, W, F = xs.shape
-    actions = xs[..., :N_ACTIONS].reshape(B, T * W, N_ACTIONS)
-    valid = ~torch.isnan(actions).any(dim=-1)
-    order = torch.argsort((~valid).int(), dim=1, stable=True)                  # valid frames first, in time order
-    moves = (actions.nan_to_num(0.).argmax(dim=-1) - STAY).float() * valid     # -1, 0, +1; 0 on padding
-    moves_compact = moves.gather(1, order)
-    kept = (torch.arange(W).expand(B, T, W) % frames_per_bin == 0).reshape(B, T * W) & valid
-    kept_compact = kept.gather(1, order)
-
-    # net move of each kept frame: cumulative moves at the frame minus those at the previous kept frame
-    cumulative = moves_compact.cumsum(dim=1)
-    position = torch.arange(T * W).expand(B, -1)
-    last_kept = torch.where(kept_compact, position, -1).cummax(dim=1).values
-    previous_kept = torch.cat((torch.full_like(last_kept[:, :1], -1), last_kept[:, :-1]), dim=1)
-    net = cumulative - torch.where(previous_kept >= 0, cumulative.gather(1, previous_kept.clamp(min=0)), 0.)
-    net_actions = torch.nn.functional.one_hot(net.sign().long() + STAY, N_ACTIONS).float()
-
-    binned = xs.clone().reshape(B, T * W, F)
-    binned_actions = binned[..., :N_ACTIONS].clone()
-    binned_actions.scatter_(1, order.unsqueeze(-1).expand(-1, -1, N_ACTIONS), net_actions)
-    binned[..., :N_ACTIONS] = torch.where(valid.unsqueeze(-1), binned_actions, binned[..., :N_ACTIONS])
-    return binned.reshape(B, T, W, F)[:, :, ::frames_per_bin].contiguous()
-
-
-def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
-    """Beams cut at MAX_FRAMES frames and binned to FRAMES_PER_BIN frames per step (`bin_frames`); targets: the next
-    step's move (csv_to_dataset's within-trial targets are the next trial's first action)."""
-    xs = bin_frames(dataset.xs[:, :, :MAX_FRAMES], FRAMES_PER_BIN)
-    return SpiceDataset(xs, next_step_targets(xs, N_ACTIONS), n_reward_features=0)
-
-
-# -------------------------------------------------------------------------------------------
-# SPICE MODEL
-# -------------------------------------------------------------------------------------------
-
-# Prediction errors and distances on the circle are at most 180 degrees: divided by this they lie in [0, 1]
-ANGLE_SCALE = 180.
-
-# Move durations are counted in frames up to this (1 s): participants rarely stop a press before ~8 frames, then stop
-# at a roughly constant rate (~15 % per step); divided by this and capped, the input lies in [0, 1]
-MOVE_DURATION_SCALE = 20.
-
-# Binary indicator control signals (x^2 = x)
-BINARY_SIGNALS = {'caught', 'volatility', 'stochasticity', 'move_continue', 'move_other'}
-
-# Mutually exclusive signals (their product is always 0)
-EXCLUSIVE_SIGNALS = {('move_continue', 'move_other'), ('move_duration', 'move_other')}
-
-# Products equal to one of their factors (move_duration is 0 unless move_continue is 1)
-REDUNDANT_PRODUCTS = {('move_duration', 'move_continue')}
-
-# Items: the moves [-1, stay, +1]
-DIRECTIONS = (-1., 0., 1.)
-FIRST_ITEM = (True, False, False)       # beam-level states (learning rate, belief) live in the first item
-MOVE_ITEMS = (True, False, True)        # the move module updates -1 and +1; stay stays at logit 0
-
-
-def belief_update(belief, learning_rate, outcome):
-    """Hard-coded delta rule on the circle (degrees, wrapped to [0, 360))."""
     return (belief + learning_rate * wrap_degrees(outcome - belief)) % 360.
 
 
 def move_duration(move_steps: torch.Tensor) -> torch.Tensor:
-    """Steps the shield has been moving in a direction -> frames / MOVE_DURATION_SCALE, capped at 1."""
+    """Scale the time that the shield has been moving.
+
+    Args:
+        move_steps (torch.Tensor, float, any): Steps in the current direction.
+
+    Returns:
+        duration (torch.Tensor, float, as `move_steps`): Frames divided by MOVE_DURATION_SCALE, at most 1.
+    """
     return (move_steps * FRAMES_PER_BIN / MOVE_DURATION_SCALE).clamp(max=1.)
 
 
 def count_move_steps(previous: torch.Tensor, actions: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """Steps the shield has been moving in each item's direction without a break, per step of a trial: +1 while the
-    step's move is the item's, 0 otherwise; padded steps keep the count.
+    """Count the steps that the shield has been moving in each item's direction without a break: +1 while the step's
+    move is the item's, 0 otherwise. Padded steps keep the count.
 
     Args:
-        previous: (1, E, B, I) count before the trial
-        actions: (W, E, B, I) one-hot moves of the trial's steps
-        valid: (W, E, B, 1) the step holds data
+        previous (torch.Tensor, float, (1, E, B, I)): Count before the trial.
+        actions (torch.Tensor, float, (W, E, B, I)): One-hot moves of the trial's steps.
+        valid (torch.Tensor, bool, (W, E, B, 1)): The step holds data.
+
     Returns:
-        (W, E, B, I)
+        counts (torch.Tensor, float, (W, E, B, I)): Count at every step.
     """
     counts, count = [], previous[0]
     for step in range(actions.shape[0]):
@@ -239,28 +128,30 @@ CONFIG = SpiceConfig(
 class SpiceModel(BaseModel):
 
     def __init__(self, **kwargs):
+        """Create the participant embedding and remove redundant terms.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
 
-        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants, embedding_size=self.embedding_size)
+        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants)
 
-        self.preprocess_coefficients()
+        self.mask_redundant_terms(BINARY_SIGNALS, EXCLUSIVE_GROUPS, DUPLICATE_TERMS)
 
-    def preprocess_coefficients(self):
-        """Zero out squared binary indicators (x^2 = x duplicates the linear term), products of mutually exclusive
-        signals (always 0) and products equal to one of their factors (REDUNDANT_PRODUCTS)."""
-        candidate_terms = self.get_candidate_terms()
-        for module in self.get_modules():
-            binary_signals = [s for s in self.spice_config.discovered_modules[module] if s in BINARY_SIGNALS]
-            for index_term, term in enumerate(candidate_terms[module]):
-                factors = term.split('*')
-                squared = any(signal + '^2' in factors for signal in binary_signals)
-                exclusive = any(first in factors and second in factors for first, second in EXCLUSIVE_SIGNALS)
-                redundant = any(sorted(factors) == sorted(pair) for pair in REDUNDANT_PRODUCTS)
-                if squared or exclusive or redundant:
-                    self.sindy_coefficients_presence[module][..., index_term] = 0
-                    self.sindy_coefficients_prior_mask[module][..., index_term] = 0
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
-    def forward(self, inputs, prev_state=None):
+        Args:
+            inputs (torch.Tensor, float, (B, T, W, F) or (E, B, T, W, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (W, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, W, 3)): Logits of the moves [-1, stay, +1].
+            state (dict[str, torch.Tensor], float, (W, E, B, I) per state): Memory states after the last trial.
+        """
 
         spice_signals = self.init_forward_pass(inputs, prev_state)
         T, W = spice_signals.actions.shape[:2]
@@ -284,8 +175,19 @@ class SpiceModel(BaseModel):
         spice_signals = self.post_forward_pass(spice_signals)
         return spice_signals.logits, self.get_state()
 
-    def beam(self, trial: torch.Tensor, spice_signals, items: dict, embeddings: dict) -> torch.Tensor:
-        """One beam (trial) and its frames: updates the state and returns the move logits of its frames (W, E, B, 3)."""
+    def beam(self, trial: torch.Tensor, spice_signals: SpiceSignals, items: dict, embeddings: dict) -> torch.Tensor:
+        """Run one beam (trial) with its frames; updates the memory states.
+
+        Args:
+            trial (torch.Tensor, int, scalar): Trial.
+            spice_signals (SpiceSignals): Signals of ``init_forward_pass``.
+            items (dict, (3,) per entry): Direction of each move ('directions') and masks of the items ('first_item',
+                'move_items').
+            embeddings (dict): Participant index and embedding, for ``call_module``.
+
+        Returns:
+            logits (torch.Tensor, float, (W, E, B, 3)): Logits of the moves at every frame.
+        """
         signals = spice_signals.additional_inputs
         actions = spice_signals.actions                                                 # (T, W, E, B, 3) one-hot m_f
         directions, first_item, move_items = items['directions'], items['first_item'], items['move_items']
@@ -339,11 +241,3 @@ class SpiceModel(BaseModel):
             **embeddings,
         )
         return self.state['move_value']
-
-
-# Hooks read by weinhardt2026/run.py
-NORMALIZE_REWARDS = False       # no reward columns
-LOSS_FN = frame_nll
-LOG_LIKELIHOOD_FN = log_likelihood
-LOSS_FN_KWARGS = {}
-ESTIMATOR_KWARGS = {'n_actions': N_ACTIONS, 'n_items': N_ACTIONS, 'n_experiments': 1, 'n_reward_features': 0}

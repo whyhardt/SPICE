@@ -1,6 +1,6 @@
 """bruckner2025 (helicopter task): the SPICE model, a modular version of the authors' reduced Bayesian model.
 
-Variables (positions normalized by POSITION_SCALE = 300 pixels):
+Variables (positions normalized by POSITION_SCALE = 300 pixels, data_bruckner2025.py):
     b_t         bucket position: the participant's prediction on trial t (the action)
     x_t         outcome: where the bag landed (the feedback)
     delta_t     prediction error x_t - b_t
@@ -28,123 +28,61 @@ own bucket b_t on every trial, so mixing the belief and adding an anchor to the 
 Response model (the benchmark's, per-participant constants): update s.d. epsilon_t = omikron_0 + omikron_1 |a_hat_t|.
 
 Output per trial: [b_t + a_hat_t, epsilon_t, lambda_t], scored by the authors' update likelihood
-(`update_log_likelihood`): the bucket stays at b_t with probability lambda_t, else a_t ~ N(a_hat_t, epsilon_t^2).
+(config_bruckner2025.update_log_likelihood): the bucket stays at b_t with probability lambda_t, else a_t ~ N(a_hat_t, epsilon_t^2).
 """
 
-import math
-
-import pandas as pd
 import torch
 
-from spice import SpiceConfig, BaseModel, SpiceDataset
-from weinhardt2026.utils.mle import masked_nll
+from spice import BaseModel, SpiceConfig
+from weinhardt2026.studies.bruckner2025.data_bruckner2025 import ADDITIONAL_INPUTS, POSITION_SCALE
 
 
-# Screen positions (bucket, outcome, helicopter) are given in pixels and
-# normalized to [0, 1] by this scale before training.
-POSITION_SCALE = 300.0
+BINARY_SIGNALS = ('caught', 'visible')      # 0/1 inputs: their squares are left out of the equations
+N_OUTPUTS = 3                               # per trial: [b_t + a_hat_t, epsilon_t, lambda_t]
 
-# Binary indicator control signals (x^2 = x)
-BINARY_SIGNALS = {'caught', 'visible'}
-
-
-# Probability floor of the authors' likelihood (al_task_agent_int_rbm.py: corrected_0_p)
-MIN_PROB = 1e-10
-# scipy's norm.pdf underflows to exactly 0 below this log density; the authors then substitute MIN_PROB
-LOG_PDF_UNDERFLOW = -745.13
+# Input scales (screen units; scaled inputs are clipped at 1). They spread the inputs over [0, 1], so that no term is pruned
+# only because its input is tiny: the pruning threshold is compared with the raw coefficients.
+PE_SCALE = 0.5                      # |delta_t| and |mu^H_t - b_t|: mostly < 0.2, 99th percentile 0.56 and 0.69
+ANCHOR_SCALE = 0.3                  # push (mean 0.1, 99th percentile 0.30) and the anchor's output: a coefficient is the benchmark's d
+PERSEVERATION_SCALE = 0.1           # |a_hat_t| (30 pixels): perseveration falls to 0 within 15 pixels; keeps its logit bounded
+HELICOPTER_OUTCOME_SCALE = 0.15     # |mu^H_t - x_t|: mean 0.05, 99th percentile 0.15
 
 
-def update_log_likelihood(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Per-trial log likelihood of the update a_t = b_{t+1} - b_t under the authors' perseveration mixture
-    (Bruckner et al. 2025, eqs. 16-20; al_task_agent_int_rbm.py of the original code), in pixels:
-
-        p(a_t) = lambda_t * delta(a_t) + (1 - lambda_t) * N(a_t; a_hat_t, epsilon_t^2)
-
-    with delta(a_t) = 1 - MIN_PROB if a_t = 0 (perseveration: the bucket stays exactly at b_t), MIN_PROB otherwise,
-    and lambda_t clipped to [MIN_PROB, 1 - MIN_PROB].
+def belief_update(bucket: torch.Tensor, learning_rate: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Hard-coded delta rule on the participant's own prediction (the benchmark's eqs. 4-5).
 
     Args:
-        prediction: (..., 3) [predicted next bucket position b_t + a_hat_t, update s.d. epsilon_t, P(perseveration)
-            lambda_t]; positions and s.d. normalized by POSITION_SCALE
-        target: (..., 2) [b_{t+1}, b_t], normalized (`with_update_targets`)
+        bucket (torch.Tensor, float, any): Current prediction (bucket position).
+        learning_rate (torch.Tensor, float, as `bucket`): Learning rate.
+        target (torch.Tensor, float, as `bucket`): Outcome.
+
+    Returns:
+        belief (torch.Tensor, float, as `bucket`): Updated belief.
     """
-    update = (target[..., 0] - target[..., 1]) * POSITION_SCALE
-    predicted_update = (prediction[..., 0] - target[..., 1]) * POSITION_SCALE
-    epsilon = prediction[..., 1] * POSITION_SCALE
-    perseveration = prediction[..., 2].clamp(MIN_PROB, 1 - MIN_PROB)
-
-    log_normal = -0.5 * ((update - predicted_update) / epsilon) ** 2 - torch.log(epsilon) - 0.5 * math.log(2 * math.pi)
-    log_normal = torch.where(log_normal < LOG_PDF_UNDERFLOW, torch.full_like(log_normal, math.log(MIN_PROB)), log_normal)
-    log_delta = torch.where(update == 0, math.log1p(-MIN_PROB), math.log(MIN_PROB))
-    # logsumexp, not logaddexp: logaddexp's 2nd derivative can be NaN
-    return torch.logsumexp(torch.stack([log_delta + torch.log(perseveration), torch.log1p(-perseveration) + log_normal]), dim=0)
-
-
-update_mixture_nll = masked_nll(update_log_likelihood)
-
-
-def prepare_dataset(dataset: SpiceDataset) -> SpiceDataset:
-    """Pack the current bucket position into ys, which the update likelihood needs: ys = [b_{t+1}, b_t]."""
-    ys = torch.cat([dataset.ys, dataset.xs[..., :1]], dim=-1)
-    return SpiceDataset(dataset.xs, ys, n_reward_features=dataset.n_reward_features, continuous_action=True)
-
-
-def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Derive 'z_next', 'v_next', 'mu_next' and 'push_condition', normalize screen positions and mask unobserved
-    helicopter positions."""
-    # next trial's initial bucket position (within each block)
-    df['z_next'] = df.groupby(['participant', 'experiment', 'block'])['z_t'].shift(-1)
-
-    # normalize positions to [0, 1]
-    for col in ['b_t', 'x_t', 'mu_t', 'z_next', 'sigma']:
-        df[col] = df[col] / POSITION_SCALE
-
-    # participants can only observe the helicopter position when v_t = 1
-    df.loc[df['v_t'] != 1, 'mu_t'] = float('nan')
-
-    # the upcoming trial's visibility and helicopter (seen before b_{t+1} is placed); mu_next NaN unless visible
-    blocks = df.groupby(['participant', 'experiment', 'block'])
-    df['v_next'] = blocks['v_t'].shift(-1)
-    df['mu_next'] = blocks['mu_t'].shift(-1)
-
-    # shifting-bucket (push) condition
-    df['push_condition'] = (df['experiment'] == 'main_push').astype(float)
-
-    return df
-
-
-# |PE| is mostly < 0.2 in screen units (p99 ~ 0.56); dividing by this scale (and clipping
-# at 1) spreads it over [0, 1] so squared/interaction terms are not pruned for being tiny.
-PE_SCALE = 0.5
-
-# The push |z_{t+1} - b_t| is ~0.1 on average in screen units (p99 ~ 0.30). Scaled by this and clipped to [-1, 1].
-# The anchor enters the update multiplied by the same scale: anchors are a few pixels (~0.02 in screen units), so
-# unscaled their coefficients would be too small to survive the pruning threshold, which is compared with the raw
-# coefficients. With both scalings the push coefficient is the benchmark's d.
-ANCHOR_SCALE = 0.3
-
-# Perseveration falls from ~0.9 to ~0 within ~15 px of predicted update (|a_hat| ~0.05 in screen units): scaled by
-# this (30 px -> 1, clipped beyond) the logit's slope stays moderate and the logit bounded, instead of running into
-# the state clip where perseveration is ~0 anyway (which made it dominate the stage-2 trajectory loss).
-PERSEVERATION_SCALE = 0.1
-
-# On visible trials |mu^H_t - x_t| is ~0.05 on average (p99 ~ 0.15, max 0.21; the outcome's spread around the
-# helicopter): scaled by this and clipped to [-1, 1]. |mu^H_t - b_t| is spread like |delta_t| (p99 ~ 0.69): PE_SCALE.
-HELICOPTER_OUTCOME_SCALE = 0.15
-
-
-def belief_update(bucket, learning_rate, target):
-    """Hard-coded delta rule on the participant's own prediction (the benchmark's eqs. 4-5)."""
     return bucket + learning_rate * (target - bucket)
 
 
-def motor_noise(raw):
-    """omikron_0 within the benchmark's bounds (0.1, 10) pixels, normalized."""
+def motor_noise(raw: torch.Tensor) -> torch.Tensor:
+    """Map a raw value to omikron_0 within the benchmark's bounds (0.1, 10) pixels.
+
+    Args:
+        raw (torch.Tensor, float, any): Unbounded value.
+
+    Returns:
+        noise (torch.Tensor, float, as `raw`): S.d., normalized by POSITION_SCALE.
+    """
     return (0.1 + 9.9 * torch.sigmoid(raw)) / POSITION_SCALE
 
 
-def learning_rate_noise(raw):
-    """omikron_1 within the benchmark's bounds (0.001, 1) (noise s.d. per unit of |a_hat|)."""
+def learning_rate_noise(raw: torch.Tensor) -> torch.Tensor:
+    """Map a raw value to omikron_1 within the benchmark's bounds (0.001, 1).
+
+    Args:
+        raw (torch.Tensor, float, any): Unbounded value.
+
+    Returns:
+        noise (torch.Tensor, float, as `raw`): S.d. per unit of |a_hat|.
+    """
     return 0.001 + 0.999 * torch.sigmoid(raw)
 
 
@@ -167,58 +105,42 @@ CONFIG = SpiceConfig(
         'anchor_value': 0,          # reset every trial
         'perseveration_value': 0,   # lambda = sigmoid(value); reset every trial
     },
-    # the order of the first seven is used by the benchmark (benchmarking_bruckner2025._AI_*)
-    additional_inputs=(
-        'z_next',
-        'catch',
-        'v_t',
-        'sigma',
-        'r_t',
-        'mu_t',
-        'c_t',
-        'v_next',
-        'mu_next',
-        'push_condition',
-    ),
+    additional_inputs=ADDITIONAL_INPUTS,
 )
-
-
-# Hooks read by weinhardt2026/run.py
-NORMALIZE_REWARDS = False       # outcomes are positions, already scaled by prepare_dataframe
-LOSS_FN = update_mixture_nll
-LOG_LIKELIHOOD_FN = update_log_likelihood   # per-trial scoring in the paper analyses (utils/studies.py)
-LOSS_FN_KWARGS = {}
-# ys holds [b_{t+1}, b_t]: n_actions is not ys.shape[-1]; the push condition is a module input (an if-else in the
-# forward pass), so both experiments share one coefficient set
-ESTIMATOR_KWARGS = {'n_actions': 1, 'n_items': 1, 'n_experiments': 1}
-N_OUTPUTS = 3                   # [b_t + a_hat_t, epsilon_t, lambda_t]
 
 
 class SpiceModel(BaseModel):
 
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
 
-        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants, embedding_size=self.embedding_size)
+        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants)
 
         # reset every trial: no own state in the library
         self.setup_module(key_module='anchoring', include_state=False)
         self.setup_module(key_module='perseveration', include_state=False)
 
-        self.preprocess_coefficients()
+        self.mask_redundant_terms(BINARY_SIGNALS)
 
-    def preprocess_coefficients(self):
-        """Zero out squared binary indicators (x^2 = x duplicates the linear term)."""
-        candidate_terms = self.get_candidate_terms()
-        for module in self.get_modules():
-            binary_signals = [s for s in self.spice_config.discovered_modules[module] if s in BINARY_SIGNALS]
-            for index_term, term in enumerate(candidate_terms[module]):
-                factors = term.split('*')
-                if any(signal + '^2' in factors for signal in binary_signals):
-                    self.sindy_coefficients_presence[module][..., index_term] = 0
-                    self.sindy_coefficients_prior_mask[module][..., index_term] = 0
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
-    def forward(self, inputs, prev_state=None):
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, 3)): [b_t + a_hat_t, epsilon_t, lambda_t]: next bucket position
+                and its s.d. (normalized), P(perseveration).
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
+        """
 
         spice_signals = self.init_forward_pass(inputs, prev_state)
         # three outputs per trial instead of one per action

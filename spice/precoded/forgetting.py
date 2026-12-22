@@ -1,3 +1,5 @@
+import torch
+
 from ..resources.estimator import SpiceConfig
 from ..resources.model import BaseModel
 
@@ -20,6 +22,11 @@ CONFIG = SpiceConfig(
 class SpiceModel(BaseModel):
     
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         
         super().__init__(**kwargs)
         
@@ -29,12 +36,18 @@ class SpiceModel(BaseModel):
         self.setup_module(key_module='value_reward_chosen', input_size=1)
         self.setup_module(key_module='value_reward_not_chosen', input_size=0)
         
-    def forward(self, inputs, prev_state=None):
-        """Forward pass of the RNN
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
         Args:
-            inputs (torch.Tensor): includes all necessary inputs (action, reward, participant id) to the RNN to let it compute the next action
-            prev_state (Tuple[torch.Tensor], optional): That's the previous memory state of the RNN containing the reward-based value. Defaults to None.
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
         """
         
         # First, we have to initialize all the inputs and outputs (i.e. logits)
@@ -48,8 +61,8 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_reward_chosen',
                 key_state='value_reward',
-                action_mask=spice_signals.actions[timestep, 0],
-                inputs=spice_signals.feedback[timestep, 0],
+                action_mask=spice_signals.actions[timestep],
+                inputs=spice_signals.feedback[timestep],
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embedding,
 )
@@ -58,7 +71,7 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_reward_not_chosen',
                 key_state='value_reward',
-                action_mask=1-spice_signals.actions[timestep, 0],
+                action_mask=1-spice_signals.actions[timestep],
                 inputs=None,
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embedding,

@@ -1,8 +1,8 @@
 """
 Equation stability: how reproducibly the final SPICE seeds identify the same equations.
 
-Per study, all final SPICE seeds (weinhardt2026/utils/final_models.py); within a seed a participant carries a
-term if the majority of its ensemble members do (spice.utils.analysis.coefficient_dendrogram.get_module_matrices).
+Per study, all final SPICE seeds (weinhardt2026/utils/models.py); within a seed a participant carries a
+term if the majority of its ensemble members do (spice.utils.analysis.equations).
 Per module:
   - agreement (heatmap): per term, the mean over participants of max(f, 1 - f), with f the share of seeds in
     which the participant carries the term; 1 = all seeds agree, 0.5 = maximal disagreement
@@ -20,7 +20,7 @@ Trade-offs between seeds, per pair of terms (A, B) ever selected over the full l
     deviations across seeds within participants; q = Benjamini-Hochberg over all pairs of the study, stars from q.
   - predicted correlation (lower triangle): the correlation the behavioral data alone predict, from the collinearity
     of the terms' effects on the per-trial likelihood over the full library
-    (spice.utils.analysis.coefficient_identifiability), per seed, ensemble member and participant (conditioned on
+    (coefficient_identifiability.py), per seed, ensemble member and participant (conditioned on
     the terms some seed gives the participant), averaged
   - uniqueness (bars, per term): 1 - R^2 of the term's effect on the likelihood on those of all other terms, averaged
   - calibration (scatter): observed against predicted, within and across modules
@@ -41,16 +41,17 @@ Written to weinhardt2026/studies/<study>/results/equation_stability/:
                              observed correlation, p, q, number of cells and participants behind it, predicted
                              correlation, category
 
-The per-seed matrices come from utils/final_models.seed_matrices (cached in the same folder, matrices.pkl), the
-per-seed predictions likewise (collinearity.pkl).
+The per-seed matrices come from utils/models.seed_matrices; the per-seed predictions are cached in this folder
+(collinearity.pkl).
 
 Usage:
-    python weinhardt2026/analysis/validation/run_equation_stability.py all
+    python weinhardt2026/analysis/validation/run_equation_stability.py
     python weinhardt2026/analysis/validation/run_equation_stability.py dezfouli2019 kolff2025
 """
 
 import argparse
 import os
+import pickle
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -62,12 +63,13 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
 from statsmodels.stats.multitest import multipletests
-from spice.utils.plotting import palette_colors, rate_cmap, correlation_cmap, text_color, EMPTY_COLOR
-from spice.utils.analysis.coefficient_dendrogram import significance_stars
-from spice.utils.analysis.coefficient_identifiability import score_information, predicted_correlations
+from spice.utils.plotting import EMPTY_COLOR, correlation_cmap, palette_colors, rate_cmap, save_figure, text_color
+from weinhardt2026.analysis.validation.coefficient_identifiability import predicted_correlations, score_information
+from weinhardt2026.utils.figures import significance_stars
 
-from weinhardt2026.utils import studies
-from weinhardt2026.utils.final_models import seed_matrices, final_checkpoints, model_setup
+from weinhardt2026.utils.models import final_checkpoints, load_model, seed_matrices
+from weinhardt2026.utils.scoring import scored_dataset
+from weinhardt2026.utils.studies import STUDIES, load_study, results_path, run_studies
 
 MODULES_PER_ROW = 3
 CMAP_AGREEMENT = rate_cmap()  # the shared rate colormap over 0-1, so that a rate has the same colour in every figure
@@ -80,8 +82,17 @@ COLLINEAR = 0.5  # |predicted correlation| from which a pair counts as collinear
 SIGNIFICANCE = 0.05
 
 
-def stability_table(matrices):
-    """Per (module, term): agreement over seeds and the per-seed coefficient summaries."""
+def stability_table(matrices: dict) -> pd.DataFrame:
+    """Agreement of the seeds on every term, and its coefficients per seed.
+
+    Args:
+        matrices (dict, {seed: {module: matrices with (P, T) entries}}): Result of ``seed_matrices``.
+
+    Returns:
+        table (pd.DataFrame, one row per module and term): Agreement (share of seeds on the majority side, mean over
+            participants), presence rate, mean coefficient and its SD over seeds, and the means and SDs (S,) of the
+            seeds.
+    """
     seeds = sorted(matrices)
     rows = []
     for module in matrices[seeds[0]]:
@@ -99,13 +110,26 @@ def stability_table(matrices):
     return pd.DataFrame(rows)
 
 
-def plot_stability(table, study, output_path, clean=False):
-    """Per module: agreement across seeds per term and the per-seed coefficients. With `clean`, also without values,
-    titles and labels (<output_path>_clean)."""
+def plot_stability(table: pd.DataFrame, study: str, output_path: str, clean: bool = False):
+    """Draw per module the agreement of the seeds on every term and the coefficients of the seeds.
+
+    Args:
+        table (pd.DataFrame, one row per module and term): Table of ``stability_table`` with the column 'uniqueness';
+            terms no seed has are left out.
+        study (str): Name of the study.
+        output_path (str): Path of the figure without extension.
+        clean (bool): Also save it without values, titles and labels (<output_path>_clean).
+    """
     table = table[table['presence_rate'] > 0]
-    modules = list(dict.fromkeys(table['module']))
-    rows = [modules[i:i + MODULES_PER_ROW] for i in range(0, len(modules), MODULES_PER_ROW)]
-    heights = [0.28 * max((table['module'] == m).sum() for m in row) + 1.2 for row in rows]
+    # number of terms per module, in the order of the table
+    n_terms = table['module'].value_counts(sort=False)
+    modules = list(n_terms.index)
+    rows, heights = [], []
+    for start in range(0, len(modules), MODULES_PER_ROW):
+        row = modules[start:start + MODULES_PER_ROW]
+        rows.append(row)
+        # the module with most terms sets the height
+        heights.append(0.28 * n_terms[row].max() + 1.2)
     for annotated in ((True, False) if clean else (True,)):
         fig = plt.figure(figsize=(5.2 * MODULES_PER_ROW + 0.6, sum(heights) + 0.6))
         subfigures = np.atleast_1d(fig.subfigures(len(rows), 1, height_ratios=heights))
@@ -159,18 +183,22 @@ def plot_stability(table, study, output_path, clean=False):
         colorbar.ax.tick_params(labelsize=7)
         if annotated:
             colorbar.set_label('agreement across seeds', fontsize=8)
-            fig.suptitle(f'{studies.LABELS[study].replace(chr(10), " ")}: equation stability across seeds', fontsize=10, y=1.03)
-        path = output_path if annotated else f'{output_path}_clean'
-        for extension in ('pdf', 'png'):
-            fig.savefig(f'{path}.{extension}', bbox_inches='tight', dpi=200)
-        plt.close(fig)
-        print(f'Saved {path}.pdf/.png')
+            fig.suptitle(f'{STUDIES[study].label.replace(chr(10), " ")}: equation stability across seeds', fontsize=10, y=1.03)
+        save_figure(fig, output_path if annotated else f'{output_path}_clean')
 
 
 
-def swap_counts(presence_a, presence_b):
-    """(number of seed pairs whose (A, B) presence pattern differs, number of those that exchange A for B), summed over
-    participants. presence_*: (S, P) bool."""
+def swap_counts(presence_a: np.ndarray, presence_b: np.ndarray) -> tuple[int, int]:
+    """How often do two seeds exchange one term for the other? Counted over all pairs of seeds and participants.
+
+    Args:
+        presence_a (np.ndarray, bool, (S, P)): Presence of term A.
+        presence_b (np.ndarray, bool, (S, P)): Presence of term B.
+
+    Returns:
+        n_disagreements (int): Pairs of seeds whose pattern of A and B differs.
+        n_swaps (int): Those in which one seed has only A and the other only B.
+    """
     pattern = presence_a.astype(int) + 2 * presence_b.astype(int)                                 # 1 = only A, 2 = only B
     first, second = np.triu_indices(pattern.shape[0], k=1)
     differ = pattern[first] != pattern[second]                                                    # (seed pairs, P)
@@ -178,10 +206,25 @@ def swap_counts(presence_a, presence_b):
     return int(differ.sum()), int(exchange.sum())
 
 
-def centered_correlation(values_a, values_b, both, rng, n_permutations=N_PERMUTATIONS):
-    """Correlation of the within-participant deviations from the mean over seeds, over the (seed, participant) cells
-    in `both`, pooled over participants with >= 2 such seeds; p from permuting B's deviations across seeds within
-    participants. values_*, both: (S, P). Returns (r, p, n_cells, n_participants)."""
+def centered_correlation(values_a: np.ndarray, values_b: np.ndarray, both: np.ndarray, rng: np.random.Generator,
+                         n_permutations: int = N_PERMUTATIONS) -> tuple[float, float, int, int]:
+    """Correlation of two terms' coefficients across seeds: of their deviations from each participant's mean over seeds,
+    pooled over the participants with at least 2 seeds that hold both terms. The p value comes from permuting B's
+    deviations over the seeds within participants.
+
+    Args:
+        values_a (np.ndarray, float, (S, P)): Coefficients of term A.
+        values_b (np.ndarray, float, (S, P)): Coefficients of term B.
+        both (np.ndarray, bool, (S, P)): Seeds and participants that hold both terms.
+        rng (np.random.Generator): Random generator of the permutations.
+        n_permutations (int): Number of permutations.
+
+    Returns:
+        r (float): Correlation; NaN with fewer than MIN_CELLS cells or without variance.
+        p (float): Two-sided p value; NaN where r is NaN.
+        n_cells (int): Number of (seed, participant) cells used.
+        n_participants (int): Number of participants used.
+    """
     keep = both.sum(axis=0) >= 2
     if both[:, keep].sum() < MIN_CELLS:
         return np.nan, np.nan, int(both[:, keep].sum()), int(keep.sum())
@@ -205,8 +248,17 @@ def centered_correlation(values_a, values_b, both, rng, n_permutations=N_PERMUTA
     return r, p, int(valid.sum()), int(keep.sum())
 
 
-def library(matrices):
-    """The full library of terms ever selected: [(module, term)] and the stacked presence and values (S, P, K)."""
+def library(matrices: dict) -> tuple[list[tuple[str, str]], np.ndarray, np.ndarray]:
+    """All terms that any seed selected for any participant.
+
+    Args:
+        matrices (dict, {seed: {module: matrices with (P, T) entries}}): Result of ``seed_matrices``.
+
+    Returns:
+        term_list (list[tuple[str, str]], K entries): (module, term).
+        presence (np.ndarray, bool, (S, P, K)): Presence of the terms.
+        values (np.ndarray, float, (S, P, K)): Coefficients of the terms.
+    """
     seeds = sorted(matrices)
     term_list, presence, values = [], [], []
     for module in matrices[seeds[0]]:
@@ -220,8 +272,17 @@ def library(matrices):
     return term_list, np.stack(presence, axis=-1), np.stack(values, axis=-1)
 
 
-def trade_off_table(matrices, seed=0):
-    """Per pair of terms ever selected (full library): swap rate and observed (centered) correlation across seeds."""
+def trade_off_table(matrices: dict, seed: int = 0) -> pd.DataFrame:
+    """Swap rate and correlation across seeds of every pair of selected terms.
+
+    Args:
+        matrices (dict, {seed: {module: matrices with (P, T) entries}}): Result of ``seed_matrices``.
+        seed (int): Seed of the permutations.
+
+    Returns:
+        table (pd.DataFrame, one row per pair of terms): Terms, swap rate, correlation, p and q (corrected for the
+            number of pairs) and the numbers of cells and participants.
+    """
     rng = np.random.default_rng(seed)
     term_list, presence, values = library(matrices)
     rows = []
@@ -242,21 +303,25 @@ def trade_off_table(matrices, seed=0):
     return table
 
 
-def study_log_likelihood_fn(study):
-    """The study's per-trial log-likelihood for score_information (None = softmax over the actions)."""
-    if study == 'kolff2025':
-        return None
-    return studies.study_log_likelihood(study)
+def seed_collinearity(study: str, matrices: dict) -> dict:
+    """Correlations and uniqueness that the data predict for every final seed (``predicted_correlations``), each
+    participant conditioned on the terms some seed gives it. Saved in collinearity.pkl; computed again when the seeds or
+    the library change.
 
+    Args:
+        study (str): Name of the study.
+        matrices (dict, {seed: {module: matrices with (P, T) entries}}): Result of ``seed_matrices``.
 
-def seed_collinearity(study, matrices):
-    """Per final seed (checkpoint name): predicted correlations (E, P, K, K) and uniqueness (E, P, K) over the full
-    library of `matrices`, each participant conditioned on the terms some seed gives it. Cached in collinearity.pkl
-    next to matrices.pkl (recomputed when the seeds or the library change)."""
-    import pickle
+    Returns:
+        collinearity (dict, 'predicted': (S, E, P, K, K), 'uniqueness': (S, E, P, K)): With the names of the 'seeds' and
+            the 'terms' of the axes.
+
+    Raises:
+        AssertionError: If the order of the terms differs from that of ``library``.
+    """
     term_list, presence, _ = library(matrices)
     include = presence.any(axis=0)                                                       # (P, K)
-    cache = studies.results_path(study, 'equation_stability', 'collinearity.pkl')
+    cache = results_path(study, 'equation_stability', 'collinearity.pkl')
     checkpoints = final_checkpoints(study, 'spice')
     names = sorted(map(os.path.basename, checkpoints))
     if os.path.exists(cache):
@@ -264,13 +329,15 @@ def seed_collinearity(study, matrices):
             cached = pickle.load(file)
         if cached['seeds'] == names and cached['terms'] == term_list:
             return cached
-    load, dataset = model_setup(study, 'spice')
+    dataset_train, _ = load_study(study)
+    dataset = scored_dataset(study, dataset_train)
     terms = {}
     for module, term in term_list:
         terms.setdefault(module, []).append(term)
     predicted, uniqueness = [], []
     for path in checkpoints:
-        information, order = score_information(load(path), dataset, terms, study_log_likelihood_fn(study))
+        information, order = score_information(load_model(study, 'spice', path, dataset_train), dataset, terms,
+                                               STUDIES[study].log_likelihood)
         assert order == term_list
         seed_predicted, seed_uniqueness = predicted_correlations(information, include)
         predicted.append(seed_predicted.astype(np.float32))
@@ -282,8 +349,18 @@ def seed_collinearity(study, matrices):
     return cached
 
 
-def add_prediction(table, collinearity):
-    """Mean predicted correlation per pair (over seeds, members and participants) and the pair's category."""
+def add_prediction(table: pd.DataFrame, collinearity: dict) -> pd.DataFrame:
+    """Add the predicted correlation (mean over seeds, members and participants) and the category of every pair to the
+    table.
+
+    Args:
+        table (pd.DataFrame, one row per pair of terms): Table of ``trade_off_table``; changed in place.
+        collinearity (dict, see ``seed_collinearity``): Predicted correlations.
+
+    Returns:
+        table (pd.DataFrame, one row per pair of terms): The table with 'predicted' and 'category': 'shared mechanism',
+            'beyond collinearity', 'collinear, stable', 'independent' or 'not tested'.
+    """
     index = {term: k for k, term in enumerate(collinearity['terms'])}
     mean_predicted = np.nanmean(collinearity['predicted'], axis=(0, 1, 2))               # (K, K)
     table['predicted'] = [mean_predicted[index[(row.module_a, row.term_a)], index[(row.module_b, row.term_b)]]
@@ -297,16 +374,32 @@ def add_prediction(table, collinearity):
     return table
 
 
-def term_uniqueness(collinearity):
-    """Mean uniqueness per term (over seeds, members and participants): {(module, term): value}."""
+def term_uniqueness(collinearity: dict) -> dict[tuple[str, str], float]:
+    """Mean uniqueness of every term over seeds, members and participants.
+
+    Args:
+        collinearity (dict, see ``seed_collinearity``): Uniqueness per seed.
+
+    Returns:
+        uniqueness (dict[tuple[str, str], float], K entries): {(module, term): value}.
+    """
     mean = np.nanmean(collinearity['uniqueness'], axis=(0, 1, 2))
     return dict(zip(collinearity['terms'], mean))
 
 
-def plot_trade_offs(table, uniqueness, study, output_path, clean=False):
-    """Full-library term x term matrix (observed correlation above the diagonal, predicted below; module blocks
-    outlined), uniqueness per term (bars, aligned with the rows) and observed against predicted (scatter). With
-    `clean`, also without values, stars, titles and labels (<output_path>_clean)."""
+def plot_trade_offs(table: pd.DataFrame, uniqueness: dict[tuple[str, str], float], study: str, output_path: str,
+                    clean: bool = False):
+    """Draw the matrix of all pairs of terms (observed correlation above the diagonal, predicted below; modules
+    outlined), the uniqueness of the terms (bars, aligned with the rows) and observed against predicted correlations
+    (scatter).
+
+    Args:
+        table (pd.DataFrame, one row per pair of terms): Table of ``add_prediction``.
+        uniqueness (dict[tuple[str, str], float], K entries): Result of ``term_uniqueness``.
+        study (str): Name of the study.
+        output_path (str): Path of the figure without extension.
+        clean (bool): Also save it without values, stars, titles and labels (<output_path>_clean).
+    """
     terms = list(uniqueness)
     index = {term: k for k, term in enumerate(terms)}
     K = len(terms)
@@ -318,7 +411,7 @@ def plot_trade_offs(table, uniqueness, study, output_path, clean=False):
     for row in table.itertuples():
         i, j = sorted((index[(row.module_a, row.term_a)], index[(row.module_b, row.term_b)]))
         for (y, x), value, text in (((i, j), row.correlation,
-                                     f"{row.correlation:.2f}\n{significance_stars(row.q).replace('ns', '')}"),
+                                     f"{row.correlation:.2f}\n{significance_stars(row.q)}"),
                                     ((j, i), row.predicted, f'{row.predicted:.2f}')):
             if np.isfinite(value):
                 image[y, x] = CMAP_CORRELATION(NORM_CORRELATION(value))
@@ -397,17 +490,18 @@ def plot_trade_offs(table, uniqueness, study, output_path, clean=False):
         colorbar.ax.tick_params(labelsize=7)
         if annotated:
             colorbar.set_label('correlation', fontsize=8)
-            fig.suptitle(f'{studies.LABELS[study].replace(chr(10), " ")}: coefficient trade-offs across seeds '
+            fig.suptitle(f'{STUDIES[study].label.replace(chr(10), " ")}: coefficient trade-offs across seeds '
                          f'against the collinearity of the full library', fontsize=10, y=1.0)
-        path = output_path if annotated else f'{output_path}_clean'
-        for extension in ('pdf', 'png'):
-            fig.savefig(f'{path}.{extension}', bbox_inches='tight', dpi=200)
-        plt.close(fig)
-        print(f'Saved {path}.pdf/.png')
+        save_figure(fig, output_path if annotated else f'{output_path}_clean')
 
 
-def run_equation_stability(study):
-    output_dir = studies.results_path(study, 'equation_stability')
+def run_equation_stability(study: str):
+    """Stability and trade-offs of the terms of one study; writes the tables and figures to its results.
+
+    Args:
+        study (str): Name of the study.
+    """
+    output_dir = results_path(study, 'equation_stability')
     os.makedirs(output_dir, exist_ok=True)
     matrices = seed_matrices(study)
     table = stability_table(matrices)
@@ -433,7 +527,5 @@ def run_equation_stability(study):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('studies', nargs='+', help=f"study names or 'all' ({', '.join(studies.ALL_STUDIES)})")
-    args = parser.parse_args()
-    for study in (studies.ALL_STUDIES if args.studies == ['all'] else args.studies):
-        run_equation_stability(study)
+    parser.add_argument('studies', nargs='*', help='study names (default: all)')
+    run_studies(run_equation_stability, parser.parse_args().studies)

@@ -1,3 +1,5 @@
+import torch
+
 from ..resources.estimator import SpiceConfig
 from ..resources.model import BaseModel
 
@@ -34,6 +36,18 @@ class SpiceModel(BaseModel):
         use_sindy: bool = False,
         **kwargs,
     ):
+        """Create the participant embedding and the modules.
+
+        Args:
+            spice_config (SpiceConfig): Modules, memory states and inputs of the model.
+            n_actions (int): Number of actions.
+            n_participants (int): Number of participants.
+            embedding_size (int): Size of the participant embedding.
+            sindy_polynomial_degree (int): Highest polynomial degree of the candidate terms.
+            ensemble_size (int): Number of ensemble members.
+            use_sindy (bool): Run forward passes through the equations instead of the RNN.
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         
         super().__init__(
             n_actions=n_actions,
@@ -54,12 +68,18 @@ class SpiceModel(BaseModel):
         self.setup_module(key_module='value_choice_chosen', input_size=1)
         self.setup_module(key_module='value_choice_not_chosen', input_size=1)
 
-    def forward(self, inputs, prev_state=None):
-        """Forward pass of the RNN
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
         Args:
-            inputs (torch.Tensor): includes all necessary inputs (action, reward, participant id) to the RNN to let it compute the next action
-            prev_state (Tuple[torch.Tensor], optional): That's the previous memory state of the RNN containing the reward-based value. Defaults to None.
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
         """
         
         # First, we have to initialize all the inputs and outputs (i.e. logits)
@@ -74,9 +94,9 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_reward_chosen',
                 key_state='value_reward',
-                action_mask=spice_signals.actions[timestep, 0],
+                action_mask=spice_signals.actions[timestep],
                 inputs=(
-                    spice_signals.feedback[timestep, 0],
+                    spice_signals.feedback[timestep],
                     self.state['value_choice'],
                     ),
                 participant_index=spice_signals.participant_ids,
@@ -86,9 +106,8 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_reward_not_chosen',
                 key_state='value_reward',
-                action_mask=1-spice_signals.actions[timestep, 0],
+                action_mask=1-spice_signals.actions[timestep],
                 inputs=(
-                    # spice_signals.rewards[timestep, 0],   # enable only for Eckstein et al (2022) dataset
                     self.state['value_choice'],
                     ),
                 participant_index=spice_signals.participant_ids,
@@ -99,7 +118,7 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_choice_chosen',
                 key_state='value_choice',
-                action_mask=spice_signals.actions[timestep, 0],
+                action_mask=spice_signals.actions[timestep],
                 inputs=(self.state['value_reward']),
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embedding,
@@ -108,7 +127,7 @@ class SpiceModel(BaseModel):
             self.call_module(
                 key_module='value_choice_not_chosen',
                 key_state='value_choice',
-                action_mask=1-spice_signals.actions[timestep, 0],
+                action_mask=1-spice_signals.actions[timestep],
                 inputs=self.state['value_reward'],
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embedding,

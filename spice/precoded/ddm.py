@@ -1,6 +1,8 @@
+from typing import Any
+
 import torch
 
-from spice import SpiceEstimator, BaseModel, SpiceConfig, SpiceDataset, csv_to_dataset
+from spice import SpiceEstimator, BaseModel, SpiceConfig, SpiceDataset
 
 
 SPICE_CONFIG = SpiceConfig(
@@ -18,10 +20,15 @@ SPICE_CONFIG = SpiceConfig(
 
 
 def wasserstein_loss(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """1D Wasserstein distance between sorted signed RT distributions.
+    """Mean absolute difference between the sorted predicted and the sorted observed signed response times (1D
+    Wasserstein distance), computed per participant and experiment.
 
-    Sorts both predicted and target signed RTs and computes the mean absolute
-    difference between corresponding quantiles.
+    Args:
+        prediction (torch.Tensor, float, (batch, 3)): Signed response time, experiment id and participant id.
+        target (torch.Tensor, float, (batch, 1)): Observed signed response times.
+
+    Returns:
+        loss (torch.Tensor, float, scalar): Loss over all groups.
     """
     
     # Extract components
@@ -62,7 +69,24 @@ def wasserstein_loss(prediction: torch.Tensor, target: torch.Tensor) -> torch.Te
 
 class ThresholdFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, trajectory, dsdt_trajectory, x, b, dt, tnd=0.2):
+    def forward(ctx: Any, trajectory: torch.Tensor, dsdt_trajectory: torch.Tensor, x: torch.Tensor, b: float, dt: float,
+                tnd: float = 0.2) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Time at which the evidence first reaches the threshold; the last step if it never does.
+
+        Args:
+            ctx (Any): Context of torch's autograd, keeps values for ``backward``.
+            trajectory (torch.Tensor, float, (N, max_steps, 1)): |evidence| - threshold.
+            dsdt_trajectory (torch.Tensor, float, (N, max_steps, 1)): Change of the evidence per step.
+            x (torch.Tensor, float, (N, max_steps, 1)): Evidence.
+            b (float): Threshold (not used here).
+            dt (float): Duration of a step.
+            tnd (float): Non-decision time.
+
+        Returns:
+            times (torch.Tensor, float, (N, 1)): Response times, signed by the reached threshold.
+            evidences (torch.Tensor, float, (N, 1)): Evidence at the decision.
+            decision_time (torch.Tensor, int, (N, 1)): Step of the decision.
+        """
         mask = trajectory >= 0
         decision_time = mask.float().argmax(dim=1).int()
         decision_time[mask.sum(dim=1) == 0] = torch.tensor(trajectory.shape[1] - 1, dtype=torch.int)
@@ -76,7 +100,21 @@ class ThresholdFunction(torch.autograd.Function):
         return times, evidences, decision_time
 
     @staticmethod
-    def backward(ctx, grad_rt, grad_evidences, grad_decision_time):
+    def backward(ctx: Any, grad_rt: torch.Tensor, grad_evidences: torch.Tensor,
+                 grad_decision_time: torch.Tensor) -> tuple:
+        """Gradient of the response time with respect to |evidence| - threshold: -1 / (change of the evidence at the
+        decision).
+
+        Args:
+            ctx (Any): Context with the values saved by ``forward``.
+            grad_rt (torch.Tensor, float, (N, 1)): Gradient of the loss with respect to the response times.
+            grad_evidences (torch.Tensor, float, (N, 1)): Not used.
+            grad_decision_time (torch.Tensor, int, (N, 1)): Not used.
+
+        Returns:
+            grads (tuple, first entry: float, (N, max_steps, 1)): Gradient for `trajectory`; None for the other inputs
+                of ``forward``.
+        """
         dsdt_trajectory, decision_times, trajectory, signs = ctx.saved_tensors
         decision_times = decision_times.squeeze()
         mask = trajectory >= 0
@@ -103,6 +141,13 @@ class SpiceDDM(BaseModel):
         t_max: float = 5.0,
         **kwargs,
         ):
+        """Create the drift module.
+
+        Args:
+            max_steps (int): Time steps per trial.
+            t_max (float): Duration of a trial.
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
 
         super().__init__(**kwargs)
 
@@ -116,7 +161,20 @@ class SpiceDDM(BaseModel):
         self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants, embedding_size=self.embedding_size, dropout=self.dropout)
         self.setup_module(key_module='drift', input_size=1, dropout=self.dropout)
 
-    def forward(self, inputs: torch.Tensor, prev_state: torch.Tensor = None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: torch.Tensor = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute the drift from the stimulus, accumulate noisy evidence and read out the response time.
+
+        Args:
+            inputs (torch.Tensor, float, (B, 1, W, F) or (E, B, 1, W, F)): Input features with W = max_steps.
+            prev_state (dict[str, torch.Tensor] | None, (W, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            output (torch.Tensor, float, (E, B, 1, W, 3)): Signed response time, experiment id and participant id,
+                repeated over W.
+            state (dict[str, torch.Tensor], float, (W, E, B, I) per state): Drift.
+        """
         spice_signals = self.init_forward_pass(inputs, prev_state)
 
         T, _W, E, B, A = spice_signals.actions.shape
@@ -178,25 +236,30 @@ class SpiceDDM(BaseModel):
 # AUXILIARY FUNCTIONS
 # --------------------------------------------------------------------------------------------------------------
 
-import numpy as np
+def simulate_ddm(n_participants: int = 1, n_trials: int = 1000, t_max: float = 5.0, max_steps: int = 100,
+                 drift_rate: float = 1.0, diffusion_rate: float = 1.0, threshold: float = 1.0,
+                 non_decision_time: float = 0.2, save_path: str | None = None,
+                 device: torch.device | None = None) -> SpiceDataset:
+    """Simulate the evidence accumulation of a drift-diffusion model.
 
-def simulate_ddm(
-    n_participants=1,
-    n_trials=1000,
-    t_max=5.0,
-    max_steps=100,
-    drift_rate=1.0,
-    diffusion_rate=1.0,
-    threshold=1.0,
-    non_decision_time=0.2,
-    save_path=None,
-    device=None,
-):
-    """Simulate DDM evidence accumulation and return data as a SpiceDataset.
+    Features of xs: choice_0, choice_1, stimulus strength, time within the trial, trial, block, experiment id,
+    participant id.
 
-    xs shape: (n_trials, 1, max_steps, 9) — 4D with outer_ts=1, within_ts=max_steps.
-    xs features: (choice_0, choice_1, abs_time, stimulus_strength, choice, response_time, trial, experiment_id, participant_id)
-    ys shape: (n_trials, 1, 1, 1) — signed response time (one scalar per trial).
+    Args:
+        n_participants (int): Number of participants.
+        n_trials (int): Trials per participant.
+        t_max (float): Duration of a trial.
+        max_steps (int): Time steps per trial.
+        drift_rate (float): Drift, the same in every trial.
+        diffusion_rate (float): Standard deviation of the noise.
+        threshold (float): Evidence at which a decision is made.
+        non_decision_time (float): Time added to every decision time.
+        save_path (str | None): Path of a CSV file to write. None: not written.
+        device (torch.device | None): Device of the simulation. None: GPU if available.
+
+    Returns:
+        dataset (SpiceDataset, xs: (n_participants * n_trials, 1, max_steps, 8), ys: (n_participants * n_trials, 1,
+            max_steps, 1)): Every trial is a session; ys holds the signed response time, repeated over the steps.
     """
     if device is None:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')

@@ -78,6 +78,11 @@ class SpiceModel(BaseModel):
     """
     
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
             
         self.participant_embedding = self.setup_embedding(self.n_participants, self.embedding_size)
@@ -91,7 +96,19 @@ class SpiceModel(BaseModel):
         self.setup_module(key_module='value_choice_not_chosen', input_size=3) # -> 15 terms -> 21+15+15+15 = 66 terms in total
         self.setup_module(key_module='value_choice_not_displayed', input_size=3) # -> 15 terms -> 21+15+15+15 = 66 terms in total
 
-    def forward(self, inputs, prev_state=None):
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Logits of the next choice.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
+        """
         spice_signals = self.init_forward_pass(inputs, prev_state)
 
         # Get shown items (raw indices) - these are time-shifted, so they refer to the NEXT trial

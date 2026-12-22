@@ -2,7 +2,7 @@ import gc
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
-from typing import Optional, Tuple, Dict, Iterable, Callable, Union, List
+from typing import Callable, Dict, Iterable, List, Optional, Self, Tuple, Union
 import numpy as np
 
 from .sindy_differentiable import compute_library_size, compute_polynomial_library, get_library_feature_names, get_library_term_degrees
@@ -27,7 +27,15 @@ OUTPUT_NOISE = 1e-3
 
 
 def log_penalty(x: torch.Tensor, eps: float = LOG_PENALTY_EPS) -> torch.Tensor:
-    """Concave sparsity penalty log(1 + |x|/eps), normalized to cost 1 at |x| = 1 (as L1 does)."""
+    """Concave sparsity penalty log(1 + |x|/eps), normalized to cost 1 at |x| = 1 (as L1 does).
+
+    Args:
+        x (torch.Tensor, float, any): Values to penalize.
+        eps (float): Scale below which the penalty is about linear.
+
+    Returns:
+        penalty (torch.Tensor, as x): Penalty of each value.
+    """
     return torch.log1p(x.abs() / eps) / np.log1p(1. / eps)
 
 
@@ -37,7 +45,14 @@ class EnsembleLinear(nn.Module):
     Parameters have shape (ensemble_size, out_features, in_features).
     Forward uses einsum for vectorized computation across ensemble.
     """
-    def __init__(self, ensemble_size, in_features, out_features):
+    def __init__(self, ensemble_size: int, in_features: int, out_features: int):
+        """Create the weights (E, out_features, in_features) and biases (E, out_features).
+
+        Args:
+            ensemble_size (int): Number of ensemble members E.
+            in_features (int): Number of inputs.
+            out_features (int): Number of outputs.
+        """
         super().__init__()
         self.ensemble_size = ensemble_size
         self.in_features = in_features
@@ -47,7 +62,15 @@ class EnsembleLinear(nn.Module):
         # Xavier uniform initialization
         nn.init.xavier_uniform_(self.weight.view(ensemble_size, out_features, in_features))
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply each member's linear map to its inputs.
+
+        Args:
+            x (torch.Tensor, float, (..., E, in_features)): Inputs.
+
+        Returns:
+            y (torch.Tensor, float, (..., E, out_features)): Outputs.
+        """
         # x: (..., E, *, in_features) -> (..., E, *, out_features)
         # Supports (E, B, F), (W, E, B, F), etc.
         return torch.einsum('eoi,...ei->...eo', self.weight, x) + self.bias
@@ -58,7 +81,18 @@ class EnsembleEmbedding(nn.Module):
 
     Parameters have shape (ensemble_size, num_embeddings, embedding_dim).
     """
-    def __init__(self, ensemble_size, num_embeddings, embedding_dim, n_additional_inputs: int = 0, dropout: float = 0.):
+    def __init__(self, ensemble_size: int, num_embeddings: int, embedding_dim: int, n_additional_inputs: int = 0,
+                 dropout: float = 0.):
+        """Create the embedding table (E, num_embeddings, embedding_dim) and, with additional inputs, the layers that
+        mix them in.
+
+        Args:
+            ensemble_size (int): Number of ensemble members E.
+            num_embeddings (int): Number of entries, e.g. participants.
+            embedding_dim (int): Size D of an embedding.
+            n_additional_inputs (int): Number of features of the additional inputs. 0: a plain table.
+            dropout (float): Dropout rate on the embedding.
+        """
         super().__init__()
         self.weight = nn.Parameter(torch.empty(ensemble_size, num_embeddings, embedding_dim))
         if n_additional_inputs > 0:
@@ -69,7 +103,17 @@ class EnsembleEmbedding(nn.Module):
         self.dropout = nn.Dropout(p=dropout)
         nn.init.normal_(self.weight)
 
-    def forward(self, indices, additional_inputs: list[torch.Tensor] = None):
+    def forward(self, indices: torch.Tensor, additional_inputs: list[torch.Tensor] = None) -> torch.Tensor:
+        """Look up the embeddings.
+
+        Args:
+            indices (torch.Tensor, int, (E, B) or (B,)): Entry of every session.
+            additional_inputs (list[torch.Tensor], (T, W, E, B, 1) per input): Signals that are constant over a session;
+                only their first step is used. None: the table alone.
+
+        Returns:
+            embedding (torch.Tensor, float, (E, B, D)): Embedding of every session.
+        """
         # indices: (E, B) -> (E, B, D) using per-ensemble advanced indexing
         if indices.dim() == 2:
             E_idx = torch.arange(self.weight.shape[0], device=self.weight.device).unsqueeze(1)  # (E, 1)
@@ -93,7 +137,14 @@ class EnsembleEmbeddingFusion(nn.Module):
     Parameters have shape (ensemble_size, out_features, in_features).
     Forward uses einsum for vectorized computation across ensemble.
     """
-    def __init__(self, ensemble_size, in_features, out_features):
+    def __init__(self, ensemble_size: int, in_features: int, out_features: int):
+        """Create the weights (E, out_features, in_features) and biases (E, out_features).
+
+        Args:
+            ensemble_size (int): Number of ensemble members E.
+            in_features (int): Summed size of the embeddings to fuse.
+            out_features (int): Size of the fused embedding.
+        """
         super().__init__()
         self.ensemble_size = ensemble_size
         self.in_features = in_features
@@ -103,7 +154,15 @@ class EnsembleEmbeddingFusion(nn.Module):
         # Xavier uniform initialization
         nn.init.xavier_uniform_(self.weight.view(ensemble_size, out_features, in_features))
 
-    def forward(self, *args):
+    def forward(self, *args) -> torch.Tensor:
+        """Fuse several embeddings into one.
+
+        Args:
+            *args (torch.Tensor, float, (E, B, D_i) each): Embeddings, e.g. of the participant and the experiment.
+
+        Returns:
+            embedding (torch.Tensor, float, (E, B, out_features)): Fused embedding.
+        """
         # args: each (E, B, F_i) -> concat along features -> (E, B, sum(F_i))
         # weight: (E, O, F), output: (E, B, O)
         x = torch.cat([torch.nn.functional.gelu(a) for a in args], dim=-1)
@@ -119,17 +178,23 @@ class EnsembleRNNModule(nn.Module):
     Input:  (within_ts, ensemble, batch, n_items, features)
     Output: (within_ts, ensemble, batch, n_items, 1)
     """
-    def __init__(
-        self, 
-        ensemble_size, 
-        input_size, 
-        embedding_size, 
-        dropout=0., 
-        compiled_forward=True, 
-        dt: float = 1., 
-        include_state: bool = True, 
-        include_bias: bool = True,
-        **kwargs):
+    def __init__(self, ensemble_size: int, input_size: int, embedding_size: int, dropout: float = 0.,
+                 compiled_forward: bool = True, dt: float = 1., include_state: bool = True, include_bias: bool = True,
+                 **kwargs):
+        """Create the weights of one module: group-level features of the inputs and the state, individual-level gates on
+        them, and the readout to the state update.
+
+        Args:
+            ensemble_size (int): Number of ensemble members E.
+            input_size (int): Number of input signals, without the state.
+            embedding_size (int): Size of the participant embedding; 0 for a module without individual differences.
+            dropout (float): Dropout rate on the features.
+            compiled_forward (bool): Compile the forward pass with torch.compile.
+            dt (float): Time step by which every update is scaled.
+            include_state (bool): The state is an input of its own update.
+            include_bias (bool): The features have a constant.
+            **kwargs (Any): Ignored.
+        """
         super().__init__()
 
         proj_size = 8 + input_size + embedding_size
@@ -158,7 +223,6 @@ class EnsembleRNNModule(nn.Module):
         
         # GRU cell parameters: 3 gates (reset, update, new) x hidden_size
         self.weight_n = nn.Parameter(torch.empty(ensemble_size, 1, proj_size))
-        # self.bias_n = nn.Parameter(torch.zeros(ensemble_size, 1))
         nn.init.xavier_uniform_(self.weight_n.view(ensemble_size, 1, proj_size))
 
         # Output rescaling layer: learns to rescale bounded [-1,1] values
@@ -169,7 +233,17 @@ class EnsembleRNNModule(nn.Module):
         if compiled_forward:
             self._compiled_forward = torch.compile(self._uncompiled_forward, dynamic=True)
 
-    def _uncompiled_forward(self, inputs, state):
+    def _uncompiled_forward(self, inputs: torch.Tensor, state: torch.Tensor | None) -> torch.Tensor:
+        """Update the state over all within-trial steps.
+
+        Args:
+            inputs (torch.Tensor, float, (W, E, B, I, input_size + embedding_size)): Input signals, followed by the
+                embedding.
+            state (torch.Tensor | None, float, (W, E, B, I)): Current state; its last step is used. None: 0.
+
+        Returns:
+            output (torch.Tensor, float, (W, E, B, I, 1)): State after every within-trial step.
+        """
         # inputs: (W, E, B, I, F)
         # state:  (W, E, B, I) — last row is current hidden state
         W, E, B, I, F = inputs.shape
@@ -206,96 +280,101 @@ class EnsembleRNNModule(nn.Module):
             
             # New candidate
             n = torch.einsum('ego,ebo->ebg', self.weight_n, y_t) * module_gate       # (E, B*I, 1)
-            # if self.include_bias:
-            #     n = n + self.bias_n.unsqueeze(1)
 
             # New hidden state: bounded + learnable rescaling
             h = h + self.dt * n
             if self.training:
                 h = h + OUTPUT_NOISE * torch.randn_like(h)
-            # h_bounded = torch.nn.functional.tanh(h + n)     # (E, B*I, 1) in [-1, 1]
-            # h = h_bounded * self.weight_out_scale           # (E, B*I, 1) rescaled by (E, 1, 1)
             
             outputs.append(h)
             
         output = torch.stack(outputs)              # (W, E, B*I, H)
         return output.reshape(W, E, B, I, 1)
 
-    def compute_gates(self, embedding):
-        """Individual-level gates over the group-level features: sigmoid(U @ embedding) in (0, 1).
+    def compute_gates(self, embedding: torch.Tensor) -> torch.Tensor:
+        """Individual-level gates on the group-level features.
 
         Args:
-            embedding: (E, N, embedding_size)
+            embedding (torch.Tensor, float, (E, N, embedding_size)): Embedding of each of N samples.
 
         Returns:
-            (E, N, n_features); gates near 0 switch a feature off for that individual
+            gates (torch.Tensor, float, (E, N, n_features)): Values in [0, 1]; 0 switches a feature off for that
+                individual.
         """
         return self.hard_gate(torch.einsum('eoi,ebi->ebo', self.weight_context, embedding))
 
-    def compute_module_gate(self, embedding):
-        """Individual-level gate of the whole module: one value in [0, 1] per individual; 0 = module off.
+    def compute_module_gate(self, embedding: torch.Tensor) -> torch.Tensor:
+        """Individual-level gate of the whole module.
 
         Args:
-            embedding: (E, N, embedding_size)
+            embedding (torch.Tensor, float, (E, N, embedding_size)): Embedding of each of N samples.
 
         Returns:
-            (E, N, 1)
+            gate (torch.Tensor, float, (E, N, 1)): Value in [0, 1]; 0 switches the module off for that individual.
         """
         return self.hard_gate(torch.einsum('eoi,ebi->ebo', self.weight_module_gate, embedding))
 
     @staticmethod
-    def hard_gate(x):
-        """Hard sigmoid with straight-through sigmoid gradient: exact 0 / 1 in the forward pass,
-        gradient sigmoid'(x) everywhere (closed gates can reopen)."""
+    def hard_gate(x: torch.Tensor) -> torch.Tensor:
+        """Hard sigmoid with the gradient of the sigmoid: exact 0 and 1 in the forward pass, gradient sigmoid'(x)
+        everywhere, so that closed gates can reopen.
+
+        Args:
+            x (torch.Tensor, float, any): Values before the gate.
+
+        Returns:
+            gate (torch.Tensor, as x): Values in [0, 1].
+        """
         soft = torch.sigmoid(x)
         hard = torch.nn.functional.hardsigmoid(x)
         return hard + (soft - soft.detach())
 
 
-    def forward(self, inputs, state):
+    def forward(self, inputs: torch.Tensor, state: torch.Tensor | None) -> torch.Tensor:
+        """Run the compiled or uncompiled forward pass (see ``_uncompiled_forward``).
+
+        Args:
+            inputs (torch.Tensor, float, (W, E, B, I, input_size + embedding_size)): Input signals, followed by the
+                embedding.
+            state (torch.Tensor | None, float, (W, E, B, I)): Current state.
+
+        Returns:
+            output (torch.Tensor, float, (W, E, B, I, 1)): State after every within-trial step.
+        """
         if self._compile:
             return self._compiled_forward(inputs, state)
         else:
             return self._uncompiled_forward(inputs, state)
            
             
-class ParameterModule(nn.Module):
-    def __init__(self, n_ensemble, n_participants, n_experiments):
-        super().__init__()
-        self.parameter = nn.Parameter(torch.ones((n_ensemble, n_participants, n_experiments)))
-
-    def forward(self, *args, **kwargs):
-        return self.parameter
-
-        
 class BaseModel(nn.Module):
     
-    def __init__(
-        self,
-        spice_config: SpiceConfig,
-        
-        n_actions,
-        n_participants: int = 1,
-        n_experiments: int = 1,
-        n_items: int = None,
-        n_reward_features: int = None,
-        
-        ensemble_size: int = 1,
-        embedding_size: int = 32,
-        
-        dropout: float = 0.,
-        
-        use_sindy: bool = False,
-        sindy_polynomial_degree: int = 1,
-        sindy_alpha: float = 1e-4,
-        fit_sindy: bool = True,
-        
-        device=torch.device('cpu'),
-        compiled_forward=True,
-        batch_first: bool = True,
+    def __init__(self, spice_config: SpiceConfig, n_actions: int, n_participants: int = 1, n_experiments: int = 1,
+                 n_items: int = None, n_reward_features: int = None, ensemble_size: int = 1, embedding_size: int = 32,
+                 dropout: float = 0., use_sindy: bool = False, sindy_polynomial_degree: int = 1,
+                 sindy_alpha: float = 1e-4, fit_sindy: bool = True, device: torch.device = torch.device('cpu'),
+                 compiled_forward: bool = True, batch_first: bool = True, **kwargs):
+        """Create the memory states and the modules of the config.
 
-        **kwargs,
-        ):
+        Args:
+            spice_config (SpiceConfig): Modules, memory states and inputs of the model.
+            n_actions (int): Number of observable actions A.
+            n_participants (int): Number of participants P; 1 pools all participants.
+            n_experiments (int): Number of experiments X; 1 pools all experiments.
+            n_items (int): Number of internal items I. None: n_actions.
+            n_reward_features (int): Number of reward columns. None: n_actions.
+            ensemble_size (int): Number of ensemble members E.
+            embedding_size (int): Size of the participant embedding.
+            dropout (float): Dropout rate of the modules and embeddings.
+            use_sindy (bool): Run forward passes through the equations instead of the RNN.
+            sindy_polynomial_degree (int): Highest polynomial degree of the candidate terms.
+            sindy_alpha (float): Strength of the ridge penalty in the closed-form solve.
+            fit_sindy (bool): Compute the SINDy losses while the RNN trains.
+            device (torch.device): Device of the model.
+            compiled_forward (bool): Compile the forward pass of the modules with torch.compile.
+            batch_first (bool): Data come as (E, B, T, W, F) instead of (T, W, E, B, F).
+            **kwargs (Any): Ignored.
+        """
         super().__init__()
 
         # Dimension Dictionary:
@@ -348,12 +427,11 @@ class BaseModel(nn.Module):
         self.sindy_coefficients_presence = {}  # Binary masks to permanently zero out coefficients
         self.sindy_coefficients_prior_mask = {}  # Theory-driven masks (e.g. binary^2=0); never reset by pruning
         self.sindy_candidate_terms = {}
-        self.sindy_degree_weights = {}  # Weights for coefficient penalty based on polynomial degree
+        self.sindy_degree_weights = {}  # Weights of the ridge penalty, by polynomial degree
         self.sindy_pruning_patience_counters = {}  # Patience counters for thresholding
         self.sindy_specs = {}  # sindy-specific specifications for each module (e.g. include_bias, interaction_only, ...)
         self.sindy_damping_raw = nn.ParameterDict()  # Per-module learnable damping: sigmoid(raw) -> gamma in (0,1)
         self.sindy_alpha = sindy_alpha
-        self.sindy_norm = 1
         
         # Learnable initial state values: for memory_state entries set to None,
         # create per-participant learnable parameters instead of fixed scalars.
@@ -379,10 +457,35 @@ class BaseModel(nn.Module):
         # setup default modules from config
         self.setup_modules_from_config()
         
-    def forward(self, inputs, state):
+    def forward(self, inputs: torch.Tensor, state: dict[str, torch.Tensor] | None):
+        """Forward pass over all trials; to be written by every model.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, W, F) or (E, B, T, W, F)): Input features, xs of a SpiceDataset.
+            state (dict[str, torch.Tensor] | None, (W, E, B, I) per state): Memory states to start from. None: initial
+                states.
+
+        Raises:
+            NotImplementedError: Always; subclasses replace this method and return the logits and the final state.
+        """
         raise NotImplementedError('This method is not implemented.')
     
     def init_forward_pass(self, inputs: torch.Tensor, prev_state: Dict[str, torch.Tensor]) -> SpiceSignals:
+        """Prepare a forward pass: split the inputs into named signals, reset the losses and set the memory states. NaN
+        in the inputs (padding) becomes 0.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, W, F) or (E, B, T, W, F)): Input features, xs of a SpiceDataset.
+            prev_state (Dict[str, torch.Tensor], (W, E, B, I) per state): Memory states to start from. None: initial
+                states.
+
+        Returns:
+            spice_signals (SpiceSignals, (T, W, E, B, n) per signal, ids (E, B), logits (T, 1, E, B, A)): Actions,
+                feedback, additional inputs, ids, masks of the valid steps and trials, and logits filled with 0.
+
+        Raises:
+            ValueError: If the number of additional inputs differs from the config.
+        """
         # Promote 4D -> 5D by adding ensemble dimension
         if inputs.dim() == 4:
             # (B, T, W, F) -> (E, B, T, W, F)
@@ -468,14 +571,20 @@ class BaseModel(nn.Module):
         return spice_signals
 
     def run_trial(self, trial_step: Callable, *args) -> torch.Tensor:
-        """Runs trial_step(*args): one trial of the model's forward loop, which reads and writes self.state (via
-        call_module) and returns the trial's logits.
+        """Run one trial of the model's forward loop, which reads and writes self.state (via ``call_module``).
 
-        With self.checkpoint_trials while the model trains with gradients, the trial runs under gradient
-        checkpointing: its intermediate results are not kept for the backward pass but recomputed in it from the
-        state the trial started with. The gradients are the same (dropout draws are reproduced), the memory of
-        the backward pass shrinks from all trials to one. The state carried into the trial is its last
-        within-trial step (the step call_module carries over), expanded over the within-trial steps.
+        With self.checkpoint_trials, while the model trains with gradients, the trial runs under gradient checkpointing:
+        its intermediate results are not kept for the backward pass but recomputed in it from the state the trial
+        started with. The gradients are the same (dropout draws are reproduced), the memory of the backward pass shrinks
+        from all trials to one. The state carried into the trial is its last within-trial step (the step ``call_module``
+        carries over), expanded over the within-trial steps.
+
+        Args:
+            trial_step (Callable): Function of one trial that returns its logits.
+            *args (Any): Arguments of `trial_step`.
+
+        Returns:
+            logits (torch.Tensor, float, as returned by `trial_step`): Logits of the trial.
         """
         if not (self.checkpoint_trials and self.training and torch.is_grad_enabled()):
             return trial_step(*args)
@@ -487,7 +596,21 @@ class BaseModel(nn.Module):
         penalized = set(self._modules_gate_penalized)
         item_mask = {key: (value[-1:].clone(), value.shape[0]) for key, value in self.discovered_item_mask.items()}
 
-        def step(carried, gate_loss, sindy_loss_reg, sindy_loss_fit):
+        def step(carried: dict[str, torch.Tensor], gate_loss: torch.Tensor, sindy_loss_reg: torch.Tensor,
+                 sindy_loss_fit: torch.Tensor) -> tuple:
+            """One trial as a function of its inputs only: everything it reads from or writes to the model is passed in
+            and returned. The attributes of the model are restored at the end, also after an error.
+
+            Args:
+                carried (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states before the trial.
+                gate_loss (torch.Tensor, float, scalar): Gate penalty so far.
+                sindy_loss_reg (torch.Tensor, float, scalar): SINDy loss of the RNN so far.
+                sindy_loss_fit (torch.Tensor, float, scalar): SINDy loss of the coefficients so far.
+
+            Returns:
+                outputs (tuple): Logits, memory states, the three losses, the modules whose gates are already penalized
+                    and the item masks, after the trial.
+            """
             # the recomputation in the backward pass has to see the same model attributes as the first pass,
             # and must not change them: set them from the arguments, restore them afterwards
             attributes = (self.state, self.gate_loss, self.sindy_loss_reg, self.sindy_loss_fit,
@@ -510,26 +633,42 @@ class BaseModel(nn.Module):
         return logits
 
     def map_participant_ids(self, participant_ids: torch.Tensor) -> torch.Tensor:
-        """Map dataset participant ids onto the model's participant parameters.
+        """Map the participant ids of the dataset onto the participants of the model. A model with n_participants == 1
+        is a pooled model: every session belongs to participant 0.
 
-        A model with n_participants == 1 is a pooled model: every session is mapped to participant 0,
-        regardless of how many participants the dataset contains.
+        Args:
+            participant_ids (torch.Tensor, int, any): Ids of the dataset.
+
+        Returns:
+            participant_ids (torch.Tensor, as given): Ids of the model.
         """
         if self.n_participants == 1:
             return torch.zeros_like(participant_ids)
         return participant_ids
 
     def map_experiment_ids(self, experiment_ids: torch.Tensor) -> torch.Tensor:
-        """Map dataset experiment ids onto the model's experiment parameters.
+        """Map the experiment ids of the dataset onto the experiments of the model. A model with n_experiments == 1
+        pools all experiments: every session belongs to experiment 0.
 
-        A model with n_experiments == 1 pools all experiments: every session is mapped to experiment 0,
-        regardless of how many experiments the dataset contains.
+        Args:
+            experiment_ids (torch.Tensor, int, any): Ids of the dataset.
+
+        Returns:
+            experiment_ids (torch.Tensor, as given): Ids of the model.
         """
         if self.n_experiments == 1:
             return torch.zeros_like(experiment_ids)
         return experiment_ids
 
     def post_forward_pass(self, spice_signals: SpiceSignals) -> SpiceSignals:
+        """Bring the logits into the order of the data, in place.
+
+        Args:
+            spice_signals (SpiceSignals, logits: (T, 1, E, B, A)): Signals of the forward pass.
+
+        Returns:
+            spice_signals (SpiceSignals, logits: (E, B, T, 1, A) if batch_first): The same signals.
+        """
 
         if self.batch_first:
             # (T, 1, E, B, A) -> (E, B, T, 1, A)
@@ -537,11 +676,16 @@ class BaseModel(nn.Module):
 
         return spice_signals
     
-    def init_state(self, batch_size=1, within_ts=1):
-        """Initialize the hidden state with shape (within_ts, ensemble, batch, n_items).
+    def init_state(self, batch_size: int = 1, within_ts: int = 1) -> dict[str, torch.Tensor]:
+        """Set the memory states to their initial values. States that are learned (None in the config) start at 0 here;
+        ``init_forward_pass`` sets each participant's value.
 
-        States with None initial value in the config use 0. as placeholder;
-        they are overridden with learnable per-participant values in init_forward_pass.
+        Args:
+            batch_size (int): Number of sessions B.
+            within_ts (int): Number of within-trial steps W.
+
+        Returns:
+            state (dict[str, torch.Tensor], float, (W, E, B, I) per state): Memory states.
         """
 
         state = {
@@ -556,21 +700,23 @@ class BaseModel(nn.Module):
         self.set_state(state)
         return self.get_state()
         
-    def set_state(self, state_dict):
-        """this method sets the latent variables
-        
+    def set_state(self, state_dict: dict[str, torch.Tensor]):
+        """Replace the memory states.
+
         Args:
-            state (Dict[str, torch.Tensor]): hidden state
+            state_dict (dict[str, torch.Tensor], float, (W, E, B, I) per state): New memory states.
         """
         
-        # self.state = dict(hidden_habit=habit_state, hidden_value=value_state, habit=habit, value=value)
         self.state = state_dict
       
-    def get_state(self, detach=False):
-        """this method returns the memory state
-        
+    def get_state(self, detach: bool = False) -> dict[str, torch.Tensor]:
+        """Return the memory states.
+
+        Args:
+            detach (bool): Cut the states off from the gradient.
+
         Returns:
-            Dict[str, torch.Tensor]: Dict of latent variables corresponding to the memory state
+            state (dict[str, torch.Tensor], float, (W, E, B, I) per state): Memory states.
         """
         
         state = self.state
@@ -579,7 +725,15 @@ class BaseModel(nn.Module):
 
         return state
     
-    def to(self, device: torch.device):
+    def to(self, device: torch.device) -> Self:
+        """Move the model with its masks, counters and losses, which are no parameters.
+
+        Args:
+            device (torch.device): Target device.
+
+        Returns:
+            self (Self): The model.
+        """
         self.device = device
         super().to(device=device)
         self.sindy_loss_reg = self.sindy_loss_reg.to(device)
@@ -593,14 +747,21 @@ class BaseModel(nn.Module):
 
         return self
         
-    def setup_embedding(
-        self, 
-        num_embeddings: int, 
-        embedding_size: int = None, 
-        dropout: float = None, 
-        target_embedding_size_fusion: int = None, 
-        n_additional_inputs: int = 0,
-        ):
+    def setup_embedding(self, num_embeddings: int, embedding_size: int = None, dropout: float = None,
+                        target_embedding_size_fusion: int = None, n_additional_inputs: int = 0) -> EnsembleEmbedding:
+        """Create an embedding, e.g. of the participants. From the second embedding on, ``call_module`` fuses them with
+        a learned layer.
+
+        Args:
+            num_embeddings (int): Number of entries.
+            embedding_size (int): Size of an embedding. None: the model's embedding_size.
+            dropout (float): Dropout rate. None: the model's dropout.
+            target_embedding_size_fusion (int): Size of the fused embedding. None: embedding_size.
+            n_additional_inputs (int): Number of features mixed into the embedding.
+
+        Returns:
+            embedding (EnsembleEmbedding): The embedding layer.
+        """
         if embedding_size is None:
             embedding_size = self.embedding_size
         if dropout is None:
@@ -609,6 +770,12 @@ class BaseModel(nn.Module):
         return EnsembleEmbedding(self.ensemble_size, num_embeddings, embedding_size, dropout=dropout, n_additional_inputs=n_additional_inputs)
     
     def setup_embedding_fusion(self, embedding_size: int, target_embedding_size: int):
+        """Count the embedding and, if it is not the first one, create the layer that fuses all of them.
+
+        Args:
+            embedding_size (int): Size of the new embedding.
+            target_embedding_size (int): Size of the fused embedding.
+        """
         self.total_embedding_size += embedding_size
         # For a single embedding the default concat lambda suffices; for multiple
         # embeddings a learned linear layer fuses them in call_module().
@@ -616,13 +783,17 @@ class BaseModel(nn.Module):
             self.embedding_fusion = EnsembleEmbeddingFusion(self.ensemble_size, self.total_embedding_size, target_embedding_size)
 
     def set_regularization(self, gate_norm: str = 'l1', dictionary_bias: bool = False, module_gate: bool = True):
-        """Stage 1 regularization of the individual-level gates and the shared dictionary, set after the modules exist.
+        """Choose the Stage 1 regularization of the individual-level gates and the shared dictionary; call it after the
+        modules exist.
 
         Args:
-            gate_norm: penalty norm on the module and feature gates, 'l1' or 'log' (concentrated gates)
-            dictionary_bias: the dictionary penalty covers the feature biases as well (concentrated offsets)
-            module_gate: the individual-level module gate; False fixes it to 1 (closing all feature gates still
-                switches a module off) and drops it from the gate penalty
+            gate_norm (str): Penalty norm on the module and feature gates: 'l1' or 'log' (concentrated gates).
+            dictionary_bias (bool): The dictionary penalty covers the feature biases as well (concentrated offsets).
+            module_gate (bool): Use the individual-level module gate. False fixes it to 1 (closing all feature gates
+                still switches a module off) and drops it from the gate penalty.
+
+        Raises:
+            AssertionError: If `gate_norm` is unknown.
         """
         assert gate_norm in PENALTY_NORMS, f'gate_norm must be one of {PENALTY_NORMS}, not {gate_norm!r}'
         self.gate_norm = gate_norm
@@ -630,23 +801,40 @@ class BaseModel(nn.Module):
         for rnn_module in self.submodules_rnn.values():
             rnn_module.use_module_gate = module_gate
 
-    def dictionary_parameters(self, rnn_module) -> List[torch.Tensor]:
-        """The shared dictionary of one module: its feature weights, and its feature biases with dictionary_bias
-        (a module without bias, include_bias=False, has none)."""
+    def dictionary_parameters(self, rnn_module: EnsembleRNNModule) -> List[torch.Tensor]:
+        """The shared dictionary of one module: its feature weights, and with dictionary_bias its feature biases (if the
+        module has a constant).
+
+        Args:
+            rnn_module (EnsembleRNNModule): Module.
+
+        Returns:
+            parameters (List[torch.Tensor], (E, n_features, input_size + 1) and (E, n_features)): One or two parameters.
+        """
         parameters = [rnn_module.weight_feature]
         if getattr(self, 'dictionary_bias', False) and rnn_module.include_bias:
             parameters.append(rnn_module.bias_feature)
         return parameters
 
     def compute_dictionary_penalty(self) -> torch.Tensor:
-        """Log penalty on the shared dictionary (feature weights: inputs and state -> features; with dictionary_bias
-        also the feature biases), mean over its parameters, averaged over modules; concentrates every feature on few
-        inputs (and, with the biases, offsets on few features)."""
-        penalties = [log_penalty(torch.cat([p.flatten() for p in self.dictionary_parameters(rnn_module)])).mean()
-                     for rnn_module in self.submodules_rnn.values()]
+        """Log penalty on the shared dictionary, averaged over its parameters and over the modules. It concentrates
+        every feature on few inputs and, with the biases, offsets on few features.
+
+        Returns:
+            penalty (torch.Tensor, float, scalar): Penalty, not weighted.
+        """
+        penalties = []
+        for rnn_module in self.submodules_rnn.values():
+            parameters = torch.nn.utils.parameters_to_vector(self.dictionary_parameters(rnn_module))
+            penalties.append(log_penalty(parameters).mean())
         return torch.stack(penalties).mean()
 
     def setup_modules_from_config(self, dropout: float = None):
+        """Create all discovered modules and constants of the config.
+
+        Args:
+            dropout (float): Dropout rate of the modules. None: the model's dropout.
+        """
         if dropout is None:
             dropout = self.dropout
             
@@ -658,36 +846,28 @@ class BaseModel(nn.Module):
             for key in self.spice_config.constants
         })
     
-    def setup_module(
-        self,
-        key_module: str,
-        input_size: int = None,
-        embedding_size: int = None,
-        dropout: float = None,
-        polynomial_degree: int = None,
-        include_bias = True,
-        include_state = True,
-        interaction_only = False,
-        dt: float = 1.,
-        ):
-        """This method creates the standard RNN-module used in computational discovery of cognitive dynamics
+    def setup_module(self, key_module: str, input_size: int = None, embedding_size: int = None, dropout: float = None,
+                     polynomial_degree: int = None, include_bias: bool = True, include_state: bool = True,
+                     interaction_only: bool = False, dt: float = 1.):
+        """Create a discovered module: its RNN and its library of candidate terms. An existing module of this name is
+        replaced.
+
+        A module steps along the within-trial axis W whenever its inputs have W > 1 rows. A module that updates once per
+        trial in a model with W > 1 (e.g. a value updated at a stimulus onset followed by within-trial dynamics) takes
+        one row of inputs and an action_mask marking the steps on which it updates (``call_module``); on the other steps
+        its state holds, and Stage 2 leaves those steps out of its fit.
 
         Args:
-            input_size (_type_): The number of inputs (excluding the memory state); Default to None -> takes input_size from SpiceConfig
-            dropout (_type_): Dropout rate before output layer
-            dt: Physical time step this module's state update represents (default 1. = a unit
-                step, matching prior behavior). Both the RNN's residual update and the SINDy
-                fit/execution scale their increment by `dt`, so discovered coefficients read as
-                per-unit-time rates rather than per-step deltas that shrink as `dt` shrinks.
-
-        A module steps along the within-trial axis W whenever its inputs have W > 1 rows. A module
-        that updates once per trial in a model with W > 1 (e.g. a value updated at a stimulus onset
-        followed by within-trial dynamics) takes one row of inputs and an action_mask marking the
-        steps on which it updates (call_module); on the other steps its state holds, and Stage 2
-        leaves those steps out of its fit.
-
-        Returns:
-            torch.nn.Module: A torch module which can be called by one line and returns state update
+            key_module (str): Name of the module.
+            input_size (int): Number of input signals, without the state. None: as in the config.
+            embedding_size (int): Size of the embedding. None: the model's embedding_size.
+            dropout (float): Dropout rate. None: the model's dropout.
+            polynomial_degree (int): Highest polynomial degree of the candidate terms. None: the model's degree.
+            include_bias (bool): The RNN and the equation have a constant.
+            include_state (bool): The state is an input of its own update. False: a stateless module.
+            interaction_only (bool): Leave powers of single features out of the candidate terms.
+            dt (float): Physical time step of one update. The RNN's and the equation's update are both scaled by it, so
+                that coefficients read as rates per unit of time instead of shrinking with the step.
         """
 
         # GRU network
@@ -740,45 +920,51 @@ class BaseModel(nn.Module):
             input_names += self.sindy_candidate_terms[key_module][start_index:end_index]
         self.sindy_specs[key_module]['input_names'] = tuple(input_names)
         
-    def call_module(
-        self,
-        key_module: str,
-        key_state: Optional[str] = None,
-        action_mask: torch.Tensor = None,
-        inputs: Union[torch.Tensor, Tuple[torch.Tensor]] = None,
-        participant_embedding: torch.Tensor = None,
-        participant_index: torch.Tensor = None,
-        experiment_embedding: torch.Tensor = None,
-        experiment_index: torch.Tensor = None,
-        ):
-        """Call a module to compute the next state value (or a per-participant constant).
+    def call_module(self, key_module: str, key_state: Optional[str] = None, action_mask: torch.Tensor = None,
+                    inputs: Union[torch.Tensor, Tuple[torch.Tensor]] = None, participant_embedding: torch.Tensor = None,
+                    participant_index: torch.Tensor = None, experiment_embedding: torch.Tensor = None,
+                    experiment_index: torch.Tensor = None) -> torch.Tensor:
+        """Compute and store the next value of a memory state, or a constant per participant.
 
         Three kinds of modules (see SpiceConfig):
             - discovered (RNN / SINDy): `discovered_modules`; its own state enters implicitly.
             - fixed (hand-coded function): `fixed_modules`; called as function(*inputs) on every
               within-trial step, its own state has to be given explicitly as one of the inputs.
-            - constant: `constants`; activation(FFN(embedding)) of shape [1, E, B, 1], computed from
-              the embeddings only (no inputs, action_mask or key_state). Call it once before the
-              trial loop and pass it as input to other modules.
+            - constant: `constants`; activation(FFN(embedding)), computed from the embeddings only
+              (no inputs, action_mask or key_state). Call it once before the trial loop and pass it
+              as input to other modules.
 
-        Modules act on raw values and the memory holds raw values only: apply activations
-        (e.g. a sigmoid for a learning rate) where the value is used, not on the module output --
-        SINDy cannot recover an equation behind a nonlinear output activation reliably.
+        Modules act on raw values and the memory holds raw values only: apply activations (e.g. a sigmoid for a learning
+        rate) where the value is used, not on the module output -- SINDy cannot recover an equation behind a nonlinear
+        output activation reliably.
 
-        Inputs are of shape [W, E, B, I].
-        Lower-dim inputs are broadcast to match.
+        Where the action_mask is 0 the state holds its last value: the value of the last updated step of this call, else
+        the state before the call. A mask over W therefore also masks within-trial padding (e.g.
+        spice_signals.mask_valid_steps), and the carried-over state is the last valid step's. A state whose module ran
+        on a single within-trial step (W = 1) while the state spans W > 1 steps is broadcast over them. Outside RNN
+        training (SINDy branch, ridge solve, frozen RNN) a discovered module is computed only on the batch rows its mask
+        updates (``active_rows``).
 
-        action_mask ([E, B, I] or [W, E, B, I] with W = 1 or the inputs' W): items and within-trial steps
-        the module updates. Where it is 0 the state holds its last value: the value of the last updated
-        step of this call, else the state before the call. A [W, E, B, I] mask therefore also masks
-        within-trial padding (e.g. spice_signals.mask_valid_steps), and the carried-over state is the
-        last valid step's. A state whose module ran on a single within-trial step (W = 1) while the state
-        spans W > 1 steps is broadcast over them. Outside RNN training (SINDy branch, ridge solve, frozen RNN)
-        a discovered module is computed only on the batch rows its mask updates (active_rows): e.g. a module
-        updating once per trial is not evaluated on Stage 2's one-step samples of later within-trial steps.
+        Args:
+            key_module (str): Name of the module.
+            key_state (Optional[str]): Memory state the module reads and writes. None: a stateless module whose value is
+                only returned.
+            action_mask (torch.Tensor, 0/1, (E, B, I) or (W or 1, E, B, I)): Items and within-trial steps the module
+                updates. None: all.
+            inputs (Union[torch.Tensor, Tuple[torch.Tensor]], float, (W, E, B, I) each, or fewer dimensions): Input
+                signals in the order of the config; broadcast to the full shape.
+            participant_embedding (torch.Tensor, float, (E, B, D)): Embedding of the participants. None: an empty one.
+            participant_index (torch.Tensor, int, (E, B)): Participant of every session. None: 0.
+            experiment_embedding (torch.Tensor, float, (E, B, D)): Embedding of the experiments. None: an empty one.
+            experiment_index (torch.Tensor, int, (E, B)): Experiment of every session. None: 0.
 
         Returns:
-            torch.Tensor: [within_ts, ensemble, batch, n_items] — full within-trial trajectory
+            next_value (torch.Tensor, float, (W, E, B, I); (1, E, B, 1) for a constant): Value after every within-trial
+                step.
+
+        Raises:
+            ValueError: If the module is unknown, or neither a state nor inputs are given.
+            KeyError: If `key_state` is not a memory state.
         """
 
         E = self.ensemble_size
@@ -814,7 +1000,7 @@ class BaseModel(nn.Module):
 
         if inputs is None or (isinstance(inputs, tuple) and len(inputs) == 0):
             if value is None:
-                raise ValueError(f"When using BaseModel.call_module you have to give at least a the state variable or inputs. Currently both are None.")
+                raise ValueError("When using BaseModel.call_module you have to give at least a the state variable or inputs. Currently both are None.")
             inputs = torch.zeros((W, E, B, I, 0), dtype=torch.float32, device=self.device)
         elif isinstance(inputs, tuple):
             expanded = []
@@ -846,7 +1032,6 @@ class BaseModel(nn.Module):
         if experiment_index is None:
             experiment_index = torch.zeros(E, B, dtype=torch.int, device=self.device)
 
-        # embedding = torch.cat((experiment_embedding, participant_embedding), dim=-1)  # [E, B, emb]
         embedding = self.embedding_fusion(participant_embedding, experiment_embedding)
         embedding = embedding.view(1, E, B, 1, -1).expand(W, -1, -1, I, -1)  # [W, E, B, I, emb]
         
@@ -916,9 +1101,17 @@ class BaseModel(nn.Module):
         return next_value  # [W, E, B, I]
     
     def active_rows(self, key_module: str, action_mask: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-        """Batch rows a discovered module updates (its action_mask is set on any step, member or item), or None to
-        compute every row: without a mask, when all rows are active, and while the module's RNN trains (its
-        dropout draws depend on the number of rows, so skipping rows there would change Stage 1)."""
+        """Batch rows a discovered module has to compute: those its action_mask updates on any step, member or item.
+
+        Args:
+            key_module (str): Name of the module.
+            action_mask (Optional[torch.Tensor], 0/1, (W or 1, E, B, I)): Items and steps the module updates.
+
+        Returns:
+            rows (Optional[torch.Tensor], int, (n_active,)): Indices of the rows. None: compute every row -- without a
+                mask, when all rows are active, and while the module's RNN trains (its dropout draws depend on the
+                number of rows).
+        """
         if action_mask is None:
             return None
         if not (self.use_sindy or self.ridge_mode or not self.submodules_rnn[key_module].training):
@@ -932,15 +1125,22 @@ class BaseModel(nn.Module):
                            value: Optional[torch.Tensor], participant_index: torch.Tensor,
                            experiment_index: torch.Tensor, action_mask: Optional[torch.Tensor],
                            ridge_sample_mask: Optional[torch.Tensor]) -> torch.Tensor:
-        """Next value of a discovered module (RNN or SINDy branch, ridge accumulation in ridge mode).
+        """Next value of a discovered module, from its RNN or its equation; in ridge mode it also collects the data of
+        the ridge solve.
 
         Args:
-            inputs: [W, E, B, I, n_controls]; embedding: [W, E, B, I, emb]; value: [W, E, B, I] or None (stateless)
-            participant_index, experiment_index: [E, B]; action_mask: [W or 1, E, B, I] or None;
-            ridge_sample_mask: [E, B] or None
+            key_module (str): Name of the module.
+            inputs (torch.Tensor, float, (W, E, B, I, n_controls)): Input signals.
+            embedding (torch.Tensor, float, (W, E, B, I, D)): Embedding of the participants (and experiments).
+            value (Optional[torch.Tensor], float, (W, E, B, I)): Current state. None: a stateless module.
+            participant_index (torch.Tensor, int, (E, B)): Participant of every session.
+            experiment_index (torch.Tensor, int, (E, B)): Experiment of every session.
+            action_mask (Optional[torch.Tensor], bool, (W or 1, E, B, I)): Items and steps the module updates. None:
+                all.
+            ridge_sample_mask (Optional[torch.Tensor], bool, (E, B)): Valid samples of the ridge solve. None: all.
 
         Returns:
-            [W, E, B, I]
+            next_value (torch.Tensor, float, (W, E, B, I)): Value after every within-trial step.
         """
         W, E, B, I = inputs.shape[:4]
         if not self.use_sindy or self.ridge_mode:
@@ -1001,13 +1201,16 @@ class BaseModel(nn.Module):
 
     @staticmethod
     def hold_unmasked(next_value: torch.Tensor, mask: torch.Tensor, previous_value: torch.Tensor) -> torch.Tensor:
-        """Keep next_value where mask is True; elsewhere hold the last kept value along W (dim 0), or
-        previous_value before the first kept step.
+        """Keep the new value where the mask is True; elsewhere hold the last kept value along W, or the previous value
+        before the first kept step.
 
         Args:
-            next_value: [W, E, B, I]
-            mask: boolean, broadcastable to next_value
-            previous_value: [E, B, I], the state before this call
+            next_value (torch.Tensor, float, (W, E, B, I)): New values.
+            mask (torch.Tensor, bool, broadcastable to next_value): Steps and items to update.
+            previous_value (torch.Tensor, float, (E, B, I)): State before this call.
+
+        Returns:
+            value (torch.Tensor, float, (W, E, B, I)): Values after holding.
         """
         W = next_value.shape[0]
         mask = mask.expand_as(next_value)
@@ -1017,7 +1220,15 @@ class BaseModel(nn.Module):
         return candidates.gather(0, last_kept)
 
     def compute_constant(self, key_module: str, embedding: torch.Tensor) -> torch.Tensor:
-        """Per-participant constant activation(FFN(embedding)): (E, B, D) -> [1, E, B, 1]."""
+        """Constant of every participant: activation(FFN(embedding)).
+
+        Args:
+            key_module (str): Name of the constant.
+            embedding (torch.Tensor, float, (E, B, D)): Embedding of the participants (and experiments).
+
+        Returns:
+            constant (torch.Tensor, float, (1, E, B, 1)): Constant of every session.
+        """
         layer = self.constants[key_module]
         constant = torch.einsum('eoi,ebi->ebo', layer.weight, embedding) + layer.bias.unsqueeze(1)  # (E, B, 1)
         activation = self.spice_config.constants[key_module]
@@ -1026,9 +1237,12 @@ class BaseModel(nn.Module):
         return constant.unsqueeze(0)
 
     def setup_sindy_coefficients(self, key_module: str, polynomial_degree: int = None):
-        """
-        Initialize learnable SINDy coefficients for each module.
-        Shape: (ensemble_size, n_participants, n_experiments, n_library_terms)
+        """Create the candidate terms of a module, their coefficients (E, P, X, n_terms) and the masks and counters of
+        the pruning.
+
+        Args:
+            key_module (str): Name of the module; its sindy_specs have to be set.
+            polynomial_degree (int): Highest polynomial degree. None: the model's degree.
         """
 
         if polynomial_degree is None:
@@ -1083,7 +1297,7 @@ class BaseModel(nn.Module):
 
         # Initialize prior mask (theory-driven, never reset by pruning).
         # Always re-initialize here so the shape matches the current library;
-        # preprocess_coefficients() runs after all setup_module() calls and
+        # mask_redundant_terms() runs after all setup_module() calls and
         # will set the correct mask entries afterward.
         self.sindy_coefficients_prior_mask[key_module] = torch.ones(
             self.ensemble_size, self.n_participants, self.n_experiments, n_library_terms,
@@ -1106,20 +1320,20 @@ class BaseModel(nn.Module):
             dtype=torch.int32, device=self.device
         )
     
-    def forward_sindy(self, h_current: torch.Tensor, key_module: str, participant_ids: torch.Tensor, experiment_ids: torch.Tensor, controls: torch.Tensor, polynomial_degree: int):
-        """
-        Forward pass using SINDy model.
+    def forward_sindy(self, h_current: torch.Tensor, key_module: str, participant_ids: torch.Tensor,
+                      experiment_ids: torch.Tensor, controls: torch.Tensor, polynomial_degree: int) -> torch.Tensor:
+        """Next state from the equation of a module.
 
         Args:
-            h_current: Current hidden state [W, E, B, I]
-            key_module: Name of the module
-            participant_ids: Participant indices [E, B]
-            experiment_ids: Experiment indices [E, B]
-            controls: Control inputs [W, E, B, I, n_controls]
-            polynomial_degree: Polynomial degree
+            h_current (torch.Tensor, float, (W, E, B, I)): Current state.
+            key_module (str): Name of the module.
+            participant_ids (torch.Tensor, int, (E, B)): Participant of every session.
+            experiment_ids (torch.Tensor, int, (E, B)): Experiment of every session.
+            controls (torch.Tensor, float, (W, E, B, I, n_controls)): Input signals.
+            polynomial_degree (int): Highest polynomial degree.
 
         Returns:
-            h_next_sindy: Next hidden state [W, E, B, I]
+            h_next_sindy (torch.Tensor, float, (W, E, B, I)): Next state.
         """
         E = self.ensemble_size
         B = participant_ids.shape[-1]
@@ -1148,12 +1362,7 @@ class BaseModel(nn.Module):
 
         library = library_folded.reshape(W, E, B, I, -1)  # (W, E, B, I, terms)
 
-        # Learnable damping: gamma in (0, 1) per module/ensemble/participant/experiment
-        # gamma = torch.sigmoid(self.sindy_damping_raw[key_module][E_idx, participant_ids, experiment_ids])  # (E, B)
-        # gamma = gamma.unsqueeze(0).unsqueeze(-1)  # (1, E, B, 1) for broadcasting with (W, E, B, I)
-
         # Compute predictions: library (W, E, B, I, C) @ coeffs (E, B, C) -> (W, E, B, I)
-        # h_next_sindy = gamma * h_current + torch.einsum('webic,ebc->webi', library, sindy_coeffs)
         dt = self.sindy_specs[key_module].get('dt', 1.)
         h_next_sindy = h_current + dt * torch.einsum('webic,ebc->webi', library, sindy_coeffs)
 
@@ -1170,29 +1379,24 @@ class BaseModel(nn.Module):
         experiment_ids: torch.Tensor,
         polynomial_degree: int = 2,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Compute differentiable SINDy reconstruction loss for one module.
-        Direct comparison per ensemble member (no cross-ensemble averaging).
-
-        Returns two loss terms:
-        - sindy_loss_reg: gradients flow only to the RNN (h_next_sindy detached): pulls the RNN
-          towards the current equations. Scaled by sindy_weight in the training loop.
-        - sindy_loss_fit: gradients flow only to the SINDy coefficients (h_next_rnn detached): fits
-          the equations to the RNN's dynamics. Unweighted and not warmed up, so the
-          coefficients' balance of fit vs. L1 (sindy_alpha) does not depend on sindy_weight.
+        """Difference between the RNN's update and the equation's update of one module, compared within every ensemble
+        member. The two losses have the same value but different gradients.
 
         Args:
-            module_name: Name of the RNN module
-            h_current: Current hidden state [W, E, B, I]
-            h_next_rnn: RNN's predicted next state [W, E, B, I]
-            controls: Control inputs [W, E, B, I, n_controls]
-            action_mask: Boolean mask [W or 1, E, B, I] or None
-            participant_ids: Participant indices [E, B]
-            experiment_ids: Experiment indices [E, B]
-            polynomial_degree: Polynomial degree
+            module_name (str): Name of the module.
+            h_current (torch.Tensor, float, (W, E, B, I)): Current state.
+            h_next_rnn (torch.Tensor, float, (W, E, B, I)): Next state of the RNN.
+            controls (torch.Tensor, float, (W, E, B, I, n_controls)): Input signals.
+            action_mask (torch.Tensor, bool, (W or 1, E, B, I)): Items and steps the module updates. None: all.
+            participant_ids (torch.Tensor, int, (E, B)): Participant of every session.
+            experiment_ids (torch.Tensor, int, (E, B)): Experiment of every session.
+            polynomial_degree (int): Highest polynomial degree.
 
         Returns:
-            Tuple of (sindy_loss_reg, sindy_loss_fit) scalar tensors
+            sindy_loss_reg (torch.Tensor, float, scalar): Gradients reach only the RNN: pulls it towards the current
+                equations. Scaled by sindy_weight in the training loop.
+            sindy_loss_fit (torch.Tensor, float, scalar): Gradients reach only the coefficients: fits the equations to
+                the RNN. Not weighted, so that the balance of fit and L1 (sindy_alpha) does not depend on sindy_weight.
         """
 
         if module_name not in self.sindy_coefficients:
@@ -1238,38 +1442,31 @@ class BaseModel(nn.Module):
         return sindy_loss_reg, sindy_loss_fit
     
     def reset_ridge_accumulators(self) -> None:
-        """Clear accumulated ridge normal equations for all modules.
-
-        Call once before the first chunk of a new (possibly multi-chunk) ridge solve --
-        see sindy_ridge_accumulate/sindy_ridge_finalize.
-        """
+        """Forget the collected data of all modules. Call it once before the first chunk of a ridge solve
+        (``sindy_ridge_accumulate``, ``sindy_ridge_finalize``)."""
         self._ridge_accumulators = {}
 
     def sindy_ridge_accumulate(self, key_module: str, participant_ids: torch.Tensor, experiment_ids: torch.Tensor,
                           h_next: torch.Tensor, h_current: torch.Tensor, controls: torch.Tensor,
                           sample_mask: torch.Tensor = None, action_mask: torch.Tensor = None) -> None:
-        """Accumulate one chunk's normal-equation contribution toward key_module's ridge solve.
+        """Add one chunk of data to the normal equations of a module's ridge solve.
 
-        Builds the polynomial library from (h_current, controls) for this chunk and scatter-adds
-        its A^T A / A^T b contributions into self._ridge_accumulators[key_module], per
-        (participant, experiment) group. Calling this repeatedly over chunks of a dataset (each
-        with reset_ridge_accumulators() called once beforehand) and then sindy_ridge_finalize()
-        is mathematically equivalent to solving on the whole dataset at once, but never needs to
-        materialize the full dataset's forward pass in memory simultaneously -- necessary for
-        architectures with large per-sample state (e.g. SpiceDDM's evidence_pdf grid).
+        The library of candidate terms A is computed for this chunk and its A^T A and A^T b are added up per participant
+        and experiment. Accumulating chunks and then calling ``sindy_ridge_finalize`` is equivalent to solving on the
+        whole dataset, without holding its forward pass in memory (needed for models with a large state per sample, e.g.
+        the evidence grid of the DDM).
 
         Args:
-            key_module: Module name (key in sindy_coefficients).
-            participant_ids: (E, B) participant indices.
-            experiment_ids: (E, B) experiment indices.
-            h_next: (W, E, B, I) RNN target states.
-            h_current: (W, E, B, I) current states (or None → zeros).
-            controls: (W, E, B, I, n_controls) control signals.
-            sample_mask: (E, B) boolean validity per (member, sample), or None (all valid).
-                Invalid samples (e.g. NaN padding of one member's bootstrapped session)
-                contribute nothing to any accumulator.
-            action_mask: boolean (W or 1, E, B, I) items and steps the module updated (call_module's
-                action_mask), or None (all). Steps where it held the state contribute nothing.
+            key_module (str): Name of the module.
+            participant_ids (torch.Tensor, int, (E, B)): Participant of every sample.
+            experiment_ids (torch.Tensor, int, (E, B)): Experiment of every sample.
+            h_next (torch.Tensor, float, (W, E, B, I)): Next state of the RNN (target).
+            h_current (torch.Tensor, float, (W, E, B, I)): Current state. None: 0.
+            controls (torch.Tensor, float, (W, E, B, I, n_controls)): Input signals.
+            sample_mask (torch.Tensor, bool, (E, B)): Valid samples; the others (e.g. NaN padding of one member's
+                bootstrapped session) contribute nothing. None: all.
+            action_mask (torch.Tensor, bool, (W or 1, E, B, I)): Items and steps the module updated; steps where it held
+                the state contribute nothing. None: all.
         """
         W, E, B, I = h_next.shape
         P = self.n_participants
@@ -1358,19 +1555,16 @@ class BaseModel(nn.Module):
         accum['n_rows'].scatter_add_(1, group_ids, n_rows_samples)
 
     def sindy_ridge_finalize(self, key_module: str, ridge_alpha: float = None) -> bool:
-        """Solve the ridge-regularized normal equations accumulated via sindy_ridge_accumulate.
-
-        Adds the ridge penalty to the accumulated A^T A, solves per (participant, experiment)
-        group, and writes the result into self.sindy_coefficients[key_module]. Call once per
-        module after all chunks of a solve have been accumulated.
+        """Solve the collected normal equations of a module per participant and experiment and write the result into its
+        coefficients. Call it once per module after all chunks.
 
         Args:
-            key_module: Module name (key in sindy_coefficients).
-            ridge_alpha: Ridge penalty strength. Defaults to self.sindy_alpha.
+            key_module (str): Name of the module.
+            ridge_alpha (float): Strength of the ridge penalty. None: self.sindy_alpha.
 
         Returns:
-            True if the solve succeeded, False if it failed (e.g. singular matrix). True if no
-            data was accumulated for this module (nothing to solve).
+            success (bool): False if the solve failed (e.g. a singular matrix, whose LinAlgError is caught here). True
+                if it worked or no data were collected.
         """
         accum = self._ridge_accumulators.get(key_module)
         if accum is None:
@@ -1409,16 +1603,13 @@ class BaseModel(nn.Module):
 
 
     def sindy_coefficient_pruning(self, patience: int = 1, n_terms_pruning: int = None):
-        """
-        Apply hard thresholding to SINDy coefficients with patience counter.
-        A coefficient is only thresholded out if it has been below threshold for 'patience' consecutive calls.
+        """Remove the terms that have been below the threshold for `patience` calls of ``sindy_coefficient_patience`` in
+        a row, separately for every member, participant and experiment.
 
         Args:
-            threshold (float): Base threshold value
-            n_terms_pruning (int, optional): Number of smallest terms below threshold to be pruned across all modules
-                                        for each participant and ensemble member. If None, all terms below threshold are cut.
-            base_threshold (float): Additive base threshold (default: 0.0)
-            patience (int): Number of consecutive epochs a coefficient must be below threshold before being cut (default: 1)
+            patience (int): Calls in a row a coefficient must have been below the threshold.
+            n_terms_pruning (int): Remove at most this many terms (the smallest ones) across all modules. None: all that
+                qualify.
         """
         
         module_list = list(self.submodules_rnn.keys())
@@ -1462,6 +1653,11 @@ class BaseModel(nn.Module):
                 start_idx += n_terms
                 
     def sindy_coefficient_patience(self, threshold: float):
+        """Count for every active coefficient how many calls in a row it has been below the threshold.
+
+        Args:
+            threshold (float): Smallest |coefficient| that resets the counter to 0.
+        """
         
         module_list = list(self.submodules_rnn.keys())
         
@@ -1487,8 +1683,16 @@ class BaseModel(nn.Module):
             start_idx += n_terms
             
     def count_sindy_coefficients(self, aggregate: bool = True) -> torch.Tensor:
-        """Returns count of active coefficients per (participant, experiment) of the ensemble-aggregated
-        model, or per (ensemble, participant, experiment) when ``aggregate=False``."""
+        """Number of active coefficients. A state coefficient of about -1 cancels the identity of the update (the state
+        drops out of the model) and is not counted.
+
+        Args:
+            aggregate (bool): Count in the ensemble-averaged equations instead of each member's.
+
+        Returns:
+            counts (torch.Tensor, float, (P, X) with `aggregate`, else (E, P, X)): Active coefficients per participant
+                and experiment.
+        """
         sindy_coefs = self.get_sindy_coefficients(aggregate=aggregate)
         coefficients = torch.zeros(sindy_coefs[next(iter(self.submodules_rnn))].shape[:-1], device=self.device)
         for module in self.submodules_rnn:
@@ -1501,78 +1705,44 @@ class BaseModel(nn.Module):
         return coefficients
 
     def count_parameters(self, aggregate: bool = True) -> torch.Tensor:
-        """Free parameters of the SPICE-EQ model per (participant, experiment): the active SINDy coefficients
-        (count_sindy_coefficients) plus one value per constant (SpiceConfig.constants). Shape as
-        count_sindy_coefficients."""
+        """Free parameters of the equations: the active coefficients (``count_sindy_coefficients``) plus one value per
+        constant.
+
+        Args:
+            aggregate (bool): Count in the ensemble-averaged equations instead of each member's.
+
+        Returns:
+            counts (torch.Tensor, float, (P, X) with `aggregate`, else (E, P, X)): Parameters per participant and
+                experiment.
+        """
         return self.count_sindy_coefficients(aggregate=aggregate) + len(self.constants)
 
-    def compute_weighted_coefficient_penalty(self, sindy_alpha: float) -> torch.Tensor:
-        """
-        Compute weighted coefficient penalty on SINDy coefficients based on polynomial degree.
-        Each term is penalized according to its degree: d=0 -> 1*coeff^2, d=1 -> 2*coeff^2, d=2 -> 3*coeff^2, etc.
+    def compute_coefficient_penalty(self, sindy_alpha: float) -> torch.Tensor:
+        """L1 norm of the coefficients times `sindy_alpha`: summed over the terms of a module, averaged over members,
+        participants and experiments, summed over modules.
 
         Args:
-            sindy_alpha: Base coefficient regularization weight
-            norm: Norm type (1 for L1, 2 for L2)
+            sindy_alpha (float): Strength of the penalty.
 
         Returns:
-            Weighted coefficient penalty (scalar tensor)
+            penalty (torch.Tensor, float, scalar): Penalty.
         """
-
-        assert self.sindy_norm == 1 or self.sindy_norm == 2, "Only L1-norm or L2-norm are allowed."
-
         penalty = torch.tensor(0.0, device=self.device)
-        
         if sindy_alpha == 0:
             return penalty
-
-        for module_name in self.submodules_rnn:
-            if module_name not in self.sindy_coefficients:
-                continue
-                
-            # Get coefficients: [n_participants, n_ensemble, n_library_terms]
-            coeffs = self.sindy_coefficients[module_name]
-
-            # Get degree weights: [n_library_terms]
-            degree_weights = self.sindy_degree_weights[module_name].clone()
-            # -------------------------------------------------------
-            # TODO: REMOVE IF NOT HELPING TO RECOVER ASYM LEARNING!!!
-            # -------------------------------------------------------
-            degree_weights = torch.ones_like(degree_weights)
-
-            # Compute weighted coefficient penalty for each term
-            # For each coefficient, penalty = (degree + 1) * |coeff|^norm
-            # degree_weights already contains (degree + 1) for each term
-            if self.sindy_norm == 2:
-                # Sum across coefficient dimension, mean over participants and ensemble
-                weighted_penalty = ((coeffs ** 2) * degree_weights).sum(dim=-1).mean()
-            else:
-                # Sum across coefficient dimension, mean over participants and ensemble
-                weighted_penalty = (coeffs.abs() * degree_weights).sum(dim=-1).mean()
-
-            penalty += weighted_penalty
-
-        # Penalize any learnable constants (e.g. switch biases) with unweighted L1/L2
-        if hasattr(self, 'constants') and isinstance(self.constants, torch.nn.ParameterDict):
-            for param in self.constants.values():
-                if self.sindy_norm == 2:
-                    penalty += (param ** 2).mean()
-                else:
-                    penalty += param.abs().mean()
-
+        for coefficients in self.sindy_coefficients.values():
+            penalty += coefficients.abs().sum(dim=-1).mean()
         return penalty * sindy_alpha
-                    
+
     def get_spice_model_string(self, participant_id: int = 0, experiment_id: int = 0) -> str:
-        """
-        Get the learned SPICE features and equations as a string.
+        """Equations of one participant (averaged over the ensemble) as text.
 
         Args:
-            ensemble_idx: Ensemble member index (default: 0)
-            participant_id: Participant index
-            experiment_id: Experiment index
+            participant_id (int): Index of the participant.
+            experiment_id (int): Index of the experiment.
 
         Returns:
-            String representation of the SPICE model equations
+            text (str): One line per module.
         """
         lines = []
         max_len_module = max([len(module) for module in self.get_modules()])
@@ -1596,18 +1766,91 @@ class BaseModel(nn.Module):
         return "\n".join(lines)
 
     def print(self, participant_id: int = 0, experiment_id: int = 0) -> None:
+        """Print the equations of one participant.
+
+        Args:
+            participant_id (int): Index of the participant.
+            experiment_id (int): Index of the experiment.
+        """
         print(self.get_spice_model_string(participant_id=participant_id, experiment_id=experiment_id))
     
-    def get_modules(self):
+    def get_modules(self) -> list[str]:
+        """Names of the discovered modules.
+
+        Returns:
+            modules (list[str], n_modules entries): Module names.
+        """
         return [module for module in self.submodules_rnn]
     
+    def mask_redundant_terms(self, binary_signals: Iterable[str] = (), exclusive_groups: Iterable[Iterable[str]] = (),
+                             duplicate_terms: Iterable[str] = ()):
+        """Take candidate terms that carry no information of their own out of every library, for the whole training.
+        Call it at the end of the model's __init__, after the last ``setup_module``.
+
+        Args:
+            binary_signals (Iterable[str]): 0/1 signals; their powers equal the signal itself (x^2 = x).
+            exclusive_groups (Iterable[Iterable[str]]): Groups of signals of which at most one is nonzero at a time;
+                their products are always 0.
+            duplicate_terms (Iterable[str]): Products 'x*y' that equal one of their factors.
+        """
+        # products as sets of factors, so that their order does not matter
+        duplicates = set()
+        for term in duplicate_terms:
+            duplicates.add(frozenset(term.split('*')))
+
+        def is_redundant(factors: frozenset[str]) -> bool:
+            """Does the product of these factors carry no information of its own?
+
+            Args:
+                factors (frozenset[str]): Factors of a term, e.g. {'x', 'y^2'}.
+
+            Returns:
+                redundant (bool): True if the term can be left out.
+            """
+            for factor in factors:
+                name, _, power = factor.partition('^')
+                # power of a 0/1 signal
+                if power and name in binary_signals:
+                    return True
+            for group in exclusive_groups:
+                # product of two signals that are never nonzero together
+                if len(set(group) & factors) > 1:
+                    return True
+            return factors in duplicates
+
+        for module, terms in self.get_candidate_terms().items():
+            for index_term, term in enumerate(terms):
+                if is_redundant(frozenset(term.split('*'))):
+                    self.sindy_coefficients_presence[module][..., index_term] = 0
+                    self.sindy_coefficients_prior_mask[module][..., index_term] = 0
+
     def get_candidate_terms(self, key_module: Optional[str] = None) -> Union[Dict[str, List[str]], List[str]]:
+        """Candidate terms of the equations.
+
+        Args:
+            key_module (Optional[str]): Module to return. None: all modules.
+
+        Returns:
+            terms (Union[Dict[str, List[str]], List[str]], n_terms entries per module): Term names of the module, or a
+                dict of them for all modules.
+        """
         if key_module is None:
             return self.sindy_candidate_terms
         else:
             return self.sindy_candidate_terms[key_module]
     
-    def get_sindy_coefficients(self, key_module: Optional[str] = None, aggregate: bool = False):
+    def get_sindy_coefficients(self, key_module: Optional[str] = None,
+                               aggregate: bool = False) -> dict[str, torch.Tensor]:
+        """Coefficients of the equations, 0 for removed terms.
+
+        Args:
+            key_module (Optional[str]): Module to return. None: all modules.
+            aggregate (bool): Average the coefficients over the ensemble members that hold the term.
+
+        Returns:
+            coefficients (dict[str, torch.Tensor], float, (E, P, X, n_terms) per module; (P, X, n_terms) with
+                `aggregate`): Coefficients of each module.
+        """
         if key_module is None:
             key_module = self.get_modules()  
         elif isinstance(key_module, str):
@@ -1628,40 +1871,35 @@ class BaseModel(nn.Module):
                 sindy_coefficients[module] = torch.nan_to_num(aggregated, nan=0.0)  # terms inactive in all members -> 0
             else:
                 sindy_coefficients[module] = masked_coeffs
-            
-            # Presence: term is active if majority of ensemble members have it
-            # aggregated_presence = (presence.sum(dim=0) > (self.ensemble_size / 2)).float()
-            # sindy_coefficients[module] = (aggregated * aggregated_presence).cpu().numpy()
 
-            # Add implicit +1 for the identity term (h_next = h_current + library @ coeffs)
-            # identity_idx = self.sindy_candidate_terms[module].index(module)
-            # sindy_coefficients[module][..., identity_idx] += 1
-            
         return sindy_coefficients
 
     def module_cleanup(self, xs: torch.Tensor, ys: torch.Tensor, tolerance: float = 1e-6, seed: int = 0, softmax_outputs: bool = True) -> Dict[str, torch.Tensor]:
-        """Remove active SINDy terms without influence on the predictions.
+        """Remove active terms without influence on the predictions.
 
-        One backward pass of the SINDy model over the data: the gradient of the random projection
-        sum_t r_t . z_t of the outputs z_t is zero (almost surely) for a coefficient iff the coefficient
-        changes no prediction. For softmax outputs z_t are the centered logits (softmax is invariant only
-        to a shift common to all options); continuous outputs are used as they are -- centering a single
-        output would zero it and remove every term.
-        This catches e.g. decay terms on states that are never driven away from a pinned initial value,
-        modules whose updates never reach the outputs, and (softmax) constants that shift all options equally.
+        One backward pass of the equations over the data: the gradient of the random projection sum_t r_t . z_t of the
+        outputs z_t is zero (almost surely) for a coefficient iff the coefficient changes no prediction. For softmax
+        outputs z_t are the centered logits (softmax is invariant only to a shift common to all options); continuous
+        outputs are used as they are -- centering a single output would zero it and remove every term. This catches e.g.
+        decay terms on states that are never driven away from a fixed initial value, modules whose updates never reach
+        the outputs, and (softmax) constants that shift all options equally.
 
-        A term is removed per ensemble member and participant if its gradient is below `tolerance`
-        relative to the largest gradient of that member and participant (float precision).
+        A term is removed per ensemble member and participant if its gradient is below `tolerance` relative to the
+        largest gradient of that member and participant (float precision).
 
         Args:
-            xs: Input data (B, T, W, F)
-            ys: Targets (B, T, W, A); NaN marks padded trials
-            tolerance: Relative gradient below which a term counts as without influence
-            seed: Seed of the random projection
-            softmax_outputs: Outputs are logits of a softmax (center them); False for continuous outputs
+            xs (torch.Tensor, float, (B, T, W, F)): Input features.
+            ys (torch.Tensor, float, (B, T, W, A)): Targets; NaN marks padded trials.
+            tolerance (float): Relative gradient below which a term counts as without influence.
+            seed (int): Seed of the random projection.
+            softmax_outputs (bool): The outputs are logits of a softmax (centre them); False for continuous outputs.
 
         Returns:
-            Dict of bool masks (E, P, X, T) per module: removed terms
+            removed (Dict[str, torch.Tensor], bool, (E, P, X, n_terms) per module): Removed terms.
+
+        Raises:
+            torch.cuda.OutOfMemoryError: If even one session does not fit into the GPU memory; before that, the number
+                of sessions per pass is halved.
         """
         was_training, use_sindy = self.training, self.use_sindy
         valid = ~torch.isnan(ys).any(-1)  # (B, T, W)
@@ -1719,17 +1957,44 @@ class BaseModel(nn.Module):
         self.train(was_training, use_sindy=use_sindy)
         return removed
 
-    def eval(self, use_sindy=True):
+    def eval(self, use_sindy: bool = True) -> Self:
+        """Set the model to evaluation.
+
+        Args:
+            use_sindy (bool): Run forward passes through the equations (True) or the RNN (False).
+
+        Returns:
+            self (Self): The model.
+        """
         super().eval()
         self.use_sindy = use_sindy
         return self
         
-    def train(self, mode=True, use_sindy=False):
+    def train(self, mode: bool = True, use_sindy: bool = False) -> Self:
+        """Set the model to training.
+
+        Args:
+            mode (bool): True: training, False: evaluation.
+            use_sindy (bool): Run forward passes through the equations (True) or the RNN (False).
+
+        Returns:
+            self (Self): The model.
+        """
         super().train(mode)
         # if training mode activate (mode=True) -> do not use sindy for forward pass (self.use_sindy=False)
         self.use_sindy = use_sindy
         return self
     
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args, **kwargs) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the forward pass of the model.
+
+        Args:
+            *args (Any): Arguments of ``forward``.
+            **kwargs (Any): Arguments of ``forward``.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, A)): Outputs of every ensemble member.
+            state (dict[str, torch.Tensor], float, (W, E, B, I) per state): Memory states after the last trial.
+        """
         logits, state = super().__call__(*args, **kwargs)
         return logits, state

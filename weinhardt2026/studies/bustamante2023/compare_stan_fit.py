@@ -13,7 +13,7 @@ same decisions (the Stan trials that our sequence model predicts, i.e. not the f
 Parameters are compared in apples (our model works on rewards normalized by the maximum reward).
 
 Inputs: the authors' OSF repository unzipped (--osf_dir, containing hierarchal_bayesian_mvt_model/) and
-data/bustamante2023.csv (preprocessing_bustamante2023.py). Outputs in results/stan_comparison/.
+data/bustamante2023.csv (data_bustamante2023.py). Outputs in results/stan_comparison/.
 
 Usage:
     python weinhardt2026/studies/bustamante2023/compare_stan_fit.py --osf_dir <path>/effort_foraging_task_osf
@@ -31,10 +31,13 @@ from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import roc_auc_score
 
 sys.path.append(str(Path(__file__).resolve().parents[3]))
-from weinhardt2026.analysis.grid_search.benchmark_grid_search import randomize_parameters, set_seeds
-from weinhardt2026.studies.bustamante2023.benchmarking_bustamante2023 import EffortCostMVTModel, EFFORT_CONDITIONS, get_dataset
-from weinhardt2026.utils.benchmarking_gru import training
-from spice.utils.plotting import MODEL_COLORS, palette_colors
+from spice import SpiceDataset
+from weinhardt2026.run_baselines import fit_by_gradient, random_start
+from weinhardt2026.studies.bustamante2023.benchmarking_bustamante2023 import EFFORT_CONDITIONS, EffortCostMVTModel
+from weinhardt2026.utils.models import set_seeds
+from weinhardt2026.utils.studies import build_benchmark, load_dataset
+from spice.utils.plotting import palette_colors
+from weinhardt2026.utils.figures import MODEL_COLORS
 
 STUDY_DIR = Path(__file__).resolve().parent
 PATH_DATA = STUDY_DIR / 'data' / 'bustamante2023.csv'
@@ -50,7 +53,21 @@ FITS = ['stan', 'benchmark_ml', 'benchmark_stan', 'stan_ml']
 # ---------------------------------------------------------------- data
 
 def load_trials(osf_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Non-missed raw trials with the Stan columns attached where the authors used the trial; block table."""
+    """Load the non-missed trials, with the Stan columns attached where the authors used the trial.
+
+    Args:
+        osf_dir (Path): The authors' OSF archive.
+
+    Returns:
+        trials (tuple[pd.DataFrame, pd.DataFrame], one row per non-missed trial): The data; 'in_stan': the authors used
+            the trial.
+        blocks (tuple[pd.DataFrame, pd.DataFrame], one row per block): Condition and totals of the blocks that Stan
+            used.
+
+    Raises:
+        ValueError: If the Stan trials are not the non-missed trials with a defined expectedReward, or block totals vary
+            within a block.
+    """
     raw = pd.read_csv(PATH_DATA, low_memory=False)
     trials = raw[raw['decision'].notna()].reset_index(drop=True)
     trials['participant'] = trials['subject_id'].map({s: i for i, s in enumerate(trials['subject_id'].unique())})
@@ -76,7 +93,15 @@ def load_trials(osf_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def load_stan_estimates(osf_dir: Path, trials: pd.DataFrame) -> pd.DataFrame:
-    """(participant x STAN_PARAMS) posterior means."""
+    """Load the authors' estimates.
+
+    Args:
+        osf_dir (Path): The authors' OSF archive.
+        trials (pd.DataFrame, one row per trial): Trials of ``load_trials``; give the order of the participants.
+
+    Returns:
+        estimates (pd.DataFrame, (P, 5)): Posterior means of STAN_PARAMS.
+    """
     estimates = pd.read_csv(osf_dir / 'hierarchal_bayesian_mvt_model' / 'cost_travel_participant_experiment_1.csv')
     estimates = estimates.pivot(index='subject_id', columns='param_name', values='mean')
     order = trials.drop_duplicates('participant').set_index('participant')['subject_id']
@@ -84,26 +109,60 @@ def load_stan_estimates(osf_dir: Path, trials: pd.DataFrame) -> pd.DataFrame:
 
 
 def condition_costs(estimates: pd.DataFrame) -> np.ndarray:
-    """(participant, condition) total travel cost of the Stan parametrization (high = low + increment)."""
+    """Travel costs per condition from the Stan parametrization (high = low + increment).
+
+    Args:
+        estimates (pd.DataFrame, (P, 5)): Estimates with the columns STAN_PARAMS.
+
+    Returns:
+        costs (np.ndarray, (P, 4)): Total cost per participant and condition.
+    """
     return np.stack([estimates.cost_small, estimates.cost_small + estimates.cost_large,
                      estimates.cost_matching, estimates.cost_matching + estimates.cost_mismatching], axis=1)
 
 
 def block_thresholds(costs: np.ndarray, blocks: pd.DataFrame) -> pd.Series:
-    """rho per block = (total reward - cost * trees) / harvest periods."""
+    """Leaving threshold rho per block: (total reward - cost * trees) / harvest periods.
+
+    Args:
+        costs (np.ndarray, (P, 4)): Costs per participant and condition.
+        blocks (pd.DataFrame, one row per block): Blocks of ``load_trials``.
+
+    Returns:
+        rho (pd.Series, one entry per block): Thresholds in apples.
+    """
     cost = costs[blocks.participant, blocks.condition]
     return (blocks.total_reward - cost * blocks.number_trees) / blocks.total_harvest_periods
 
 
 def condition_mean(values: pd.Series, blocks: pd.DataFrame, n_participants: int) -> np.ndarray:
+    """Average a value per block over the blocks of a participant and condition.
+
+    Args:
+        values (pd.Series, one entry per block): Values.
+        blocks (pd.DataFrame, one row per block): Blocks of ``load_trials``.
+        n_participants (int): Number of participants P.
+
+    Returns:
+        means (np.ndarray, (P, 4)): Means; NaN where a participant has no such block.
+    """
     table = values.groupby([blocks.participant, blocks.condition]).mean().unstack()
     return table.reindex(index=range(n_participants), columns=range(len(EFFORT_CONDITIONS))).values
 
 
 # ---------------------------------------------------------------- authors' model
 
-def stan_logit_stay(inv_temp, costs, trials):
-    """Their linear predictor on the Stan trials; inv_temp (P,), costs (P, 4) as tensors or arrays."""
+def stan_logit_stay(inv_temp: np.ndarray, costs: np.ndarray, trials: pd.DataFrame) -> np.ndarray:
+    """The authors' linear predictor on the Stan trials.
+
+    Args:
+        inv_temp (np.ndarray, (P,)): Inverse temperatures.
+        costs (np.ndarray, (P, 4)): Costs per participant and condition.
+        trials (pd.DataFrame, one row per trial): Trials of ``load_trials``.
+
+    Returns:
+        logit (np.ndarray, (n_stan_trials,)): Logit of staying.
+    """
     t = trials[trials.in_stan]
     p, c = t.participant.values, t.condition.values
     rho = (t.total_reward.values - costs[p, c] * t.number_trees.values) / t.total_harvest_periods.values
@@ -115,6 +174,13 @@ def fit_stan_ml(trials: pd.DataFrame, n_participants: int) -> pd.DataFrame:
 
     With w = inv_temp * cost the predictor is linear, inv_temp * (R_e - total/T) + w_condition * trees/T, so the
     likelihood is a logistic regression (convex) and L-BFGS finds the global ML; cost = w / inv_temp.
+
+    Args:
+        trials (pd.DataFrame, one row per trial): Trials of ``load_trials``.
+        n_participants (int): Number of participants P.
+
+    Returns:
+        estimates (pd.DataFrame, (P, 5)): Estimates with the columns STAN_PARAMS.
     """
     print(f"CUDA available: {torch.cuda.is_available()}; training on {DEVICE}")
     t = trials[trials.in_stan]
@@ -129,7 +195,12 @@ def fit_stan_ml(trials: pd.DataFrame, n_participants: int) -> pd.DataFrame:
     optimizer = torch.optim.LBFGS([inv_temp, weighted_cost], lr=1, max_iter=5000, tolerance_grad=1e-10,
                                   tolerance_change=1e-14, history_size=50, line_search_fn='strong_wolfe')
 
-    def closure():
+    def closure() -> torch.Tensor:
+        """Compute the loss and the gradients at the current parameters, as L-BFGS asks for them.
+
+        Returns:
+            loss (torch.Tensor, float, scalar): Negative log likelihood per participant.
+        """
         optimizer.zero_grad()
         logit = inv_temp[p] * value + weighted_cost[p, c] * trees
         loss = torch.nn.functional.binary_cross_entropy_with_logits(logit, stay, reduction='sum') / n_participants
@@ -146,21 +217,40 @@ def fit_stan_ml(trials: pd.DataFrame, n_participants: int) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- our model
 
-def fit_benchmark(dataset, seeds, epochs) -> list[EffortCostMVTModel]:
-    """As the benchmark grid search's selected point (lr 0.01, plateau scheduler), on all trials."""
+def fit_benchmark(dataset: SpiceDataset, seeds: list[int], epochs: int) -> list[EffortCostMVTModel]:
+    """Fit the benchmark as in run_baselines.py, but on all trials.
+
+    Args:
+        dataset (SpiceDataset, xs: (B, T, 1, F)): Data.
+        seeds (list[int]): Seeds of the fits.
+        epochs (int): Epochs.
+
+    Returns:
+        models (list[EffortCostMVTModel], one entry per seed): The fitted models.
+    """
     models = []
     for seed in seeds:
         set_seeds(seed)
-        model = randomize_parameters(EffortCostMVTModel(n_participants=dataset.n_participants, path_data=str(PATH_DATA)), 0.5)
-        model = training(model=model, optimizer=torch.optim.Adam(model.parameters(), lr=0.01), dataset_train=dataset,
-                         dataset_test=dataset, epochs=epochs, scheduler=True, device=DEVICE)
-        models.append(model)
+        model = random_start(build_benchmark('bustamante2023', dataset))
+        models.append(fit_by_gradient('bustamante2023', model, (dataset, dataset), epochs=epochs)[0])
     return models
 
 
 @torch.no_grad()
-def benchmark_log_probs(model, dataset, trials: pd.DataFrame) -> np.ndarray:
-    """[log P(stay), log P(exit)] per non-missed trial (NaN for the first trial of a session)."""
+def benchmark_log_probs(model: EffortCostMVTModel, dataset: SpiceDataset, trials: pd.DataFrame) -> np.ndarray:
+    """Log probabilities of the benchmark's decisions, aligned with the table of trials.
+
+    Args:
+        model (EffortCostMVTModel): Fitted model; set to evaluation.
+        dataset (SpiceDataset, xs: (B, T, 1, F)): Data.
+        trials (pd.DataFrame, one row per trial): Trials of ``load_trials``.
+
+    Returns:
+        log_probs (np.ndarray, (n_trials, 2)): [log P(stay), log P(exit)]; NaN for the first trial of a session.
+
+    Raises:
+        ValueError: If the targets of the dataset do not match the trials.
+    """
     model.eval()
     xs = dataset.xs.to(DEVICE)
     log_probs = torch.log_softmax(model(xs)[0][:, :, 0], dim=-1).cpu().numpy()   # (S, T, 2), step t predicts t+1
@@ -181,30 +271,70 @@ def benchmark_log_probs(model, dataset, trials: pd.DataFrame) -> np.ndarray:
 class SignedBetaMVTModel(EffortCostMVTModel):
     """Our model form with a given, possibly negative inverse temperature (Stan does not constrain its sign)."""
 
-    def __init__(self, inv_temp, thresholds, reward_max, **kwargs):
+    def __init__(self, inv_temp: np.ndarray, thresholds: np.ndarray, reward_max: float, **kwargs):
+        """Create the model with given estimates in apples.
+
+        Args:
+            inv_temp (np.ndarray, (P,)): Inverse temperatures.
+            thresholds (np.ndarray, (P, 4)): Thresholds per condition.
+            reward_max (float): Largest reward; converts to the normalized rewards of the data.
+            **kwargs (Any): Arguments of ``EffortCostMVTModel``.
+        """
         super().__init__(**kwargs)
         self.register_buffer('signed_beta', torch.as_tensor(inv_temp * reward_max, dtype=torch.float32))
         with torch.no_grad():
             self.threshold.copy_(torch.as_tensor(thresholds / reward_max))
 
     @property
-    def beta(self):
+    def beta(self) -> torch.Tensor:
+        """Inverse temperature as given.
+
+        Returns:
+            value (torch.Tensor, float, (P,)): Values of any sign.
+        """
         return self.signed_beta
 
 
 # ---------------------------------------------------------------- evaluation
 
 def log_likelihoods(log_probs: np.ndarray, exit: np.ndarray) -> np.ndarray:
+    """Pick the log probability of the decision taken.
+
+    Args:
+        log_probs (np.ndarray, (n, 2)): [log P(stay), log P(exit)].
+        exit (np.ndarray, int, (n,)): 1 = exit, 0 = stay.
+
+    Returns:
+        log_likelihood (np.ndarray, (n,)): Log likelihood per trial.
+    """
     return np.where(exit == 1, log_probs[:, 1], log_probs[:, 0])
 
 
 def metrics(log_lik: np.ndarray, p_exit: np.ndarray, exit: np.ndarray) -> dict:
+    """Summarize the predictions of one model.
+
+    Args:
+        log_lik (np.ndarray, (n,)): Log likelihood per trial.
+        p_exit (np.ndarray, (n,)): P(exit).
+        exit (np.ndarray, int, (n,)): 1 = exit, 0 = stay.
+
+    Returns:
+        metrics (dict, {name: number}): Number of trials, NLL per trial, trial likelihood, accuracy, AUC of the exits
+            and total NLL.
+    """
     return {'n_trials': len(log_lik), 'nll_per_trial': -log_lik.mean(), 'trial_likelihood': np.exp(log_lik.mean()),
             'accuracy': ((p_exit > 0.5) == exit).mean(), 'exit_auc': roc_auc_score(exit, p_exit),
             'total_nll': -log_lik.sum()}
 
 
 def plot_parameters(parameters: pd.DataFrame, correlations: pd.DataFrame, path: Path):
+    """Plot the ML estimates against the Stan estimates and save the figure as PDF and PNG.
+
+    Args:
+        parameters (pd.DataFrame, (P, 1 + 9 per fit)): Columns '<parameter> | <fit>'.
+        correlations (pd.DataFrame, one row per parameter and fit): 'parameter', 'fit' and 'pearson_r'.
+        path (Path): Figure without extension.
+    """
     names = ['inv_temp'] + [f'threshold {c}' for c in EFFORT_CONDITIONS] + [f'cost {c}' for c in EFFORT_CONDITIONS]
     fig, axes = plt.subplots(2, 5, figsize=(18, 7))
     colors = {'benchmark_ml': MODEL_COLORS['Benchmark'], 'stan_ml': palette_colors(3)[2]}
@@ -227,6 +357,7 @@ def plot_parameters(parameters: pd.DataFrame, correlations: pd.DataFrame, path: 
 
 
 def main():
+    """Compare the benchmark with the authors' Stan fit; writes the CSVs and the figure to OUT_DIR."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--osf_dir', type=Path, required=True)
     parser.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2])
@@ -238,7 +369,7 @@ def main():
     n_participants = trials.participant.nunique()
     reward_max = trials.reward.max()
     exit = trials.decision.values.astype(int)
-    dataset, _, _ = get_dataset(path_data=str(PATH_DATA), test_blocks=())
+    dataset = load_dataset('bustamante2023')
     print(f'{n_participants} participants, {len(trials)} non-missed trials, {trials.in_stan.sum()} in the Stan fit, '
           f'{int((~torch.isnan(dataset.xs[..., 0, 0])).sum())} predicted by the sequence model')
 

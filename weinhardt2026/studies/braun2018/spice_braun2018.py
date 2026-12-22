@@ -1,24 +1,24 @@
+"""braun2018 (task switching): the SPICE model.
+
+As in bustamante2023, only the switch item (index 1) carries a value; the repeat item stays at 0 as the anchor. Since only
+the logit difference switch - repeat is identifiable under a softmax, the switch value alone describes the dynamics of
+switching (as EVC(switch) - EVC(repeat) in the benchmark).
+
+The switch logit is the sum of the three states and a switch bias (SpiceConfig.constants, from the participant embedding;
+2026-12-15). The stateless reward and fatigue modules have no constant (no RNN feature bias, no SINDy constant): their
+constants are pure offsets of the switch logit, so only their sum is identified, and the switch bias replaces them. The
+stateful task_switch module keeps its constant: added every trial, it accumulates in the state and is no offset.
+"""
+
 import torch
 
-from spice import SpiceConfig, BaseModel
+from spice import BaseModel, SpiceConfig
 
 
-# As in bustamante2023, only the switch item (index 1)
-# carries a value; the repeat item stays at 0 as the anchor. Since only the logit difference
-# switch - repeat is identifiable under a softmax, the switch value alone describes the dynamics of
-# switching (as EVC(switch) - EVC(repeat) in the benchmark).
-#
-# The switch logit is the sum of the three states and a switch bias (SpiceConfig.constants, from the participant
-# embedding; 2026-12-15). The stateless reward and fatigue modules have no constant (no RNN feature bias, no SINDy
-# constant): their constants are pure offsets of the switch logit, so only their sum is identified, and the switch
-# bias replaces them. The stateful task_switch module keeps its constant: added every trial, it accumulates in the
-# state and is no offset.
-
-
-BINARY_SIGNALS = {'switch'}
-
-# Task values are integers in [0, 10], so their difference lies in [-10, 10]; scaled to [-1, 1]
-MAX_VALUE_DIFFERENCE = 10.
+BINARY_SIGNALS = ('switch',)        # 0/1 inputs: their squares are left out of the equations
+MAX_VALUE_DIFFERENCE = 10.          # task values are integers in [0, 10]: scales their difference to [-1, 1]
+EXCLUDED_TERMS = ('task_switch^2',)  # not a candidate in the reported fits (kept out of the library)
+N_BLOCKS = 12                       # blocks per participant: scales the block number to [0, 1]
 
 
 CONFIG = SpiceConfig(
@@ -39,42 +39,38 @@ CONFIG = SpiceConfig(
 
 class SpiceModel(BaseModel):
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
 
-        self.dropout = 0.1
-        self.n_blocks = 12
+        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants)
 
-        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants, embedding_size=self.embedding_size, dropout=self.dropout)
+        self.setup_module(key_module='reward_switch', include_state=False, include_bias=False)
+        self.setup_module(key_module='task_switch')
+        self.setup_module(key_module='fatigue_switch', include_state=False, include_bias=False)
 
-        self.setup_module(key_module='reward_switch', input_size=1, dropout=self.dropout, include_state=False, include_bias=False)
-        self.setup_module(key_module='task_switch', input_size=1, dropout=self.dropout)
-        self.setup_module(key_module='fatigue_switch', input_size=1, dropout=self.dropout, include_state=False, include_bias=False)
+        self.mask_redundant_terms(BINARY_SIGNALS, duplicate_terms=EXCLUDED_TERMS)
 
-        self.preprocess_coefficients()
+    def forward(self, inputs: torch.Tensor,
+                prev_state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
 
-    def preprocess_coefficients(self):
-        """Zero out redundant SINDy terms for binary indicator control signals.
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            prev_state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None:
+                initial states.
 
-        Binary indicators satisfy x^2 = x, so squared terms are redundant.
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, 2)): Logits of repeat and switch.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
         """
-        candidate_terms = self.get_candidate_terms()
-        for module in self.get_modules():
-            control_signals = self.spice_config.discovered_modules[module]
-            if not control_signals:
-                continue
-            binary_cs = [cs for cs in control_signals if cs in BINARY_SIGNALS]
-            for ict, ct in enumerate(candidate_terms[module]):
-                for cs in binary_cs:
-                    if cs + '^' in ct:
-                        self.sindy_coefficients_presence[module][..., ict] = 0
-                        self.sindy_coefficients_prior_mask[module][..., ict] = 0
-                        break
-
-    def forward(self, inputs, prev_state=None):
 
         spice_signals = self.init_forward_pass(inputs, prev_state)
 
-        blocks = spice_signals.blocks.unsqueeze(0).unsqueeze(-1).expand_as(spice_signals.actions[0]) / self.n_blocks
+        blocks = spice_signals.blocks.unsqueeze(0).unsqueeze(-1).expand_as(spice_signals.actions[0]) / N_BLOCKS
         # difference = other - current task value = what switching gains
         dreward_switch = spice_signals.additional_inputs['difference'] / MAX_VALUE_DIFFERENCE
 

@@ -5,7 +5,7 @@ Uses the fits of the model identification (analysis/validation/model_identificat
     ground truth   the SPICE generator that simulated the dataset: the ensemble member of data/generators.csv
     recovered      the refits to that dataset (runs/<study>/spice_<study>_simspice_rs*.pkl, 10 seeds). Within a seed a
                    participant carries a term if the majority of the ensemble members do; across seeds if >= 6 seeds do.
-Presence comes from the models' presence masks, without a coefficient cutoff (as in run_parameter_recovery.py).
+Presence comes from the models' presence masks, without a coefficient cutoff (as in studies/synthetic/parameter_recovery.py).
 
 Terms are signed: `term (+)` and `term (-)` are different terms, so a match needs the same sign.
     precision  share of the recovered participant x term cells that the generator has
@@ -31,7 +31,7 @@ The models' coefficients and effect sizes are cached in the study folder (models
 
 Usage:
     python weinhardt2026/analysis/validation/run_spice_recovery.py
-    python weinhardt2026/analysis/validation/run_spice_recovery.py --studies dezfouli2019 --recompute
+    python weinhardt2026/analysis/validation/run_spice_recovery.py dezfouli2019 --recompute
 """
 
 import argparse
@@ -39,10 +39,11 @@ import os
 import pickle
 import sys
 import warnings
+from functools import partial
+from glob import glob
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, 'weinhardt2026'))  # study modules import 'studies.<study>...'
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -52,13 +53,15 @@ import torch
 from matplotlib.patches import Rectangle
 from scipy.stats import spearmanr
 
-from spice.resources.sindy_differentiable import compute_polynomial_library
-from spice.utils.analysis.coefficient_dendrogram import get_module_matrices
-from spice.utils.plotting import EMPTY_COLOR, rate_cmap, text_color
-from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR as DEFAULT_RUNS_DIR
-from weinhardt2026.analysis.validation.model_identification.run_model_identification import fit_paths, simulated_splits
-from weinhardt2026.utils.final_models import model_setup
-from weinhardt2026.utils.studies import ALL_STUDIES, GROUP_STUDIES, LABELS, STUDIES, results_path, study_log_likelihood
+from spice import SpiceDataset, SpiceEstimator
+from spice.utils.analysis.equations import get_module_matrices
+from spice.utils.plotting import EMPTY_COLOR, rate_cmap, save_figure, text_color
+from weinhardt2026.analysis.validation.model_identification.fit_confusion_matrix import RUNS_DIR
+from weinhardt2026.analysis.validation.model_identification.generate_datasets import DATA_DIR, dataset_path
+from weinhardt2026.utils.library_values import term_library_rms
+from weinhardt2026.utils.models import checkpoint_seed, load_model
+from weinhardt2026.utils.scoring import score_kind
+from weinhardt2026.utils.studies import STUDIES, load_study, results_path, run_studies
 
 VOTES = 6
 N_EFFECT_BINS = 10
@@ -72,91 +75,39 @@ TITLES = {'precision': 'Precision', 'recall': 'Recall'}
 GRID_EFFECT_LABELS = ['Q1\nsmallest', 'Q2', 'Q3', 'Q4', 'Q5\nlargest']
 
 
-def ordered_studies():
-    """As in the model evaluation figure: discrete studies first, then continuous ones."""
-    continuous = {s for s in STUDIES if STUDIES[s]['data_kwargs'].get('continuous_action') or study_log_likelihood(s) is not None}
-    return [s for s in ALL_STUDIES if s not in continuous] + [s for s in ALL_STUDIES if s in continuous]
+def ordered_studies() -> list[str]:
+    """Studies in the order of the model evaluation figure: first the discrete ones, then the continuous ones.
+
+    Returns:
+        studies (list[str], n_studies entries): Names of the studies.
+    """
+    return sorted(STUDIES, key=lambda study: score_kind(study) != 'discrete')
 
 
-def percent_labels(n_bins):
+def percent_labels(n_bins: int) -> list[str]:
+    """Labels of equally wide bins of percentages.
+
+    Args:
+        n_bins (int): Number of bins.
+
+    Returns:
+        labels (list[str], n_bins entries): '<low>–<high>%'.
+    """
     return [f'{round(100 * i / n_bins)}–{round(100 * (i + 1) / n_bins)}%' for i in range(n_bins)]
 
 
 # ── Models ──────────────────────────────────────────────────────────
 
-class TrackedTrials:
-    """The trial indices of a forward pass; records the current trial while the model iterates over them."""
+def term_effect_sizes(estimator: SpiceEstimator, dataset: SpiceDataset) -> dict[str, np.ndarray]:
+    """Effect size of every term: |coefficient| x RMS of the term's library value (``term_library_rms``).
 
-    def __init__(self, trials, context):
-        self.trials, self.context = trials, context
+    Args:
+        estimator (SpiceEstimator): Fitted estimator.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Data.
 
-    def __iter__(self):
-        for trial in self.trials:
-            self.context['trial'] = int(trial)
-            yield trial
-
-    def __len__(self):
-        return len(self.trials)
-
-    def __getitem__(self, index):
-        return self.trials[index]
-
-
-@torch.no_grad()
-def term_library_rms(model, inputs):
-    """Per module: RMS of each term's library value along the model's own SINDy trajectories on `inputs` (valid trials,
-    updated items only), (ensemble, participants, terms). Works on any BaseModel, e.g. a ground-truth QLearning."""
-    model.eval(use_sindy=True)
-    inputs = inputs.to(next(iter(model.sindy_coefficients.values())).device)
-    valid_trials = ~inputs[:, :, :, 0].isnan().all(dim=2)  # (B, T)
-    n_members, n_participants = model.ensemble_size, model.n_participants
-    squares, counts, context = {}, {}, {'trial': 0, 'mask': None}
-    init_forward_pass, call_module, forward_sindy = model.init_forward_pass, model.call_module, model.forward_sindy
-
-    def tracked_init_forward_pass(inputs, state):
-        signals = init_forward_pass(inputs, state)
-        signals.trials = TrackedTrials(signals.trials, context)
-        return signals
-
-    def tracked_call_module(*args, **kwargs):
-        context['mask'] = kwargs.get('action_mask', args[2] if len(args) > 2 else None)
-        return call_module(*args, **kwargs)
-
-    def tracked_forward_sindy(h_current, key_module, participant_ids, experiment_ids, controls, polynomial_degree):
-        n_within, _, n_batch, n_items = h_current.shape
-        library = compute_polynomial_library(
-            h_current.reshape(n_within, n_members * n_batch, n_items),
-            controls.reshape(n_within, n_members * n_batch, n_items, -1),
-            degree=polynomial_degree,
-            feature_names=model.sindy_specs[key_module]['input_names'],
-            library=model.sindy_candidate_terms[key_module],
-        ).reshape(n_members, n_batch, n_items, -1)
-        mask = context['mask']
-        if mask is None:
-            mask = torch.ones(n_members, n_batch, n_items, device=library.device)
-        elif mask.dim() >= 4:
-            mask = mask[-1]
-        weight = (mask == 1).float() * valid_trials[:, context['trial']].view(1, n_batch, 1).float()
-        if key_module not in squares:
-            squares[key_module] = torch.zeros(n_members, n_participants, library.shape[-1], device=library.device)
-            counts[key_module] = torch.zeros(n_members, n_participants, device=library.device)
-        square = (library ** 2 * weight.unsqueeze(-1)).sum(dim=2)  # (E, B, terms)
-        for member in range(n_members):
-            squares[key_module][member].index_add_(0, participant_ids[member], square[member])
-            counts[key_module][member].index_add_(0, participant_ids[member], weight[member].sum(dim=-1))
-        return forward_sindy(h_current, key_module, participant_ids, experiment_ids, controls, polynomial_degree)
-
-    model.init_forward_pass, model.call_module, model.forward_sindy = (
-        tracked_init_forward_pass, tracked_call_module, tracked_forward_sindy)
-    try:
-        model(inputs)
-    finally:
-        del model.init_forward_pass, model.call_module, model.forward_sindy  # back to the class methods
-    return {module: (squares[module] / counts[module].clamp_min(1).unsqueeze(-1)).sqrt().cpu().numpy() for module in squares}
-
-
-def term_effect_sizes(estimator, dataset):
-    """Per module: |coefficient| x RMS of the term's library value, (ensemble, participants, terms); 0 for absent terms."""
+    Returns:
+        effects (dict[str, np.ndarray], float, (E, P, n_terms) per module): Effect sizes; 0 for absent terms.
+    """
     rms = term_library_rms(estimator.model, dataset.xs)
     effects = {}
     for module, coefficients in estimator.get_sindy_coefficients(aggregate=False).items():  # (E, P, X, terms), masked
@@ -165,8 +116,16 @@ def term_effect_sizes(estimator, dataset):
     return effects
 
 
-def member_matrices(estimator, member):
-    """Coefficients, presence and term names of one ensemble member, as get_module_matrices gives them for the ensemble."""
+def member_matrices(estimator: SpiceEstimator, member: int) -> dict[str, dict]:
+    """Equations of one ensemble member, in the format of ``get_module_matrices``.
+
+    Args:
+        estimator (SpiceEstimator): Fitted estimator.
+        member (int): Index of the member.
+
+    Returns:
+        matrices (dict[str, dict], (P, n_terms) per module): 'values', 'presence' and 'terms' of every module.
+    """
     coefficients = estimator.get_sindy_coefficients(aggregate=False)
     terms = estimator.get_candidate_terms()
     return {module: dict(values=coefficients[module][member, :, 0].detach().cpu().numpy(),
@@ -175,14 +134,35 @@ def member_matrices(estimator, member):
             for module in estimator.get_modules()}
 
 
-def ensemble_effects(effects, matrices_presence):
-    """Mean effect size over the ensemble members carrying the term, (participants, terms)."""
+def ensemble_effects(effects: np.ndarray, matrices_presence: np.ndarray) -> np.ndarray:
+    """Mean effect size over the ensemble members that hold the term.
+
+    Args:
+        effects (np.ndarray, float, (E, P, n_terms)): Effect sizes.
+        matrices_presence (np.ndarray, 0/1, (E, P, n_terms)): Presence of the terms.
+
+    Returns:
+        effects (np.ndarray, float, (P, n_terms)): Mean effect size; 0 if no member holds the term.
+    """
     carrying = matrices_presence.astype(float)
     return (effects * carrying).sum(axis=0) / np.maximum(carrying.sum(axis=0), 1)
 
 
-def load_models(study, recompute=False):
-    """The generator (truth, effect size per participant x term) and per refit seed its ensemble matrices and effects."""
+def load_models(study: str, recompute: bool = False) -> dict:
+    """The model that simulated the data and its refits: equations and effect sizes. Saved in models.pkl and read from
+    there the next time.
+
+    Args:
+        study (str): Name of the study.
+        recompute (bool): Compute again.
+
+    Returns:
+        models (dict, (P, n_terms) per module): 'truth' and its effect sizes, 'refits' and 'refit_effects' (one entry
+            per seed).
+
+    Raises:
+        FileNotFoundError: If the simulated data or the refits are missing.
+    """
     output_dir = results_path(study, 'parameter_recovery')
     os.makedirs(output_dir, exist_ok=True)
     cache = os.path.join(output_dir, 'models.pkl')
@@ -190,19 +170,23 @@ def load_models(study, recompute=False):
         with open(cache, 'rb') as file:
             return pickle.load(file)
 
-    generators = pd.read_csv(os.path.join(ROOT, DEFAULT_DATA_DIR, 'generators.csv'))
+    path_data = dataset_path(DATA_DIR, study, 'spice')
+    refit_paths = sorted((path.replace('.json', '.pkl') for path in glob(os.path.join(RUNS_DIR, study, f'spice_{study}_simspice_rs*.json'))),
+                         key=checkpoint_seed)
+    if not (os.path.exists(path_data) and refit_paths):
+        raise FileNotFoundError('no simulated dataset or no refits: run model_identification/ first')
+    generators = pd.read_csv(os.path.join(DATA_DIR, 'generators.csv'))
     generator = generators[(generators['study'] == study) & (generators['generator'] == 'spice')].iloc[0]
-    load, _ = model_setup(study, 'spice')
-    train, _ = simulated_splits(study, 'spice', os.path.join(ROOT, DEFAULT_DATA_DIR))
+    train, _ = load_study(study, path_data)
 
-    estimator = load(os.path.join(ROOT, generator['checkpoint']))
+    estimator = load_model(study, 'spice', os.path.join(ROOT, generator['checkpoint']), train)
     member = int(generator['member'])
     truth = member_matrices(estimator, member)
     truth_effects = {module: values[member] for module, values in term_effect_sizes(estimator, train).items()}
 
     refits, refit_effects = [], []
-    for path in fit_paths(os.path.join(ROOT, DEFAULT_RUNS_DIR), study, 'spice', 'spice'):
-        estimator = load(str(path))
+    for path in refit_paths:
+        estimator = load_model(study, 'spice', path, train)
         effects = term_effect_sizes(estimator, train)
         presence = {module: estimator.model.sindy_coefficients_presence[module][:, :, 0].cpu().numpy() > 0 for module in effects}
         refits.append(get_module_matrices(estimator))
@@ -217,12 +201,31 @@ def load_models(study, recompute=False):
 
 # ── Term cells ──────────────────────────────────────────────────────
 
-def signed_presence(matrices, sign):
+def signed_presence(matrices: dict, sign: int) -> np.ndarray:
+    """Which participants have a term with this sign?
+
+    Args:
+        matrices (dict, (P, n_terms) entries): Equations of one module.
+        sign (int): +1 or -1.
+
+    Returns:
+        present (np.ndarray, bool, (P, n_terms)): Presence with this sign.
+    """
     return (matrices['presence'] > 0) & (np.sign(matrices['values']) == sign)
 
 
-def term_cells(study, models):
-    """All participant x signed term cells that the generator has or the seeds' vote recovers."""
+def term_cells(study: str, models: dict) -> pd.DataFrame:
+    """Compare true and recovered terms: one row per participant and signed term that the generator has or at least
+    VOTES seeds recover.
+
+    Args:
+        study (str): Name of the study.
+        models (dict): Result of ``load_models``.
+
+    Returns:
+        cells (pd.DataFrame, one row per participant and signed term): 'true' and 'found' (bool), coefficients, effect
+            sizes and prevalence (share of participants with the term) of both sides.
+    """
     rows = []
     for module, truth in models['truth'].items():
         for sign, label in ((1, '+'), (-1, '-')):
@@ -250,8 +253,16 @@ def term_cells(study, models):
     return cells
 
 
-def metric_cells(cells, metric):
-    """The cells a metric is computed on, with the bin variables and the outcome of that metric."""
+def metric_cells(cells: pd.DataFrame, metric: str) -> pd.DataFrame:
+    """Cells a metric is computed on, with the bin variables and the outcome of that metric.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+        metric (str): 'precision' (over the recovered terms) or 'recall' (over the true terms).
+
+    Returns:
+        selected (pd.DataFrame, rows of `cells`): With 'effect', 'prevalence' (of the metric's side) and 'hit' (0/1).
+    """
     select, outcome, source = ('found', 'true', 'found') if metric == 'precision' else ('true', 'found', 'true')
     selected = cells[cells[select]].copy()
     selected['effect'] = selected[f'effect_{source}']
@@ -260,17 +271,43 @@ def metric_cells(cells, metric):
     return selected
 
 
-def percentile_bin(values, n_bins):
+def percentile_bin(values: pd.Series, n_bins: int) -> pd.Series:
+    """Sort values into bins with equally many values.
+
+    Args:
+        values (pd.Series, (n,)): Values.
+        n_bins (int): Number of bins.
+
+    Returns:
+        bins (pd.Series, int, (n,)): Bin of every value.
+    """
     return np.floor(n_bins * (values.rank(method='first') - 1) / len(values)).astype(int)
 
 
-def prevalence_bin(values, n_bins):
+def prevalence_bin(values: pd.Series, n_bins: int) -> pd.Series:
+    """Sort shares into equally wide bins.
+
+    Args:
+        values (pd.Series, (n,)): Shares in [0, 1].
+        n_bins (int): Number of bins.
+
+    Returns:
+        bins (pd.Series, int, (n,)): Bin of every value; 1 belongs to the last bin.
+    """
     return np.minimum(np.floor(values * n_bins + 1e-9).astype(int), n_bins - 1)
 
 
 # ── Tables ──────────────────────────────────────────────────────────
 
-def overall_table(cells):
+def overall_table(cells: pd.DataFrame) -> pd.DataFrame:
+    """Precision and recall per study.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``, one or several studies.
+
+    Returns:
+        table (pd.DataFrame, one row per study): Numbers of true and recovered terms, precision and recall.
+    """
     rows = []
     for study, group in cells.groupby('study', sort=False):
         hits = (group['true'] & group['found']).sum()
@@ -279,8 +316,17 @@ def overall_table(cells):
     return pd.DataFrame(rows)
 
 
-def binned_table(cells, by):
-    """Precision and recall per study and bin of `by` ('effect' or 'prevalence')."""
+def binned_table(cells: pd.DataFrame, by: str) -> pd.DataFrame:
+    """Precision and recall per study and bin.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+        by (str): Variable of the bins: 'effect' (percentiles within the study) or 'prevalence'.
+
+    Returns:
+        table (pd.DataFrame, one row per metric, study and bin): Value, numbers of cells and terms, range of the effect
+            sizes.
+    """
     tables = []
     for metric in METRICS:
         selected = metric_cells(cells, metric)
@@ -295,7 +341,16 @@ def binned_table(cells, by):
     return pd.concat(tables, ignore_index=True)
 
 
-def grid_cells(cells, metric):
+def grid_cells(cells: pd.DataFrame, metric: str) -> pd.DataFrame:
+    """Cells of a metric with their bins of effect size (within the study) and prevalence.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+        metric (str): 'precision' or 'recall'.
+
+    Returns:
+        selected (pd.DataFrame, rows of `cells`): With 'effect_percentile', 'effect_bin' and 'prevalence_bin'.
+    """
     selected = metric_cells(cells, metric)
     selected['effect_percentile'] = selected.groupby('study')['effect'].rank(method='first', pct=True)
     selected['effect_bin'] = selected.groupby('study')['effect'].transform(lambda values: percentile_bin(values, N_GRID_BINS))
@@ -303,28 +358,62 @@ def grid_cells(cells, metric):
     return selected
 
 
-def grid_table(cells):
-    """Precision and recall per study, prevalence bin and effect-size quintile."""
+def grid_table(cells: pd.DataFrame) -> pd.DataFrame:
+    """Precision and recall per study, bin of prevalence and quintile of effect size.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+
+    Returns:
+        grid (pd.DataFrame, one row per metric, study, prevalence bin and effect bin): Value and numbers of cells and
+            terms.
+    """
     tables = [grid_cells(cells, metric).groupby(['study', 'prevalence_bin', 'effect_bin'], sort=False).agg(
         value=('hit', 'mean'), n_cells=('hit', 'size'), n_terms=('term_id', 'nunique')).reset_index().assign(metric=metric)
         for metric in METRICS]
     return pd.concat(tables, ignore_index=True)
 
 
-def across_studies_table(grid):
-    """Mean, SD and range over the studies with enough terms in a cell; only cells with enough studies."""
+def across_studies_table(grid: pd.DataFrame) -> pd.DataFrame:
+    """Mean, SD and range over studies per cell of the grid; studies with too few terms in a cell and cells with too few
+    studies are left out.
+
+    Args:
+        grid (pd.DataFrame, one row per metric, study, prevalence bin and effect bin): Table of ``grid_table``.
+
+    Returns:
+        table (pd.DataFrame, one row per metric, prevalence bin and effect bin): Columns mean, sd, minimum, maximum and
+            n_studies.
+    """
     grid = grid[grid['n_terms'] >= MIN_TERMS_PER_CELL]
     table = grid.groupby(['metric', 'prevalence_bin', 'effect_bin'])['value'].agg(
         mean='mean', sd='std', minimum='min', maximum='max', n_studies='count').reset_index()
     return table[table['n_studies'] >= MIN_STUDIES_PER_CELL]
 
 
-def standardized(values):
+def standardized(values: pd.Series) -> pd.Series:
+    """z-scores.
+
+    Args:
+        values (pd.Series, (n,)): Values.
+
+    Returns:
+        z (pd.Series, (n,)): z-scores; 0 without variance.
+    """
     return (values - values.mean()) / values.std() if values.std() > 0 else values * 0
 
 
-def regression_table(cells):
-    """Per study and metric: hit ~ effect percentile + prevalence (logistic, z-scored, SEs clustered by term)."""
+def regression_table(cells: pd.DataFrame) -> pd.DataFrame:
+    """Logistic regression of a hit on effect size (percentile) and prevalence, both z-scored, with standard errors
+    clustered by term.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+
+    Returns:
+        table (pd.DataFrame, one row per metric and study): Odds ratios and p values; NaN if all outcomes or prevalences
+            are equal.
+    """
     rows = []
     for metric in METRICS:
         selected = grid_cells(cells, metric)
@@ -344,8 +433,16 @@ def regression_table(cells):
     return pd.DataFrame(rows)
 
 
-def correlation_table(cells):
-    """Per study: Spearman correlation over the generator's terms of prevalence and median effect size of the carriers."""
+def correlation_table(cells: pd.DataFrame) -> pd.DataFrame:
+    """Spearman correlation over the generator's terms between their prevalence and the median effect size of their
+    carriers.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+
+    Returns:
+        table (pd.DataFrame, one row per study): Number of terms, rho and p.
+    """
     rows = []
     for study, group in cells[cells['true']].groupby('study', sort=False):
         terms = group.groupby('term_id').agg(prevalence=('prevalence_true', 'first'), effect=('effect_true', 'median'))
@@ -357,7 +454,14 @@ def correlation_table(cells):
 # ── Figures ─────────────────────────────────────────────────────────
 
 
-def style_heatmap(ax, n_rows, n_columns):
+def style_heatmap(ax: plt.Axes, n_rows: int, n_columns: int):
+    """White lines between the cells of a heatmap, no ticks and spines.
+
+    Args:
+        ax (plt.Axes): Axes of the heatmap.
+        n_rows (int): Number of rows.
+        n_columns (int): Number of columns.
+    """
     ax.set_xticks(np.arange(-0.5, n_columns), minor=True)
     ax.set_yticks(np.arange(-0.5, n_rows), minor=True)
     ax.grid(which='minor', color='white', linewidth=1.5)
@@ -366,20 +470,31 @@ def style_heatmap(ax, n_rows, n_columns):
         side.set_visible(False)
 
 
-def save_figure(fig, path):
-    for extension in ('pdf', 'png'):
-        fig.savefig(f'{path}.{extension}', dpi=200, bbox_inches='tight')
-    plt.close(fig)
+def study_ticks(ax: plt.Axes, studies: list[str]):
+    """Write the labels of the studies on the x-axis.
 
-
-def study_ticks(ax, studies):
+    Args:
+        ax (plt.Axes): Axes.
+        studies (list[str], n_studies entries): Names of the studies.
+    """
     ax.set_xticks(range(len(studies)))
-    ax.set_xticklabels([LABELS[study] for study in studies], rotation=45, ha='right', rotation_mode='anchor', fontsize=8)
+    ax.set_xticklabels([STUDIES[study].label for study in studies], rotation=45, ha='right', rotation_mode='anchor', fontsize=8)
 
 
-def plot_binned(table, studies, bin_labels, bin_titles, title, path, show_terms=False, bins_on_x=False):
-    """Precision and recall per study and bin; bins on the y-axis and studies on the x-axis, or the reverse with
-    `bins_on_x`. Annotated and _clean."""
+def plot_binned(table: pd.DataFrame, studies: list[str], bin_labels: list[str], bin_titles: dict[str, str], title: str,
+                path: str, show_terms: bool = False, bins_on_x: bool = False):
+    """Draw precision and recall per study and bin; annotated and _clean.
+
+    Args:
+        table (pd.DataFrame, one row per metric, study and bin): Table of ``binned_table``.
+        studies (list[str], n_studies entries): Order of the studies.
+        bin_labels (list[str], n_bins entries): Labels of the bins.
+        bin_titles (dict[str, str]): Title of the axis with the bins, per metric.
+        title (str): Title of the figure.
+        path (str): Path of the figure without extension.
+        show_terms (bool): Also write the number of terms.
+        bins_on_x (bool): Bins on the x-axis and studies on the y-axis instead of the reverse.
+    """
     cmap = rate_cmap()
     n_bins = len(bin_labels)
     if bins_on_x:
@@ -401,7 +516,7 @@ def plot_binned(table, studies, bin_labels, bin_titles, title, path, show_terms=
                 ax.set_xticks(range(n_bins))
                 ax.set_xticklabels(bin_labels, rotation=45, ha='right', rotation_mode='anchor', fontsize=8.5)
                 ax.set_yticks(range(len(studies)))
-                ax.set_yticklabels([LABELS[study].replace('\n', ' ') for study in studies], fontsize=8.5)
+                ax.set_yticklabels([STUDIES[study].label.replace('\n', ' ') for study in studies], fontsize=8.5)
                 style_heatmap(ax, len(studies), n_bins)
             else:
                 study_ticks(ax, studies)
@@ -418,13 +533,30 @@ def plot_binned(table, studies, bin_labels, bin_titles, title, path, show_terms=
         save_figure(fig, path if annotated else f'{path}_clean')
 
 
-def grid_matrix(table, column):
-    """(effect quintile, prevalence bin): effect size on the y-axis, prevalence on the x-axis."""
+def grid_matrix(table: pd.DataFrame, column: str) -> np.ndarray:
+    """Arrange one column of the grid as a matrix.
+
+    Args:
+        table (pd.DataFrame, one row per effect bin and prevalence bin): Rows of one metric (and study).
+        column (str): Column to arrange.
+
+    Returns:
+        matrix (np.ndarray, float, (N_GRID_BINS, N_GRID_BINS)): Effect bins as rows, prevalence bins as columns; NaN for
+            missing cells.
+    """
     return table.pivot(index='effect_bin', columns='prevalence_bin', values=column).reindex(
         index=range(N_GRID_BINS), columns=range(N_GRID_BINS)).to_numpy(float)
 
 
-def style_grid_axis(ax, annotated, x_title, rotate=False):
+def style_grid_axis(ax: plt.Axes, annotated: bool, x_title: str, rotate: bool = False):
+    """Write the labels of a grid's axes.
+
+    Args:
+        ax (plt.Axes): Axes.
+        annotated (bool): Also write the titles of the axes.
+        x_title (str): Title of the x-axis.
+        rotate (bool): Rotate the labels of the x-axis.
+    """
     ax.set_xticks(range(N_GRID_BINS))
     if rotate:
         ax.set_xticklabels(percent_labels(N_GRID_BINS), fontsize=7.5, rotation=45, ha='right', rotation_mode='anchor')
@@ -441,8 +573,14 @@ GRID_X_TITLES = {'precision': "participants carrying the term\n(recovered model'
                  'recall': "participants carrying the term\n(generator's prevalence and effect size)"}
 
 
-def plot_grid_per_study(grid, studies, path):
-    """Prevalence x effect size per study: precision (first row) and recall (second row)."""
+def plot_grid_per_study(grid: pd.DataFrame, studies: list[str], path: str):
+    """Draw prevalence x effect size per study: precision (first row) and recall (second row); annotated and _clean.
+
+    Args:
+        grid (pd.DataFrame, one row per metric, study, prevalence bin and effect bin): Table of ``grid_table``.
+        studies (list[str], n_studies entries): Order of the studies.
+        path (str): Path of the figure without extension.
+    """
     cmap = rate_cmap()
     for annotated in (True, False):
         fig, axes = plt.subplots(2, len(studies), figsize=(2.9 * len(studies) + 1.2, 7), constrained_layout=True, squeeze=False)
@@ -459,7 +597,7 @@ def plot_grid_per_study(grid, studies, path):
                 style_grid_axis(ax, annotated and column == 0, f'{TITLES[metric]}: {GRID_X_TITLES[metric]}', rotate=True)
                 style_heatmap(ax, N_GRID_BINS, N_GRID_BINS)
                 if annotated and row == 0:
-                    ax.set_title(LABELS[study], fontsize=8.5)
+                    ax.set_title(STUDIES[study].label, fontsize=8.5)
         colorbar = fig.colorbar(image, ax=axes, shrink=0.6, pad=0.01)
         if annotated:
             colorbar.set_label('score')
@@ -467,8 +605,14 @@ def plot_grid_per_study(grid, studies, path):
         save_figure(fig, path if annotated else f'{path}_clean')
 
 
-def plot_across_studies(grid, path):
-    """One panel per metric: colour = mean over studies, text = mean ± SD, dots = the individual studies on a 0-1 scale."""
+def plot_across_studies(grid: pd.DataFrame, path: str):
+    """Draw one panel per metric: colour = mean over studies, text = mean ± SD, dots = the single studies on a scale
+    from 0 to 1; annotated and _clean.
+
+    Args:
+        grid (pd.DataFrame, one row per metric, study, prevalence bin and effect bin): Table of ``grid_table``.
+        path (str): Path of the figure without extension.
+    """
     cmap = rate_cmap()
     grid = grid[grid['n_terms'] >= MIN_TERMS_PER_CELL]
     for annotated in (True, False):
@@ -508,8 +652,13 @@ def plot_across_studies(grid, path):
         save_figure(fig, path if annotated else f'{path}_clean')
 
 
-def plot_mean_sd(across, path):
-    """Mean over studies (first row) and SD between studies (second row)."""
+def plot_mean_sd(across: pd.DataFrame, path: str):
+    """Draw the mean over studies (first row) and the SD between studies (second row); annotated and _clean.
+
+    Args:
+        across (pd.DataFrame, one row per metric, prevalence bin and effect bin): Table of ``across_studies_table``.
+        path (str): Path of the figure without extension.
+    """
     rows = (('mean', 'mean across studies', rate_cmap(), 1), ('sd', 'SD across studies', rate_cmap(), 0.5))
     for annotated in (True, False):
         fig, axes = plt.subplots(2, 2, figsize=(11.8, 9.4), constrained_layout=True)
@@ -543,8 +692,19 @@ PREVALENCE_TITLES = {'precision': 'participants given the term by the recovered 
                        'recall': 'participants carrying the term in the generator'}
 
 
-def write_results(cells, studies, output_dir):
-    """Every table and figure for the given studies; the analyses of individual differences skip group models."""
+def write_results(cells: pd.DataFrame, studies: list[str], output_dir: str) -> pd.DataFrame | None:
+    """Write every table and figure for the given studies; the analyses of individual differences leave out group
+    models.
+
+    Args:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``, one or several studies.
+        studies (list[str], n_studies entries): Order of the studies.
+        output_dir (str): Folder of the results.
+
+    Returns:
+        grid (pd.DataFrame | None, one row per metric, study, prevalence bin and effect bin): Table of ``grid_table``;
+            None if there are only group models.
+    """
     os.makedirs(output_dir, exist_ok=True)
     overall_table(cells).to_csv(os.path.join(output_dir, 'recovery_overall.csv'), index=False)
 
@@ -559,7 +719,7 @@ def write_results(cells, studies, output_dir):
                 'Term recovery by share of participants carrying the term (brackets: number of terms)',
                 os.path.join(output_dir, 'figure_recovery_by_prevalence'), show_terms=True, bins_on_x=True)
 
-    individual = [study for study in studies if study not in GROUP_STUDIES]
+    individual = [study for study in studies if not STUDIES[study].group_model]
     if not individual:
         return None
     cells = cells[cells['study'].isin(individual)]
@@ -571,29 +731,32 @@ def write_results(cells, studies, output_dir):
     return grid
 
 
-def main():
+def run_study(study: str, recompute: bool = False) -> pd.DataFrame:
+    """Recovery analysis of one study; writes its results.
+
+    Args:
+        study (str): Name of the study.
+        recompute (bool): Load the models again instead of using models.pkl.
+
+    Returns:
+        cells (pd.DataFrame, one row per participant and signed term): Table of ``term_cells``.
+    """
+    cells = term_cells(study, load_models(study, recompute))
+    write_results(cells, [study], results_path(study, 'parameter_recovery'))
+    return cells
+
+
+if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--studies', nargs='+', default=None, help='default: all; the across-study results need all studies')
+    parser.add_argument('studies', nargs='*', help='study names (default: all, with the across-study results)')
     parser.add_argument('--recompute', action='store_true', help='ignore the cached models')
     args = parser.parse_args()
-    all_studies = ordered_studies()
-    studies = [study for study in all_studies if args.studies is None or study in args.studies]
+    cells = run_studies(partial(run_study, recompute=args.recompute), args.studies or ordered_studies())
 
-    all_cells = []
-    for study in studies:
-        cells = term_cells(study, load_models(study, args.recompute))
-        write_results(cells, [study], results_path(study, 'parameter_recovery'))
-        all_cells.append(cells)
-        print(f'{study}: done', flush=True)
-
-    if studies == all_studies:
-        grid = write_results(pd.concat(all_cells, ignore_index=True), studies, OUTPUT_ACROSS)
+    if not args.studies:
+        grid = write_results(pd.concat(cells.values(), ignore_index=True), list(cells), OUTPUT_ACROSS)
         across = across_studies_table(grid)
         across.to_csv(os.path.join(OUTPUT_ACROSS, 'recovery_by_prevalence_effect_across_studies.csv'), index=False)
         plot_across_studies(grid, os.path.join(OUTPUT_ACROSS, 'figure_prevalence_effect_across_studies'))
         plot_mean_sd(across, os.path.join(OUTPUT_ACROSS, 'figure_prevalence_effect_mean_sd'))
         print(f'Across studies: {OUTPUT_ACROSS}')
-
-
-if __name__ == '__main__':
-    main()

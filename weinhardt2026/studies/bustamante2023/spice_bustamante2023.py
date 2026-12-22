@@ -1,55 +1,48 @@
-import pandas as pd
+"""bustamante2023 (patch foraging): the SPICE model.
+
+The architecture of the bandit studies (dezfouli2019, eckstein2026, ganesh2024a). Only the harvest item carries a value; the
+exit item stays at 0 as the reference point (as in the MVT). Harvesting takes the role of "chosen" and exiting the role of
+"not chosen" for the harvest value. The leave threshold depends on the block's effort condition (travel task x effort
+level), as the fixed per-condition MVT threshold in Bustamante et al. (2023, Eqs. 2-5): its SINDy terms b0 + b1*is_msit +
+b2*is_high + b3*is_msit*is_high are the four condition thresholds, with b2 the extra cost of high-effort travel.
+"""
+
 import torch
 
-from spice import BaseModel
-from spice import SpiceConfig
+from spice import BaseModel, SpiceConfig
+from weinhardt2026.studies.bustamante2023.data_bustamante2023 import ADDITIONAL_INPUTS
 
 
-# RL architecture shared with the bandit studies (dezfouli2019, eckstein2026, ganesh2024a).
-# Only the harvest item carries a value; the exit item stays at 0 as the reference point (as in the MVT).
-# Harvesting takes the role of "chosen" and exiting the role of "not chosen" for the harvest value.
-# The leave threshold depends on the block's effort condition (travel task x effort level), as the fixed
-# per-condition MVT threshold in Bustamante et al. (2023, Eqs. 2-5): its SINDy terms b0 + b1*is_msit + b2*is_high
-# + b3*is_msit*is_high are the four condition thresholds, with b2 the extra cost of high-effort travel.
+BINARY_SIGNALS = ('choice[t]', 'is_msit', 'is_high')    # 0/1 inputs: their squares are left out of the equations
+
+
 CONFIG = SpiceConfig(
     discovered_modules={
         'value_reward_chosen': ['reward[t]'],
         'value_reward_not_chosen': [],
         'value_choice': ['choice[t]'],
         'leave_threshold': ['is_msit', 'is_high'],
-        # 'value_choice_chosen': [],
-        # 'value_choice_not_chosen': [],
-        # 'value_reward_environment': ['reward[t]'],
     },
     memory_state={
         'value_reward': 0,
         'value_choice': 0,
         'leave_threshold': 0,       # per-trial leave threshold (reset each trial)
-        # 'value_reward_environment': None,
     },
-    additional_inputs=('harvest_duration', 'travel_duration', 'is_msit', 'is_high'),
+    additional_inputs=ADDITIONAL_INPUTS,
 )
-
-
-BINARY_SIGNALS = ['choice[t]', 'is_msit', 'is_high']
-
-
-def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """The block's effort condition as binary inputs (participants knew it from the background colour):
-    is_msit = cognitive travel task (MSIT) vs. physical (button pressing), is_high = high vs. low effort level."""
-    df['is_msit'] = (df['travelTask'] == 'MSIT').astype(float)
-    df['is_high'] = (df['effort_level'] == 'high').astype(float)
-    return df
 
 
 class SpiceModel(BaseModel):
 
     def __init__(self, **kwargs):
+        """Create the participant embedding and the modules.
+
+        Args:
+            **kwargs (Any): Arguments of ``BaseModel``.
+        """
         super().__init__(**kwargs)
 
-        self.participant_embedding = self.setup_embedding(
-            num_embeddings=self.n_participants, dropout=self.dropout,
-        )
+        self.participant_embedding = self.setup_embedding(num_embeddings=self.n_participants)
 
         # leave_threshold: stateless (reset each trial), a function of the block's effort condition only
         self.setup_module(key_module='leave_threshold', include_state=False)
@@ -59,26 +52,21 @@ class SpiceModel(BaseModel):
         for module in ('value_reward_chosen', 'value_reward_not_chosen', 'value_choice'):
             self.setup_module(key_module=module, include_bias=False)
 
-        self.preprocess_coefficients()
-        
-    def preprocess_coefficients(self):
-        """Zero out SINDy terms that are structurally redundant for binary indicators.
+        self.mask_redundant_terms(BINARY_SIGNALS)
 
-        Binary indicators satisfy x^2 = x, so the squared term duplicates the linear one.
-        Two indicators of the same mutually exclusive group satisfy x_i * x_j = 0.
+    def forward(self, inputs: torch.Tensor,
+                state: dict[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Run the model over all trials.
+
+        Args:
+            inputs (torch.Tensor, float, (B, T, 1, F) or (E, B, T, 1, F)): Input features, xs of a SpiceDataset.
+            state (dict[str, torch.Tensor] | None, (1, E, B, I) per state): Memory states to start from. None: initial
+                states.
+
+        Returns:
+            logits (torch.Tensor, float, (E, B, T, 1, 2)): Logits of harvest and exit.
+            state (dict[str, torch.Tensor], float, (1, E, B, I) per state): Memory states after the last trial.
         """
-        candidate_terms = self.get_candidate_terms()
-        for module in self.get_modules():
-            control_signals = self.spice_config.discovered_modules[module]
-            binary_signals = [s for s in control_signals if s in BINARY_SIGNALS]
-            for index_term, term in enumerate(candidate_terms[module]):
-                factors = term.split('*')
-                redundant = any(signal + '^2' in factors for signal in binary_signals)
-                if redundant:
-                    self.sindy_coefficients_presence[module][..., index_term] = 0
-                    self.sindy_coefficients_prior_mask[module][..., index_term] = 0
-
-    def forward(self, inputs, state=None):
         spice_signals = self.init_forward_pass(inputs, state)
 
         participant_embedding = self.participant_embedding(spice_signals.participant_ids)
@@ -114,16 +102,6 @@ class SpiceModel(BaseModel):
                 participant_embedding=participant_embedding,
             )
 
-            # --- ENVIRONMENT REWARD UPDATES (not reset on exit; MVT opportunity cost) ---
-            # self.call_module(
-            #     key_module='value_reward_environment',
-            #     key_state='value_reward_environment',
-            #     action_mask=harvested,
-            #     inputs=(rewards[trial],),
-            #     participant_index=spice_signals.participant_ids,
-            #     participant_embedding=participant_embedding,
-            # )
-
             # --- CHOICE VALUE UPDATES (continuation) ---
             self.call_module(
                 key_module='value_choice',
@@ -133,22 +111,6 @@ class SpiceModel(BaseModel):
                 participant_index=spice_signals.participant_ids,
                 participant_embedding=participant_embedding,
             )
-            
-            # self.call_module(
-            #     key_module='value_choice_chosen',
-            #     key_state='value_choice',
-            #     action_mask=harvested,
-            #     participant_index=spice_signals.participant_ids,
-            #     participant_embedding=participant_embedding,
-            # )
-
-            # self.call_module(
-            #     key_module='value_choice_not_chosen',
-            #     key_state='value_choice',
-            #     action_mask=exited,
-            #     participant_index=spice_signals.participant_ids,
-            #     participant_embedding=participant_embedding,
-            # )
 
             # --- LEAVE THRESHOLD (effort condition of the block; harvest item only, reset each trial) ---
             self.state['leave_threshold'] = torch.zeros_like(self.state['leave_threshold'])
@@ -169,7 +131,6 @@ class SpiceModel(BaseModel):
                 + self.state['value_reward']
                 + self.state['value_choice']
                 - self.state['leave_threshold']
-                # + self.state['value_reward_environment']
             )
 
         spice_signals = self.post_forward_pass(spice_signals)

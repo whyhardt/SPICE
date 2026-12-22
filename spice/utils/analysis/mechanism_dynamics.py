@@ -1,399 +1,544 @@
-"""Mechanism dynamics: every mechanism's equation as a function, in one figure, one row per mechanism (M1, M2, ...).
+"""Dynamics of one tree of the mechanism forest (core 1): what each module does under its core and under the changes of
+every top-level row.
 
-A carrier's equation is its module's consensus equation: every signed term it carries in >= `votes` seeds, with the
-median coefficient over the seeds that give it that term with that sign. The typical equation of a mechanism takes,
-per term, the median coefficient over all its carriers (0 where a carrier lacks the term).
+One line of panels per module, one panel per input level. A module whose own state h is among its terms adds its
+equation to the state: h(t+1) = h(t) + sum of terms. Its panels are return maps, h(t+1) against h(t) at fixed inputs; where
+a curve crosses the diagonal the state stays put (filled dot: it returns there, open dot: it moves away). Any other module
+outputs the sum of its terms, drawn against one input or per condition.
 
-Stateful modules (the module's own state h is in its library) update residually, h_{t+1} = h_t + sum_k c_k term_k:
-at fixed inputs this is a return map f(h) = h + g(h), g a polynomial in h. Its fixed points solve g(h*) = 0; one is
-stable when |f'(h*)| < 1 (monotone for f' >= 0, oscillating below 0), with half-life ln 0.5 / ln |f'(h*)| updates.
-One panel per input level (`levels[module]`: [({input: value}, label)]; default: all inputs 0): carriers' maps thin,
-the typical map bold, the diagonal dashed, a cobweb from h_0 = 0, fixed points (filled = stable; small dots: the
-carriers' stable ones).
+    dashed        the core
+    coloured      top-level rows of the tree that change this module: their complete equation (core + changes)
+    grey, thin    every participant's own equation
 
-Stateless modules (no state in the library, h = sum_k c_k term_k of the current inputs) get one panel: h over one
-input (`levels[module]` = dict(input=, range=(lo, hi), xlabel=, series=[({other inputs}, label)])) or over discrete
-conditions (dict(conditions=[({inputs}, label)])); default: h over the module's first input in [0, 1].
-
-Inputs not set by a level are held at `fixed` (default 0).
-
-A row may also compare several carrier groups (``plot_dynamics``; e.g. the carriers of a term with either sign): one
-typical curve per group in its own colour, the carriers' thin curves in the same colour, no cobweb.
-
-Written: figure_mechanism_dynamics (annotated: row labels, panel titles, fixed points; `clean`: marks, axes and tick
-labels only) and mechanism_dynamics.csv (per mechanism and level: typical equation, fixed points, carrier counts).
+`levels` {module: setting} says at which inputs the panels are drawn; inputs not named are 0:
+    module with a state      [({input: value}, label), ...]                                      one panel each
+    module without a state   dict(input=, range=(low, high), xlabel=, series=[(inputs, label)])  one panel per series
+                             dict(conditions=[({input: value}, label), ...])                     one panel, one point each
+    default                  all inputs 0 / output against the first input in [0, 1]
 """
 
-import textwrap
+from typing import Callable, Iterable
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
-from spice.utils.analysis.coefficient_betas import consensus_presence
-from spice.utils.analysis.equation_discovery import save_figure
-from spice.utils.plotting import EMPTY_COLOR, palette_colors
+from spice.utils.analysis.mechanism_tree import Row, Tree, mean_coefficient, row_equation
+from spice.utils.plotting import EMPTY_COLOR, palette_colors, save_figure
 
-PANEL = 3.0             # inches per panel
-COBWEB_STEPS = 12
-MAX_RANGE = 10.         # return maps are drawn on at most [-10, 10]
-CARRIER_COLOR = '#80cbb7'
-TYPICAL_COLOR = '#25a983'
-INK, MUTE = '#1f3b47', '#5f6b70'
+PANEL = (2.5, 2.9)      # inches per panel: square axes plus the labels
+MAX_STATE = 10.         # the model clips states and outputs to [-10, 10]
+INK = '#1f3b47'
 
 
-# ── Equations ───────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Equations
+# ---------------------------------------------------------------------------
 
-def factors(term):
-    """'a^2*b' -> [('a', 2), ('b', 1)]; '1' -> []."""
+def factors(term: str) -> list[tuple[str, int]]:
+    """Split a term into its factors: 'a^2*b' -> [('a', 2), ('b', 1)]; '1' -> [].
+
+    Args:
+        term (str): Term name.
+
+    Returns:
+        pairs (list[tuple[str, int]]): (name, power) of every factor.
+    """
     if term == '1':
         return []
-    out = []
+    pairs = []
     for factor in term.split('*'):
         name, _, power = factor.partition('^')
-        out.append((name, int(power or 1)))
-    return out
+        # without '^' the power is 1
+        pairs.append((name, int(power or 1)))
+    return pairs
 
 
-def is_stateful(module, library):
-    """The module's own state is one of its terms' factors."""
-    return any(name == module for term in library for name, _ in factors(term))
+def module_inputs(module: str, library: list[str]) -> list[str]:
+    """List the inputs of a module (every factor that is not its state).
+
+    Args:
+        module (str): Module, also the name of its state.
+        library (list[str]): Names of its terms.
+
+    Returns:
+        inputs (list[str]): Input names in library order.
+    """
+    inputs = []
+    for term in library:
+        for name, _ in factors(term):
+            if name != module and name not in inputs:
+                inputs.append(name)
+    return inputs
 
 
-def module_inputs(module, library):
-    """The module's inputs in library order (every factor that is not its state)."""
-    return list(dict.fromkeys(name for term in library for name, _ in factors(term) if name != module))
+def has_state(module: str, library: list[str]) -> bool:
+    """Check whether the module's own state is among its terms.
+
+    Args:
+        module (str): Module, also the name of its state.
+        library (list[str]): Names of its terms.
+
+    Returns:
+        found (bool): True if one of the terms contains the state.
+    """
+    for term in library:
+        if module in dict(factors(term)):
+            return True
+    return False
 
 
-def carrier_equation(matrices_per_seed, consensus, module, participant):
-    """{term: coefficient} of one participant: its consensus terms, each with the median coefficient over the seeds
-    that give it the term with the consensus sign."""
-    terms = matrices_per_seed[0][module]['terms']
-    values = np.stack([m[module]['values'][participant] for m in matrices_per_seed])
-    present = np.stack([m[module]['presence'][participant] > 0 for m in matrices_per_seed])
-    equation = {}
-    for key, held in zip(consensus[module]['terms'], consensus[module]['presence'][participant]):
-        if not held:
-            continue
-        term, sign = key.rsplit(' (', 1)
-        column = terms.index(term)
-        same_sign = present[:, column] & ((values[:, column] > 0) if sign[0] == '+' else (values[:, column] < 0))
-        equation[term] = float(np.median(values[same_sign, column]))
-    return equation
+def split_state(term: str, module: str) -> tuple[int, str]:
+    """Separate the state from the other factors of a term: 'h^2*a' -> (2, 'a^1').
+
+    Args:
+        term (str): Term name.
+        module (str): Module, also the name of its state.
+
+    Returns:
+        state_power (int): Power of the state, 0 if the term does not contain it.
+        others (str): The other factors as a term, '1' if there are none.
+    """
+    state_power, others = 0, []
+    for name, power in factors(term):
+        if name == module:
+            state_power = power
+        else:
+            others.append(f'{name}^{power}')
+    return state_power, '*'.join(others) or '1'
 
 
-def typical_equation(equations, library):
-    """Per term the median coefficient over `equations` (0 where one lacks it); zero terms dropped."""
-    typical = {term: float(np.median([e.get(term, 0.) for e in equations])) for term in library}
-    return {term: c for term, c in typical.items() if c != 0}
+def evaluate(equation: dict[str, float], inputs: dict) -> float | np.ndarray:
+    """Compute the sum of the terms of an equation.
 
+    Args:
+        equation (dict[str, float]): {term name: coefficient}.
+        inputs (dict): {name: number or array (X,)}; inputs not named are 0.
 
-def polynomial_in_state(equation, module, inputs, degree=2):
-    """Coefficients (ascending powers of h) of g(h) = sum_k c_k term_k at fixed `inputs`."""
-    polynomial = np.zeros(degree + 1)
-    for term, coefficient in equation.items():
-        power, value = 0, coefficient
-        for name, p in factors(term):
-            if name == module:
-                power += p
-            else:
-                value *= inputs.get(name, 0.) ** p
-        polynomial[power] += value
-    return polynomial
-
-
-def evaluate(equation, inputs):
-    """sum_k c_k term_k at `inputs` ({input: value or array})."""
+    Returns:
+        total (float | np.ndarray, scalar or (X,)): The sum; an array if an input that the equation uses is one.
+    """
     total = 0.
-    for term, coefficient in equation.items():
-        value = coefficient
-        for name, p in factors(term):
-            value = value * np.asarray(inputs.get(name, 0.), dtype=float) ** p
+    for term, value in equation.items():
+        for name, power in factors(term):
+            value = value * np.asarray(inputs.get(name, 0.), dtype=float) ** power
         total = total + value
     return total
 
 
-def fixed_points(polynomial):
-    """Real roots h* of g = 0 with slope f'(h*) = 1 + g'(h*), stability and half-life; [] when g has none (a drift)."""
-    if not np.any(polynomial[1:] != 0):
+def fixed_points(equation: dict[str, float], module: str, inputs: dict[str, float]) -> list[tuple[float, bool, float]]:
+    """Find the fixed points of h(t+1) = h(t) + equation at fixed inputs.
+
+    Args:
+        equation (dict[str, float]): {term name: coefficient}.
+        module (str): Module, also the name of the state h.
+        inputs (dict[str, float]): {name: number}; inputs not named are 0.
+
+    Returns:
+        points (list[tuple[float, bool, float]]): (h, stable, half-life in updates) of every fixed point within the
+            clipping range; empty if there is none.
+    """
+    # collect the terms by their power of h: g(h) = sum_k polynomial[k] * h^k
+    by_power = {0: 0.}
+    for term, coefficient in equation.items():
+        state_power, others = split_state(term, module)
+        by_power[state_power] = by_power.get(state_power, 0.) + evaluate({others: coefficient}, inputs)
+    polynomial = np.zeros(1 + max(by_power))
+    for state_power, value in by_power.items():
+        polynomial[state_power] = value
+    # g does not depend on h: the state drifts or stays anywhere
+    if not polynomial[1:].any():
         return []
     points = []
     for root in np.roots(polynomial[::-1]):
-        if abs(root.imag) > 1e-9:
-            continue
-        h = float(root.real)
-        slope = float(1 + sum(k * polynomial[k] * h ** (k - 1) for k in range(1, len(polynomial))))
-        stable = abs(slope) < 1
-        points.append({'h': h, 'slope': slope, 'stable': bool(stable),
-                       'half_life': float(np.log(.5) / np.log(abs(slope))) if 0 < abs(slope) < 1 else None,
-                       'kind': 'stable' if 0 <= slope < 1 else 'stable, oscillating' if stable else 'unstable'})
+        if abs(root.imag) < 1e-9 and abs(root.real) <= MAX_STATE:
+            # slope of the return map there: below 1 in size, the state comes back
+            slope = 1 + np.polyval(np.polyder(polynomial[::-1]), root.real)
+            half_life = np.log(.5) / np.log(abs(slope)) if 0 < abs(slope) < 1 else np.nan
+            points.append((float(root.real), bool(abs(slope) < 1), float(half_life)))
     return points
 
 
-def classify(points):
-    if not points:
-        return 'no fixed point'
-    return 'stable' if any(p['stable'] for p in points) else 'unstable'
+def equation_text(equation: dict[str, float], module: str) -> str:
+    """Write an equation as text: '0.67 reward[t] - 0.15 h' (h: the module's state).
 
+    Args:
+        equation (dict[str, float]): {term name: coefficient}.
+        module (str): Module, also the name of its state.
 
-def equation_text(equation, module):
-    """'−0.20 + 0.67 reward[t] − 0.15 h' (state written h)."""
+    Returns:
+        text (str): The equation, '0' if it has no terms.
+    """
     parts = []
-    for term, coefficient in equation.items():
-        if abs(coefficient) < 5e-3:
-            continue
-        symbol = '' if term == '1' else '·'.join(
-            ('h' if name == module else name) + ('²' if p == 2 else f'^{p}' if p > 2 else '') for name, p in factors(term))
-        parts.append(f"{'−' if coefficient < 0 else '+'} {abs(coefficient):.2f}{(' ' + symbol) if symbol else ''}")
-    text = ' '.join(parts) if parts else '0'
-    return text[2:] if text.startswith('+ ') else text.replace('− ', '−', 1)
+    for term, value in equation.items():
+        sign = '-' if value < 0 else '+'
+        # the constant has no name
+        name = '' if term == '1' else ' ' + term.replace(module, 'h')
+        parts.append(f'{sign} {abs(value):.2f}{name}')
+    return ' '.join(parts).removeprefix('+ ') or '0'
 
 
-# ── Panels ──────────────────────────────────────────────────────────
+def top_rows(tree: Tree) -> list[Row]:
+    """Select the top-level rows of the tree.
 
-def default_setting(module, library):
-    if is_stateful(module, library):
-        return [({}, 'inputs = 0')]
-    inputs = module_inputs(module, library)
-    return dict(input=inputs[0] if inputs else None, range=(0., 1.), xlabel=inputs[0] if inputs else '')
+    Args:
+        tree (Tree): The tree.
 
-
-def stateful_rows(code, module, equations, typical, levels, fixed, group=None):
-    """Per level: the typical map's fixed points and the carriers' stability counts."""
+    Returns:
+        rows (list[Row]): Rows with depth 0.
+    """
     rows = []
-    for value, label in levels:
-        inputs = {**fixed, **value}
-        polynomial = polynomial_in_state(typical, module, inputs)
-        points = fixed_points(polynomial)
-        counts = {'stable': 0, 'unstable': 0, 'no fixed point': 0}
-        for equation in equations:
-            counts[classify(fixed_points(polynomial_in_state(equation, module, inputs)))] += 1
-        base = {'code': code, 'group': group, 'module': module, 'kind': 'stateful', 'level': label, 'n_carriers': len(equations),
-                'equation': equation_text({'1': polynomial[0], module: polynomial[1],
-                                           **{f'{module}^{k}': polynomial[k] for k in range(2, len(polynomial))}}, module),
-                'carriers_stable': counts['stable'], 'carriers_unstable': counts['unstable'],
-                'carriers_no_fixed_point': counts['no fixed point']}
-        rows += [{**base, 'fixed_point': p['h'], 'slope': p['slope'], 'stability': p['kind'],
-                  'half_life': p['half_life']} for p in points] or [{**base, 'stability': 'no fixed point'}]
+    for row in tree.rows:
+        if row.depth == 0:
+            rows.append(row)
     return rows
 
 
-def plot_return_map(ax, module, groups, inputs, limit, annotated, title):
-    """`groups`: [(label, carriers' equations, typical, colour, carrier colour)]; one group gets the cobweb from h_0 = 0
-    and the note on its stable point."""
-    states = np.linspace(-limit, limit, 400)
-    ax.plot(states, states, color=MUTE, lw=0.9, ls='--', zorder=2)
-    single = len(groups) == 1
-    for label, equations, typical, color, carrier_color in groups:
-        carrier_points = []
-        for equation in equations:
-            polynomial = polynomial_in_state(equation, module, inputs)
-            ax.plot(states, states + np.polyval(polynomial[::-1], states), color=carrier_color, lw=0.6,
-                    alpha=0.4 if single else 0.25, zorder=1)
-            carrier_points += [p['h'] for p in fixed_points(polynomial) if p['stable'] and abs(p['h']) <= limit]
-        polynomial = polynomial_in_state(typical, module, inputs)
-        update = lambda h: h + np.polyval(polynomial[::-1], h)
-        ax.plot(states, update(states), color=color, lw=2.4, zorder=3, label=label)
-        if single:
-            h, xs, ys = 0., [0.], [0.]
-            for _ in range(COBWEB_STEPS):
-                following = float(np.clip(update(h), -limit, limit))
-                xs += [h, following]
-                ys += [following, following]
-                h = following
-            ax.plot(xs, ys, color=INK, lw=0.8, zorder=4)
-            ax.plot(carrier_points, carrier_points, 'o', ms=2.5, mec='none', mfc=INK,
-                    alpha=min(0.6, 8 / max(len(carrier_points), 1)), zorder=4)
-        points = [p for p in fixed_points(polynomial) if abs(p['h']) <= limit]
-        edge = INK if single else color
-        for p in points:
-            ax.plot(p['h'], p['h'], 'o', ms=8, mec=edge, mew=1.4, mfc=edge if p['stable'] else 'white', zorder=5)
-    ax.set_xlim(-limit, limit)
-    ax.set_ylim(-limit, limit)
-    ax.set_aspect('equal')
-    if annotated:
-        ax.set_title(title, fontsize=10)
-        ax.set_xlabel('$h_t$', fontsize=10)
-        ax.set_ylabel('$h_{t+1}$', fontsize=10)
-        if single:
-            stable = [p for p in fixed_points(polynomial) if abs(p['h']) <= limit and p['stable']]
-            if stable:
-                p = stable[0]
-                minus = lambda v: f'{v:.2f}'.replace('-', '−')
-                note = f"h* = {minus(p['h'])}, f′ = {minus(p['slope'])}" + (f"\nhalf-life {p['half_life']:.1f}" if p['half_life'] else '')
-            else:
-                note = 'no stable point'
-            ax.text(0.97, 0.03, note, transform=ax.transAxes, ha='right', va='bottom', fontsize=8, color=INK)
-        else:
-            ax.legend(frameon=False, fontsize=7.5, loc='best')
+def curve_equations(tree: Tree, terms: list[tuple[str, str]], signs: np.ndarray, coefficients: np.ndarray) -> dict:
+    """Average the equations of the core and of every top-level row.
+
+    Args:
+        tree (Tree): The tree.
+        terms (list[tuple[str, str]], length T): (module, term name) of every column.
+        signs (np.ndarray, int, (P, T)): Consensus signs in {-1, 0, +1}.
+        coefficients (np.ndarray, float, (P, T)): Consensus coefficients.
+
+    Returns:
+        equations (dict): {'core' or row code: {module: {term name: mean coefficient}}}.
+    """
+    # the core: means over its members; a row: means over its own people (as in the tree figure)
+    shown = {'core': (tree.members, tree.core)}
+    for row in top_rows(tree):
+        shown[row.code] = (row.people, row_equation(row, tree.core))
+    equations = {}
+    for code, (people, equation) in shown.items():
+        equations[code] = {}
+        for term, sign in sorted(equation.items()):
+            mean = mean_coefficient(coefficients, signs, people, term, sign)
+            # NaN: the row dropped this core term, or happens to have nobody with it
+            if np.isfinite(mean):
+                module, name = terms[term]
+                equations[code].setdefault(module, {})[name] = mean
+    return equations
 
 
-def plot_stateless(ax, module, groups, setting, fixed, annotated):
-    """h over one input (curves, one per series) or over conditions; `groups` as in ``plot_return_map`` (several
-    groups: one curve each, at the first series). Returns the CSV rows' (group, label, input value, h)."""
-    values = []
-    single = len(groups) == 1
-    if 'conditions' in setting:
-        conditions = setting['conditions']
-        positions = np.arange(len(conditions))
-        for group, equations, typical, color, carrier_color in groups:
-            for equation in equations:
-                ax.plot(positions, [evaluate(equation, {**fixed, **c}) for c, _ in conditions], color=carrier_color,
-                        lw=0.6, alpha=0.4 if single else 0.25, zorder=1)
-            heights = [float(evaluate(typical, {**fixed, **c})) for c, _ in conditions]
-            ax.plot(positions, heights, '-o', color=color, lw=2.4, ms=6, mfc=INK if single else color,
-                    mec=INK if single else color, zorder=3, label=group)
-            values += [(group, label, None, h) for (_, label), h in zip(conditions, heights)]
-        ax.set_xticks(positions, [label for _, label in conditions] if annotated else [''] * len(conditions),
-                      fontsize=8, rotation=20 if annotated else 0)
-        ax.set_xlim(-0.3, len(conditions) - 0.7)
-        if annotated and not single:
-            ax.legend(frameon=False, fontsize=7.5)
+def participant_equations(module: str, terms: list[tuple[str, str]], signs: np.ndarray,
+                          coefficients: np.ndarray) -> list[dict]:
+    """Read every participant's own equation of one module.
+
+    Args:
+        module (str): The module.
+        terms (list[tuple[str, str]], length T): (module, term name) of every column.
+        signs (np.ndarray, int, (P, T)): Consensus signs in {-1, 0, +1}.
+        coefficients (np.ndarray, float, (P, T)): Consensus coefficients.
+
+    Returns:
+        equations (list[dict], length P): {term name: coefficient} of every participant.
+    """
+    equations = []
+    for person_signs, person_coefficients in zip(signs, coefficients):
+        equation = {}
+        for column, (name, term) in enumerate(terms):
+            # terms of this module that the participant has
+            if name == module and person_signs[column] != 0:
+                equation[term] = person_coefficients[column]
+        equations.append(equation)
+    return equations
+
+
+# ---------------------------------------------------------------------------
+# Panels
+# ---------------------------------------------------------------------------
+
+def module_panels(module: str, library: list[str], setting: list | dict | None) -> list[dict]:
+    """Set up the panels of a module.
+
+    Args:
+        module (str): The module.
+        library (list[str]): Names of its terms.
+        setting (list | dict | None): The module's entry of `levels` (top of this file); None: the default.
+
+    Returns:
+        panels (list[dict]): Each with inputs and label; plus input, range and xlabel (output against an input), or
+            conditions (one point each), or neither (return map).
+
+    Raises:
+        ValueError: If the setting names an input that the module does not have.
+    """
+    inputs = module_inputs(module, library)
+    panels = []
+    if has_state(module, library):
+        # return maps: one panel per level
+        for level, label in setting or [({}, 'inputs = 0')]:
+            panels.append(dict(inputs=level, label=label))
+    elif setting is None and not inputs:
+        # nothing to vary: a single point
+        panels.append(dict(inputs={}, label='', conditions=[({}, '')]))
     else:
-        name, (low, high) = setting['input'], setting['range']
-        series = setting.get('series', [({}, 'typical')])
-        if not single:
-            series = series[:1]
-        xs = np.linspace(low, high, 200)
-        for group, equations, typical, color, carrier_color in groups:
-            for equation in equations:
-                # + 0 * xs: an equation without the input evaluates to a scalar
-                ax.plot(xs, evaluate(equation, {**fixed, **series[0][0], name: xs}) + 0 * xs, color=carrier_color,
-                        lw=0.6, alpha=0.4 if single else 0.25, zorder=1)
-            styles = [(color, '-'), (INK, '--'), (MUTE, ':'), (INK, '-.')]       # series told apart by colour and dash
-            for (other, label), (line_color, dash) in zip(series, styles):
-                ax.plot(xs, evaluate(typical, {**fixed, **other, name: xs}) + 0 * xs, color=line_color, ls=dash,
-                        lw=2.4 if line_color == color else 1.8, zorder=3, label=label if single else group)
-                values += [(group, label, x, float(evaluate(typical, {**fixed, **other, name: x})))
-                           for x in (low, (low + high) / 2, high)]
-        if low < 0 < high:
-            ax.axvline(0, color=EMPTY_COLOR, lw=0.6, zorder=0)
-        if annotated:
-            xlabel = setting.get('xlabel', name)
-            ax.set_xlabel(xlabel if single else f'{xlabel}\n({series[0][1]})', fontsize=10)
-            if len(series) > 1 or not single:  # one curve needs no legend
-                ax.legend(frameon=False, fontsize=7.5 if not single else 8)
-    ax.axhline(0, color=EMPTY_COLOR, lw=0.6, zorder=0)
-    if annotated:
-        ax.set_ylabel('$h$', fontsize=10)
-        ax.set_title('stateless: h = Σ terms', fontsize=10)
-    return values
+        setting = setting or dict(input=inputs[0], range=(0., 1.))
+        if 'conditions' in setting:
+            # one panel with a point per condition
+            panels.append(dict(inputs={}, label='', **setting))
+        else:
+            # output against one input: one panel per series
+            axis = dict(input=setting['input'], range=setting['range'], xlabel=setting.get('xlabel', setting['input']))
+            for level, label in setting.get('series', [({}, '')]):
+                panels.append(dict(inputs=level, label=label, **axis))
+
+    # every input that the panels name: a misspelled one would silently count as 0
+    named = set()
+    for panel in panels:
+        named.update(panel['inputs'])
+        for level, _ in panel.get('conditions', []):
+            named.update(level)
+        if 'input' in panel:
+            named.add(panel['input'])
+    unknown = named - set(inputs)
+    if unknown:
+        raise ValueError(f'{module} has no input {sorted(unknown)}; its inputs are {inputs}')
+    return panels
 
 
-# ── Figure ──────────────────────────────────────────────────────────
+def state_limit(module: str, equations: Iterable[dict], panels: list[dict]) -> float:
+    """Find the axis limit of the return maps: the states the curves reach from 0 in 5 updates, and their fixed points.
 
-def carrier_equations(matrices_per_seed, consensus, module, terms):
-    """The equations of the participants carrying all signed `terms` of `module` by consensus (all participants for
-    no terms)."""
-    presence = consensus[module]
-    held = presence['presence'][:, [presence['terms'].index(t) for t in terms]].all(axis=1)
-    return [carrier_equation(matrices_per_seed, consensus, module, p) for p in np.flatnonzero(held)]
+    Args:
+        module (str): The module.
+        equations (Iterable[dict]): {term name: coefficient} of every curve.
+        panels (list[dict]): Its panels (``module_panels``).
+
+    Returns:
+        limit (float): Largest absolute state to show, between 1 and the clipping range.
+    """
+    reached = [1.]
+    for equation in equations:
+        for panel in panels:
+            state = 0.
+            for _ in range(5):
+                state = float(np.clip(state + evaluate(equation, {**panel['inputs'], module: state}), -MAX_STATE, MAX_STATE))
+                reached.append(1.15 * abs(state))
+            for h, _, _ in fixed_points(equation, module, panel['inputs']):
+                reached.append(1.15 * abs(h))
+    return min(max(reached), MAX_STATE)
 
 
-def add_fixed_point_key(fig):
-    """Legend above the figure: what the large dots of the return maps mean."""
-    marker = dict(marker='o', ls='none', ms=8, mec=INK, mew=1.4)
-    handles = [plt.Line2D([], [], mfc=INK, label='stable fixed point (|f′| < 1)', **marker),
-               plt.Line2D([], [], mfc='white', label='unstable fixed point', **marker),
-               plt.Line2D([], [], color=MUTE, ls='--', lw=0.9, label='$h_{t+1} = h_t$')]
-    fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False, fontsize=10)
+def panel_curve(module: str, panel: dict, limit: float) -> tuple[np.ndarray, Callable]:
+    """Prepare the curves of a panel.
+
+    Args:
+        module (str): The module.
+        panel (dict): The panel (``module_panels``).
+        limit (float): Axis limit of a return map.
+
+    Returns:
+        x (np.ndarray, (X,)): x values.
+        outputs (Callable): Function {term name: coefficient} -> y values, float (X,).
+    """
+    if 'conditions' in panel:
+        def condition_outputs(equation: dict[str, float]) -> np.ndarray:
+            """Compute the output of an equation at every condition.
+
+            Args:
+                equation (dict[str, float]): {term name: coefficient}.
+
+            Returns:
+                outputs (np.ndarray, float, (number of conditions,)): One output per condition.
+            """
+            outputs = []
+            for level, _ in panel['conditions']:
+                outputs.append(float(evaluate(equation, level)))
+            return np.array(outputs)
+        return np.arange(len(panel['conditions'])), condition_outputs
+    if 'input' in panel:
+        x = np.linspace(*panel['range'], 100)
+        output = lambda equation: evaluate(equation, {**panel['inputs'], panel['input']: x})
+    else:
+        x = np.linspace(-limit, limit, 200)
+        output = lambda equation: x + evaluate(equation, {**panel['inputs'], module: x})
+    # broadcast: an equation without the x input is a single number
+    return x, lambda equation: np.clip(np.broadcast_to(output(equation), x.shape), -MAX_STATE, MAX_STATE)
 
 
-def plot_dynamics(matrices_per_seed, rows, votes, output_path, levels=None, fixed=None, clean=False):
-    """One row per entry of `rows` ({'code', 'module', 'title' (optional row label, default the module), 'groups':
-    [(label, signed terms)]}): return maps per input level (stateful modules) or input -> h curves (stateless), with
-    one typical curve per carrier group. `levels`: module -> setting (module docstring); `fixed`: inputs held
-    constant. Returns the CSV table."""
-    levels, fixed = levels or {}, fixed or {}
-    consensus = consensus_presence(matrices_per_seed, votes)
-    table, layout = [], []
+def draw_panel(ax: plt.Axes, module: str, panel: dict, limit: float, curves: list[tuple], own_equations: list[dict],
+               clean: bool):
+    """Draw one panel.
+
+    Args:
+        ax (plt.Axes): Axes of the panel.
+        module (str): The module.
+        panel (dict): The panel (``module_panels``).
+        limit (float): Axis limit of a return map.
+        curves (list[tuple]): (row code, colour, {term name: coefficient}) of every curve, the core first.
+        own_equations (list[dict], length P): Every participant's own equation.
+        clean (bool): Without title and labels.
+    """
+    x, y = panel_curve(module, panel, limit)
+    marker = 'o' if 'conditions' in panel else None
+    # all participants at once: one column per person
+    own_curves = np.empty((len(x), len(own_equations)))
+    for person, equation in enumerate(own_equations):
+        own_curves[:, person] = y(equation)
+    ax.plot(x, own_curves, color=EMPTY_COLOR, linewidth=.5, alpha=.5, zorder=1, rasterized=True)
+    return_map = 'input' not in panel and 'conditions' not in panel
+    if return_map:
+        # on the diagonal the state does not change
+        ax.plot(x, x, color='0.5', linewidth=.8, linestyle=':', zorder=2)
+        ax.set(xlim=(-limit, limit), ylim=(-limit, limit))
+    for label, color, equation in curves:
+        core = label == 'core'
+        # the core on top, so that rows which keep it do not hide it
+        ax.plot(x, y(equation), color=color, linewidth=1.6 if core else 2.2, linestyle='--' if core else '-', marker=marker,
+                markersize=4, zorder=4 if core else 3)
+        if return_map:
+            for h, stable, _ in fixed_points(equation, module, panel['inputs']):
+                ax.plot(h, h, 'o', markersize=5.5, markeredgecolor=color, markerfacecolor=color if stable else 'white', zorder=5)
+    if 'conditions' in panel:
+        _, labels = zip(*panel['conditions'])
+        ax.set_xticks(x, labels, fontsize=7, rotation=25, ha='right')
+        ax.set_xlim(-.4, len(x) - .6)
+    # square, so that the diagonal of a return map has slope 1
+    ax.set_box_aspect(1)
+    ax.tick_params(labelsize=7)
+    ax.spines[['top', 'right']].set_visible(False)
+    if not clean:
+        ax.set_title(panel['label'], fontsize=8)
+        ax.set_xlabel('h(t)' if return_map else panel.get('xlabel', ''), fontsize=8)
+        ax.set_ylabel('h(t+1)' if return_map else 'output', fontsize=8)
+
+
+# ---------------------------------------------------------------------------
+# Table and figure
+# ---------------------------------------------------------------------------
+
+def dynamics_table(module: str, panel: dict, curves: list[tuple], counts: dict[str, int]) -> list[dict]:
+    """List the numbers behind the curves of one panel.
+
+    Args:
+        module (str): The module.
+        panel (dict): The panel (``module_panels``).
+        curves (list[tuple]): (row code, colour, {term name: coefficient}) of every curve.
+        counts (dict[str, int]): {row code: number of people}.
+
+    Returns:
+        lines (list[dict]): One line per curve and fixed point (return map), condition, or end of the input range.
+    """
+    lines = []
+    for code, _, equation in curves:
+        base = dict(row=code, people=counts[code], module=module, level=panel['label'], equation=equation_text(equation, module))
+        if 'conditions' in panel:
+            for level, label in panel['conditions']:
+                lines.append({**base, 'level': label, 'output': float(evaluate(equation, level))})
+        elif 'input' in panel:
+            for value in panel['range']:
+                output = float(evaluate(equation, {**panel['inputs'], panel['input']: value}))
+                lines.append({**base, 'input': panel['input'], 'input_value': value, 'output': output})
+        else:
+            points = fixed_points(equation, module, panel['inputs'])
+            for h, stable, half_life in points:
+                lines.append({**base, 'fixed_point': h, 'stable': stable, 'half_life': half_life})
+            # without a fixed point the equation still gets its line
+            if not points:
+                lines.append(base)
+    return lines
+
+
+def module_curves(module: str, terms: list[tuple[str, str]], rows: list[Row], equations: dict,
+                  colors: dict) -> list[tuple]:
+    """Select the curves of one module: the core, then the rows whose changes touch the module.
+
+    Args:
+        module (str): The module.
+        terms (list[tuple[str, str]], length T): (module, term name) of every column.
+        rows (list[Row]): Top-level rows.
+        equations (dict): Mean equations (``curve_equations``).
+        colors (dict): {row code: colour}.
+
+    Returns:
+        curves (list[tuple]): (row code, colour, {term name: coefficient}) of every curve.
+    """
+    # the other rows behave like the core here
+    codes = ['core']
     for row in rows:
-        module = row['module']
-        library = matrices_per_seed[0][module]['terms']
-        setting = levels.get(module, default_setting(module, library))
-        stateful = is_stateful(module, library)
-        single = len(row['groups']) == 1
-        colors = [TYPICAL_COLOR] if single else palette_colors(len(row['groups']))
-        groups = []
-        for (label, terms), color in zip(row['groups'], colors):
-            equations = carrier_equations(matrices_per_seed, consensus, module, terms)
-            typical = typical_equation(equations, library)
-            groups.append((label if single else f'{label} ({len(equations)})', equations, typical, color,
-                           CARRIER_COLOR if single else color))
-            if stateful:
-                table += stateful_rows(row['code'], module, equations, typical, setting, fixed,
-                                       None if single else label)
-        layout.append((row, groups, stateful, setting))
-    n_columns = max([len(s) if st else 1 for _, _, st, s in layout] or [1])
-
-    for annotated in ((True, False) if clean else (True,)):
-        fig, axes = plt.subplots(len(layout), n_columns, figsize=(PANEL * n_columns + 1.2, PANEL * len(layout)),
-                                 squeeze=False)
-        for ax_row, (row, groups, stateful, setting) in zip(axes, layout):
-            module = row['module']
-            if stateful:
-                limit = 1.
-                for value, _ in setting:
-                    for *_, typical, _, _ in groups:
-                        polynomial = polynomial_in_state(typical, module, {**fixed, **value})
-                        limit = max(limit, 1.15 * abs(polynomial[0]))     # the first cobweb step from h_0 = 0
-                        for p in fixed_points(polynomial):
-                            limit = max(limit, 1.3 * abs(p['h']))
-                limit = min(limit, MAX_RANGE)
-                for ax, (value, label) in zip(ax_row, setting):
-                    plot_return_map(ax, module, groups, {**fixed, **value}, limit, annotated, label)
-                used = len(setting)
-            else:
-                values = plot_stateless(ax_row[0], module, groups, setting, fixed, annotated)
-                if annotated:
-                    by_group = {g[0]: g for g in groups}
-                    table += [{'code': row['code'], 'group': None if len(groups) == 1 else group, 'module': module,
-                               'kind': 'stateless', 'level': label, 'n_carriers': len(by_group[group][1]),
-                               'equation': equation_text(by_group[group][2], module), 'input': setting.get('input'),
-                               'input_value': x, 'h': h} for group, label, x, h in values]
-                used = 1
-            for ax in ax_row[used:]:
-                ax.axis('off')
-            for ax in ax_row[:used]:
-                if stateful:
-                    ax.axhline(0, color=EMPTY_COLOR, lw=0.5, zorder=0)
-                    ax.axvline(0, color=EMPTY_COLOR, lw=0.5, zorder=0)
-                ax.tick_params(labelsize=8)
-                for side in ('top', 'right'):
-                    ax.spines[side].set_visible(False)
-            if annotated:
-                symbol = 'Δh' if stateful else 'h'
-                if len(groups) == 1:
-                    subtitle = f'{len(groups[0][1])} carriers'
-                    equation = textwrap.fill(f"{symbol} = {equation_text(groups[0][2], module)}", 30)
-                else:   # several typical equations do not fit beside the panel: in the CSV only
-                    subtitle = 'carrier groups (n)'
-                    equation = 'typical equations: see the CSV'
-                title = textwrap.fill(f"{row['code']}  {row.get('title', module)}", 34)
-                ax_row[0].annotate(f"{title}\n{subtitle}", xy=(0, 0.5),
-                                   xycoords='axes fraction', xytext=(-62, 12), textcoords='offset points', ha='right',
-                                   va='bottom', fontsize=10, fontweight='bold', color=INK)
-                ax_row[0].annotate(equation, xy=(0, 0.5), xycoords='axes fraction', xytext=(-62, 6),
-                                   textcoords='offset points', ha='right', va='top', fontsize=8 if len(groups) == 1 else 7,
-                                   color=MUTE)
-        fig.tight_layout(w_pad=2.5)
-        fig.subplots_adjust(hspace=0.65)   # room for two-line x-labels above the next row's titles (the left annotations defeat tight_layout's h_pad)
-        if annotated and any(stateful for _, _, stateful, _ in layout):
-            add_fixed_point_key(fig)
-        save_figure(fig, output_path if annotated else f'{output_path}_clean')
-    codes = [row['code'] for row in rows]
-    out = pd.DataFrame(table)
-    if out.empty:
-        return out
-    if out['group'].isna().all():
-        out = out.drop(columns='group')
-    return out.sort_values('code', key=lambda c: c.map(codes.index), kind='stable', ignore_index=True)
+        changed_modules = set()
+        for term, _ in row.changes:
+            changed_modules.add(terms[term][0])
+        if module in changed_modules:
+            codes.append(row.code)
+    curves = []
+    for code in codes:
+        curves.append((code, colors[code], equations[code].get(module, {})))
+    return curves
 
 
-def plot_mechanism_dynamics(matrices_per_seed, cores, codes, votes, output_path, levels=None, fixed=None,
-                            clean=False):
-    """One row per mechanism (`cores` in figure order, labelled `codes`): return maps per input level (stateful
-    modules) or input -> h curves (stateless) of its carriers. Returns the CSV table."""
-    rows = [{'code': code, 'module': core['module'], 'groups': [('typical', sorted(core['core']))]}
-            for core, code in zip(cores, codes)]
-    return plot_dynamics(matrices_per_seed, rows, votes, output_path, levels, fixed, clean)
+def plot_dynamics(tree: Tree, terms: list[tuple[str, str]], signs: np.ndarray, coefficients: np.ndarray,
+                  output_path: str, levels: dict | None = None, title: str = '', clean: bool = False) -> pd.DataFrame:
+    """Draw the dynamics of all modules and save them as <output_path>.pdf and .png.
+
+    Args:
+        tree (Tree): The tree.
+        terms (list[tuple[str, str]], length T): (module, term name) of every column.
+        signs (np.ndarray, int, (P, T)): Consensus signs in {-1, 0, +1}.
+        coefficients (np.ndarray, float, (P, T)): Consensus coefficients; NaN where the term is absent.
+        output_path (str): Path without extension.
+        levels (dict | None): {module: setting} (top of this file).
+        title (str): Title.
+        clean (bool): Without titles and labels.
+
+    Returns:
+        table (pd.DataFrame): The numbers of all panels (``dynamics_table``).
+
+    Raises:
+        ValueError: If `levels` names a module that the model does not have.
+    """
+    levels = levels or {}
+    # {module: its terms}, both in library order
+    libraries = {}
+    for module, term in terms:
+        libraries.setdefault(module, []).append(term)
+    # settings of a module that the model does not have would be ignored silently
+    unknown = set(levels) - set(libraries)
+    if unknown:
+        raise ValueError(f'levels for unknown modules: {sorted(unknown)}')
+    equations = curve_equations(tree, terms, signs, coefficients)
+    rows = top_rows(tree)
+    # one colour per top-level row, the same in every panel; without the light yellow end
+    colors, counts = {'core': INK}, {'core': int(tree.members.sum())}
+    for row, color in zip(rows, palette_colors(len(rows), stop=.85)):
+        colors[row.code] = color
+        counts[row.code] = int(row.people.sum())
+
+    # what to draw for each module, and the largest number of panels in a line
+    layout, n_columns = [], 1
+    for module, library in libraries.items():
+        curves = module_curves(module, terms, rows, equations, colors)
+        _, _, shown_equations = zip(*curves)
+        # nobody in the core or a row uses the module: nothing to show
+        if not any(shown_equations):
+            continue
+        panels = module_panels(module, library, levels.get(module))
+        limit = state_limit(module, shown_equations, panels)
+        layout.append((module, panels, curves, limit))
+        n_columns = max(n_columns, len(panels))
+
+    fig, axes = plt.subplots(len(layout), n_columns, figsize=(PANEL[0] * n_columns, PANEL[1] * len(layout)), squeeze=False,
+                             layout='constrained')
+    table = []
+    for ax_row, (module, panels, curves, limit) in zip(axes, layout):
+        own_equations = participant_equations(module, terms, signs, coefficients)
+        for ax, panel in zip(ax_row, panels):
+            draw_panel(ax, module, panel, limit, curves, own_equations, clean)
+            table += dynamics_table(module, panel, curves, counts)
+        for ax in ax_row[len(panels):]:
+            ax.axis('off')
+        if not clean:
+            ax_row[0].annotate(module, (0, 1), xytext=(-30, 20), xycoords='axes fraction', textcoords='offset points',
+                               fontsize=9, fontweight='bold')
+    if not clean:
+        handles = [plt.Line2D([], [], color=INK, linestyle='--', linewidth=2, label='core')]
+        for row in rows:
+            handles.append(plt.Line2D([], [], color=colors[row.code], linewidth=2, label=f'{row.code} (n = {counts[row.code]})'))
+        handles.append(plt.Line2D([], [], color=EMPTY_COLOR, linewidth=1, label='single participants'))
+        fig.legend(handles=handles, loc='outside lower center', ncol=min(len(handles), 2 * n_columns), frameon=False, fontsize=8)
+        fig.suptitle(title, fontsize=11)
+    save_figure(fig, output_path)
+    return pd.DataFrame(table)
