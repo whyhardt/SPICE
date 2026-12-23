@@ -188,7 +188,9 @@ The runners reuse a stored table and do not notice newer fits.
       GRU 0.6185, benchmark 0.5288; the predictive checks are up to date too (see below)
 - [x] Summary and figure over all studies: the run for eckstein2026 alone overwrote them with this one study. Already redone
       (2026-12-21): the summary holds all ten datasets
-- [ ] eckstein2026: equation stability (still of 2026-12-09)
+- [x] eckstein2026: equation stability redone 2026-12-23 on the current fits: mean agreement 0.896 over 23 terms ever
+      selected (2026-12-09: 0.902 over 27); trade-offs over 253 pairs, observed vs predicted r = 0.44 (old tables in
+      `archive/results/equation_stability/eckstein_equation_stability_2026-12-09/`)
 - [ ] weber2024 (fits of 2026-12-20): all SPICE tables are from 2026-12-16; redo them after the refit of the 8 NaN seeds
       (user, later). Until then the mechanism forest stays on seeds 1 and 7 (2 of 2 votes, core kept;
       `weinhardt2026/docs/analyses.md`)
@@ -200,7 +202,10 @@ The runners reuse a stored table and do not notice newer fits.
 
 ### Cluster
 
-- [ ] Sync the repo and `slurm_jobs/` to the cluster after the commit; none of the new job scripts has run there yet
+- [x] kisski (2026-12-23): repo fast-forwarded to 4dca7cd over ssh, `slurm_jobs/` copied. None of the new job scripts has run
+      there yet
+- [ ] Push 4dca7cd to GitHub (no credentials in the agent's shell); kisski's main is one ahead of origin/main until then
+- [ ] hpc3: only reachable through the eduVPN; its scripts copy a fixed commit with `git archive` when submitted
 
 ### eckstein2026 predictive checks on hpc3 (independent of the rest)
 

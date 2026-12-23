@@ -74,6 +74,11 @@ Which equations do groups of participants of a study share (cores), which change
 
 **Settings of a study** (`studies/<study>/analysis_<study>.py`): `CRITERIA` (what the cores and rows are compared on: a statistic of the predictive checks, the mean of a data column, or two groups of participants), `participant_data` (derived columns, optional) and `DYNAMICS_LEVELS` (the inputs at which the dynamics are drawn). A study without `CRITERIA` is skipped; one whose seeds have NaN coefficients fails with a message.
 
+**kolff2025 (group model).** One equation for all apes (`n_participants=1`, global gates), so there is nothing to split
+into cores and rows, no embedding and no criteria. The runner skips it (no `CRITERIA`); its `results/mechanism_tree/` holds
+the one equation (terms that 6 of 10 seeds give with the same sign) and its dynamics, from `analyse_mechanisms` with
+`min_people=1, drop_cores=False` and neither criteria nor checkpoints. Its chance test is meaningless with one unit.
+
 **weber2024 (until its remaining seeds are fitted).** 8 of its 10 final seeds have NaN coefficients, so the runner fails on it
 and leaves its results alone. Its `results/mechanism_tree/` comes from the two seeds without NaN (1 and 7): a term counts when
 both seeds give it with the same sign (`votes_share=1.0`), and the core is kept although nothing is above chance
