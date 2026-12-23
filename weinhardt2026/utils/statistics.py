@@ -71,10 +71,13 @@ class Panel:
 @dataclass
 class PredictiveChecks:
     """counts(dataset, bins) -> {statistic: (numerator, denominator)}, both (n_sessions,);
-    bins(real dataset) -> dict (JSON-serializable); panels(bins) -> [Panel]."""
+    bins(real dataset) -> dict (JSON-serializable); panels(bins) -> [Panel];
+    rollout(fits, real dataset, output_dir, name) -> None, optional: the study's own figure of simulated trajectories, from one
+    Fit per model (weinhardt2026/utils/models.py), written to output_dir."""
     counts: Callable
     panels: Callable
     bins: Callable = lambda dataset: {}
+    rollout: Callable | None = None
 
 
 def ratio(values: np.ndarray, mask: np.ndarray = None) -> tuple[np.ndarray, np.ndarray]:

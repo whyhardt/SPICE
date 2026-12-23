@@ -159,19 +159,26 @@ Everything imports. **Not run yet: the rewritten model identification** (see Pen
 
 ### Model identification
 
-- [ ] Test run of `analysis/validation/model_identification/` (only checked with pyflakes and by importing it)
+- [x] Test run of `analysis/validation/model_identification/` (2026-12-23). `--cached` (re-aggregation of
+      `confusion_scores.csv`): AIC/BIC matrices equal the stored ones of 2026-12-02 value by value (only the column labels
+      and their order differ). No loglik matrix: its comparisons include the GRU (86df02c, before the refactoring) and the
+      scores have no GRU fits yet, so they are skipped without a message
+- [ ] Scoring from the fits: the local confusion fits (eckstein2026 2026-10-16, weber2024 2026-11-19) are older than the
+      current SPICE models and no longer load (`load_spice`: library size 5 vs 6). Needs new confusion fits (and GRU fits
+      for the loglik matrix)
 - [x] `run_model_identification.py`, `score_study`: failed on its first call because of a mistake of the refactoring (it sorted
       `.json` paths with a function for `.pkl` paths). Fixed; tested only with dummy files
 
 ### Noticed while writing the descriptions, not changed
 
-- [ ] `docs/training.md` says that stage 2.2 fits to ensemble-averaged ("consensus") targets; the code fits every member to
-      its own RNN
+- [x] `docs/training.md` said that stage 2.2 fits to ensemble-averaged ("consensus") targets; the code fits every member to
+      its own RNN. Corrected (2026-12-23)
 - [ ] `spice/precoded/ddm.py`: `simulate_ddm(save_path=...)` names 9 columns for 8 features and would fail; its `__main__`
-      part uses names that no longer exist
-- [ ] `utils/benchmarking_gru.py`, `training`: gradients are reset once per epoch, so they would add up over several batches
-      (no effect now: all fits use one full batch)
-- [ ] `studies/synthetic/benchmarking_qlearning.py`: `counterfactual_learning` is stored but not used by the equations
+      part uses names that no longer exist. Left as it is (user, 2026-12-23): precoded models are reworked separately
+- [x] `utils/benchmarking_gru.py`, `training`: gradients were reset once per epoch, so they would add up over several batches
+      (no effect: all fits use one full batch). Now reset per batch (2026-12-23)
+- [x] `studies/synthetic/benchmarking_qlearning.py`: `counterfactual_learning` was stored but not used by the equations.
+      Removed with its commented-out terms (2026-12-23)
 
 ### Result tables older than the current SPICE fits (not caused by the refactoring)
 
@@ -179,14 +186,17 @@ The runners reuse a stored table and do not notice newer fits.
 
 - [x] eckstein2026 (fits of 2026-12-16/17): model evaluation redone 2026-12-21. Held-out SPICE-EQ 0.5695, SPICE-RNN 0.5932,
       GRU 0.6185, benchmark 0.5288; the predictive checks are up to date too (see below)
-- [ ] Summary and figure over all studies: the run for eckstein2026 alone overwrote them with this one study. Redo without
-      `--recompute` (reuses the stored tables): `python weinhardt2026/analysis/evaluation/run_model_evaluation.py`
+- [x] Summary and figure over all studies: the run for eckstein2026 alone overwrote them with this one study. Already redone
+      (2026-12-21): the summary holds all ten datasets
 - [ ] eckstein2026: equation stability (still of 2026-12-09)
-- [ ] weber2024 (fits of 2026-12-20): all SPICE tables are from 2026-12-16; redo them after the refit
+- [ ] weber2024 (fits of 2026-12-20): all SPICE tables are from 2026-12-16; redo them after the refit of the 8 NaN seeds
+      (user, later). Until then the mechanism forest stays on seeds 1 and 7 (2 of 2 votes, core kept;
+      `weinhardt2026/docs/analyses.md`)
 
 ### Checks this computer cannot do
 
-- [ ] `weber2024`: short GRU fit (needs about 18 GB of GPU memory); tree and SPICE evaluation (8 of 10 fits are NaN)
+- [ ] `weber2024`: short GRU fit (needs about 18 GB of GPU memory); SPICE evaluation (8 of 10 fits are NaN; the tree is on
+      seeds 1 and 7 for now)
 
 ### Cluster
 
@@ -210,7 +220,9 @@ fits = 40 datasets x 10 seeds, model `spice_synthetic_unbiased.py`, log settings
 - [x] `bash slurm_jobs/parameter_recovery_hpc3.sh setup`, `... submit`
 - [x] `... status`, then `... fetch` (all 400 finished and copied 2026-12-21)
 - [x] `studies/synthetic/parameter_recovery.py` reads the new fits; recovery and Q-learning by-target tables redone, old ones in `archive/results/parameter_recovery/2026-12-21_l1_with_constants/`
-- [ ] `recovery_by_target.csv` (both recoveries) still has the old Q-learning fits: the SPICE simulations it needs are archived
+- [ ] `recovery_by_target.csv` (both recoveries) still has the old Q-learning fits: the SPICE -> SPICE side needs
+      `model_identification/data/<study>_simspice.csv` and its refits, which exist only for eckstein2026 (checked 2026-12-23;
+      weber2024's are of the old model: KeyError 'move'). Needs new simulations and refits
 
 ## Check results (new code against the pushed code)
 

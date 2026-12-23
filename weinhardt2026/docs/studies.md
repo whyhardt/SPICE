@@ -73,6 +73,8 @@ A laser-shield tracking task on a circle, the continuous-time counterpart of `fo
 
 **SPICE model.** A learning rate per beam (inputs: |prediction error|, catch, volatility, stochasticity) on a belief updated by a fixed delta rule on the circle, and one move module per step (inputs: distance to the belief, whether and for how long the shield is already moving in that direction).
 
+**Fits.** Only seeds 1 and 7 of the 10 final SPICE seeds have finite coefficients; the other 8 are still to be refitted. Until then the mechanism forest uses these two seeds (both must agree on a term) and its core is kept although nothing is above chance ([analyses.md](analyses.md#mechanism-forest-and-beta-effects--discoveryrun_mechanism_treepy)).
+
 **Benchmark** (`ChangePointMoveModel`): the normative change-point learner of Foucault et al. (2026) without free parameters, whose ideal location is the aim, and a softmax over the moves with SPICE's move inputs (5 parameters per participant), fitted by maximum likelihood (`run_baselines.py`). Equations: [model_descriptions.md](model_descriptions.md#39-weber-2024-laser-tracking-shield-movement).
 
 ### `foucault2026` — Predictive inference on a circle, change-point vs random-walk environment

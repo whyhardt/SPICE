@@ -126,9 +126,9 @@ def training(model: GRUModel, optimizer: torch.optim.Optimizer, dataset_train: S
     try:
         for epoch in pbar:
             model.train()
-            optimizer.zero_grad()
 
             for batch in dataloader:
+                optimizer.zero_grad()                                       # each batch steps on its own gradient
 
                 xs, ys = batch[0].to(device), batch[1].to(device)
 

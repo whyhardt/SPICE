@@ -70,8 +70,8 @@ def embedding_tables(checkpoints: list[str], forest: list[Tree], signs: np.ndarr
 
 def analyse_mechanisms(matrices_per_seed: list[dict], output_dir: str, criteria: dict[str, np.ndarray] | None = None,
                        checkpoints: list[str] | None = None, levels: dict | None = None, title: str = '',
-                       clean: bool = False, votes_share: float = 0.6,
-                       min_people: int = 5) -> tuple[list[Tree], pd.DataFrame]:
+                       clean: bool = False, votes_share: float = 0.6, min_people: int = 5,
+                       drop_cores: bool = True) -> tuple[list[Tree], pd.DataFrame]:
     """Run the whole mechanism analysis and save its tables and figures.
 
     Args:
@@ -86,6 +86,8 @@ def analyse_mechanisms(matrices_per_seed: list[dict], output_dir: str, criteria:
         clean (bool): Also write the figures without numbers and titles.
         votes_share (float): Share of the seeds that must give a term with the same sign.
         min_people (int): Fewest participants of a core and of a row.
+        drop_cores (bool): Drop the cores with nothing above chance (``drop_chance_cores``); False keeps every core, for
+            an exploratory look at a model whose cores the rule would drop.
 
     Returns:
         forest (list[Tree]): One tree per core.
@@ -111,7 +113,12 @@ def analyse_mechanisms(matrices_per_seed: list[dict], output_dir: str, criteria:
     chance = chance_table(forest, signs)
     # a core with nothing above chance, neither itself nor a row: its members have no core
     n_found = len(forest)
-    forest, chance = drop_chance_cores(forest, chance)
+    if drop_cores:
+        forest, chance = drop_chance_cores(forest, chance)
+    if not forest:
+        # nothing to draw or compare: say so and stop
+        print(f'{title}: no core ({n_found} found, all dropped: nothing above chance)')
+        return forest, pd.DataFrame()
     # step 3: carriers of each core and row vs everyone else, per criterion
     betas = forest_betas(forest, signs, criteria or {}, min_people)
 
@@ -129,7 +136,7 @@ def analyse_mechanisms(matrices_per_seed: list[dict], output_dir: str, criteria:
     # step 5: the figures with and without numbers
     n_without = without_core(forest, len(signs)).sum()
     title = f'{title} ({n_seeds} seed{"s" * (n_seeds > 1)})'.lstrip()
-    figure_title = f'{title}: {len(forest)} cores, {n_without} of {len(signs)} participants without a core'
+    figure_title = f'{title}: {len(forest)} core{"s" * (len(forest) != 1)}, {n_without} of {len(signs)} participants without a core'
     for bare in (False, True) if clean else (False,):
         suffix = '_clean' * bare
         plot_forest(forest, terms, signs, coefficients, betas, chance, available, path('figure_mechanism_tree' + suffix),

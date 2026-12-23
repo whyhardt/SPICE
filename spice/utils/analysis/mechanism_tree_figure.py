@@ -48,7 +48,13 @@ def short_term(module: str, term: str) -> str:
     Returns:
         name (str): Short name.
     """
-    return term.replace(module, 'h').replace('[t]', '').replace('*', '·').replace('^2', '²')
+    factors = []
+    for factor in term.split('*'):
+        # only a whole factor is the module's own state, not a name that starts with it ('move_continue' of 'move')
+        name, _, power = factor.partition('^')
+        name = 'h' if name == module else name.replace('[t]', '')
+        factors.append(name + ('²' if power == '2' else ''))
+    return '·'.join(factors)
 
 
 def row_tiles(people: np.ndarray, equation: dict, new: list[tuple[int, int]], signs: np.ndarray,

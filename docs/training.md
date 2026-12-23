@@ -262,7 +262,7 @@ Main user-facing class implementing sklearn's estimator interface.
 | `save_path_spice` | `str` | `None` | Auto-save .pkl path after Stage 1 (as `<path>_stage1.pkl`) and after training completes |
 | `compiled_forward` | `bool` | `True` | Use `@torch.compile` for forward loops |
 
-`predict()` returns a single array: the ensemble mean in RNN mode, or ensemble member 0 in SINDy mode (all members are fit toward consensus targets in Stage 2, so any one member is representative).
+`predict()` returns a single array: the ensemble mean in RNN mode, or ensemble member 0 in SINDy mode. Every member's SINDy model is fitted to its own RNN in Stage 2, so the members' equations differ; to report one member, select it (e.g. by SPICE-EQ training likelihood) instead of relying on member 0.
 
 
 ---
@@ -391,7 +391,7 @@ Freezes RNN weights and refits SINDy coefficients via multi-step "shooting" rath
 
 **Stage 2.2 — Coefficient estimation**: freezes the sparsity pattern discovered in 2.1 (or the original pattern if 2.1 didn't run), re-initializes coefficients within that support, and fits via multi-step shooting with `K = sindy_shooting_steps` (default 100, clamped to the number of trials) — a window of `K` consecutive trials is rolled out autoregressively and the loss is the MSE against the RNN's own recorded state trajectory at each step, so this stage penalizes compounding error over the rollout, not just per-step error. Starts from a ridge solve (`sindy_ridge=True`) evaluated under the K-step rollout loss; falls back to SGD if ridge fails or produces a non-finite K-step loss (a ridge solve can be well-posed in isolation but unstable once rolled out — e.g. a self-coefficient that blows up over many steps).
 
-If `E > 1` (ensemble), Stage 2.2 re-computes state trajectories on the full (non-bootstrapped) dataset with per-ensemble-member targets before fitting, so all members converge toward a consensus.
+If `E > 1` (ensemble), Stage 2.2 re-computes the state trajectories on the full (non-bootstrapped) dataset before fitting. Every member is fitted to the trajectories of its own RNN; there are no shared (consensus) targets, so the members' coefficients stay independent.
 
 **Module cleanup** (`model.module_cleanup`, after Stage 2): one backward pass of the SINDy model over the training data with a random projection of the centered logits. Every active term whose gradient is below `1e-6` relative to the largest gradient of its ensemble member and participant is removed (presence and coefficient set to 0). This catches terms without any influence on the predicted choice probabilities — e.g. decay terms on states that never leave a pinned initial value, modules whose updates never reach the logits, and constants that shift all options equally.
 

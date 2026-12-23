@@ -16,7 +16,6 @@ class QLearning(BaseModel):
                  forget_rate: Union[float, torch.Tensor] = 0.,
                  beta_choice: Union[float, torch.Tensor] = 0.,
                  alpha_choice: Union[float, torch.Tensor] = 1.,
-                 counterfactual_learning: Union[float, torch.Tensor] = 0.,
                  fit_full_model: bool = False,
                  **kwargs,
         ):
@@ -33,7 +32,6 @@ class QLearning(BaseModel):
             forget_rate (Union[float, torch.Tensor], (P, X)): Forgetting rate of the unchosen values.
             beta_choice (Union[float, torch.Tensor], (P, X)): Inverse temperature of the choice values.
             alpha_choice (Union[float, torch.Tensor], (P, X)): Learning rate of the choice values.
-            counterfactual_learning (Union[float, torch.Tensor], (P, X)): Stored, but not used by the equations.
             fit_full_model (bool): Do not write the parameters into the coefficients.
             **kwargs (Any): Ignored.
         """
@@ -62,7 +60,6 @@ class QLearning(BaseModel):
         self.forget_rate = torch.full((self.n_participants, self.n_experiments), forget_rate) if isinstance(forget_rate, float) else forget_rate.reshape(n_participants, n_experiments)
         self.beta_choice = torch.full((self.n_participants, self.n_experiments), beta_choice) if isinstance(beta_choice, float) else beta_choice.reshape(n_participants, n_experiments)
         self.alpha_choice = torch.full((self.n_participants, self.n_experiments), alpha_choice) if isinstance(alpha_choice, float) else alpha_choice.reshape(n_participants, n_experiments)
-        self.countefactual_learning = torch.full((self.n_participants, self.n_experiments), counterfactual_learning) if isinstance(counterfactual_learning, float) else counterfactual_learning.reshape(n_participants, n_experiments)
         
         # basic SPICE stuff
         self.setup_module(key_module='value_reward_chosen', input_size=1, embedding_size=0)
@@ -79,7 +76,6 @@ class QLearning(BaseModel):
                     'forget_rate': self.forget_rate.clone(),
                     'beta_choice': self.beta_choice.clone(),
                     'alpha_choice': self.alpha_choice.clone(),
-                    'countefactual_learning': self.countefactual_learning.clone(),
                 },
                 participant_id=torch.arange(0, self.n_participants),
                 experiment_id=torch.arange(0, self.n_experiments),
@@ -186,8 +182,6 @@ class QLearning(BaseModel):
             'value_reward_not_chosen': (
                 # ('1', self.beta_reward[participant_id.unsqueeze(1), experiment_id]*self.forget_rate[participant_id.unsqueeze(1), experiment_id]*self.state['value_reward'][0, 0]),
                 ('value_reward_not_chosen', -self.forget_rate[participant_id.unsqueeze(1), experiment_id] * (self.beta_reward[participant_id.unsqueeze(1), experiment_id] > 0) ),
-                # ('reward_chosen_success', -self.beta_reward[participant_id.unsqueeze(1), experiment_id]*self.countefactual_learning[participant_id.unsqueeze(1), experiment_id]),
-                # ('reward_chosen_fail', self.beta_reward[participant_id.unsqueeze(1), experiment_id]*self.countefactual_learning[participant_id.unsqueeze(1), experiment_id]),
             ),
             # choice perseverance:
             #   update = alpha_choice*(beta_choice*choice - value_choice)

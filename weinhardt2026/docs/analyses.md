@@ -63,7 +63,7 @@ Which equations do groups of participants of a study share (cores), which change
 | 3. Changes | Per member everything beyond the core: a term outside the core, with its sign. Members carry the whole core, so no core term is missing or flipped. | `find_changes` |
 | 4. Trees | One tree per core, over its members only. The largest tile of changes among the members not yet in a row (changes × members, at least 5) opens the next row and takes its members; then the next one. Every row is split further in the same way. A row that contains all changes of a sibling moves below it. Every member of a row carries its whole path (core and changes above). Rows are counts: they say which participants share an equation; step 5 says whether its changes go with it more often than chance. | `grow_tree`, `mechanism_tree` |
 | 5. Chance | A core: do its terms (and, in a later core, the absences of earlier-core terms) occur together more often than if each occurred with its own frequency? Its terms shuffled independently among the participants it was chosen from. A row: are its changes tied to its parent (core and changes of the rows above), or to each other, more often than chance? The parent as one block and each own change shuffled independently over all participants; the parent's own co-occurrence stays, so a row does not inherit the significance of its core. Exact (hypergeometric) for two parts, else 10,000 shuffles. q (Benjamini-Hochberg) over all cores and rows; nominal, since cores and rows were chosen on the same data. | `chance_table` |
-| 6. Dropping | A core is dropped with its tree when nothing in it is above chance, neither the core itself nor any of its rows; its members then have no core. The kept cores are numbered 1, 2, … again; q stays corrected over everything tested. | `drop_chance_cores` |
+| 6. Dropping | A core is dropped with its tree when nothing in it is above chance, neither the core itself nor any of its rows; its members then have no core. The kept cores are numbered 1, 2, … again; q stays corrected over everything tested. `drop_cores=False` keeps every core. | `drop_chance_cores` |
 | 7. Beta effects | Per core or row and criterion one Firth-penalized logistic regression, P(carrier) ~ criterion, against all other participants of the study. Carriers of a core: its members; of a row: the members of its core with the row's full path, wherever they sit in the tree (their number is in `betas.csv`). A row's beta holds the effect of its core and its changes together: compare it with the core's. q values (Benjamini-Hochberg) over all cores and rows of a criterion. | `betas.py` |
 | 8. Embedding | Principal components of the participant embeddings, and distances between the means of the carriers of all cores and rows in the full embedding. | `embedding_map.py` |
 | 9. Dynamics | What every module does under core 1 and under the changes of each of its top-level rows: return maps h(t) → h(t+1) with fixed points, or the output against an input. | `mechanism_dynamics.py` |
@@ -73,6 +73,26 @@ Which equations do groups of participants of a study share (cores), which change
 **Interpretation.** Two kinds of mechanisms. *General* mechanisms are the cores and rows of frequent changes; their evidence is the number of participants who carry them, and the chance test does not judge them (terms that nearly everyone has cannot occur together more often than chance). *Individual* mechanisms are cores and rows above chance: terms, or changes to a parent equation, that occur together more often than if each occurred with its own frequency. A row that is not above chance is an independent variation, counted but not claimed as a unit. All tests are one-sided: changes that avoid each other are not detected. Beta effects compare carriers with everyone else and say which carriers differ in a criterion, not that a change causes it.
 
 **Settings of a study** (`studies/<study>/analysis_<study>.py`): `CRITERIA` (what the cores and rows are compared on: a statistic of the predictive checks, the mean of a data column, or two groups of participants), `participant_data` (derived columns, optional) and `DYNAMICS_LEVELS` (the inputs at which the dynamics are drawn). A study without `CRITERIA` is skipped; one whose seeds have NaN coefficients fails with a message.
+
+**weber2024 (until its remaining seeds are fitted).** 8 of its 10 final seeds have NaN coefficients, so the runner fails on it
+and leaves its results alone. Its `results/mechanism_tree/` comes from the two seeds without NaN (1 and 7): a term counts when
+both seeds give it with the same sign (`votes_share=1.0`), and the core is kept although nothing is above chance
+(`drop_cores=False`): one core of 11 terms × 26 participants, 4 rows, 4 of 30 participants without the core, 0 of 5 tests
+above chance. It is a placeholder; redo it with the runner once all 10 seeds are fitted. Made with:
+
+```python
+from weinhardt2026.analysis.discovery.run_mechanism_tree import load_criteria
+from spice.utils.analysis.mechanisms import analyse_mechanisms
+from weinhardt2026.utils.models import final_checkpoints, seed_matrices
+from weinhardt2026.utils.studies import analysis_settings, results_path
+
+study, seeds = 'weber2024', ('rs1.pkl', 'rs7.pkl')
+matrices = [m for name, m in seed_matrices(study).items() if name.endswith(seeds)]
+checkpoints = [path for path in final_checkpoints(study, 'spice') if path.endswith(seeds)]
+analyse_mechanisms(matrices, results_path(study, 'mechanism_tree'), criteria=load_criteria(study), checkpoints=checkpoints,
+                   levels=analysis_settings(study, 'DYNAMICS_LEVELS', default=None), title='weber2024 seeds 1, 7',
+                   clean=True, votes_share=1.0, drop_cores=False)
+```
 
 **Output** in `studies/<study>/results/mechanism_tree/`: `tree.csv` (one line per core and row: new terms, people, where they end, carriers, chance level, p, q), `participants.csv` (core and last row of every participant), `betas.csv`, `distances.csv`, `dynamics.csv`, `figure_mechanism_tree[_clean]` and `figure_mechanism_dynamics[_clean]`.
 
@@ -121,6 +141,22 @@ Score: **nRMSE** per statistic and instance = RMSE across participants between t
 no simulation (`--resimulate` forces one, `--keep_simulations` keeps old ones after a refit). `--recount` counts again after the
 definition of a statistic changed. All studies together take about 20 GB; simulating takes 30–60 minutes per study on a CPU
 (eckstein2026: about 6 hours, therefore `slurm_jobs/ppc_eckstein2026_hpc3.sh`).
+
+**Rollout figure** (studies with `PREDICTIVE_CHECKS.rollout`; so far weber2024). One seed per model simulates the task
+once more (torch seed 0), and the study draws its own figure of the simulated trajectories (`ppc_rollout.png/.pdf`, `_clean`,
+`ppc_rollout.csv`, `ppc_rollout_histograms.csv`). The seed per model is the one with the median held-out score in
+`results/model_evaluation/model_evaluation.csv` (the first seed if the model is not scored there). The rollout is drawn after
+every run; `--rollout` draws only the rollout, without the 100-run simulations. `--rollout_spice_seeds 1 7` draws one figure
+per given SPICE seed instead (`ppc_rollout_seed<k>*`); the other models keep their median seed.
+
+- **weber2024** (`analysis_weber2024.rollout`): every model plays the first 100 beams of every session from the real first
+  shield. One row per model (GRU, Benchmark, SPICE-EQ, SPICE-RNN): session 0, beams 1–30, frames on the x-axis. Each row shows
+  the real shield (black), the model's shield, its belief (dashed: SPICE's μ_t+1, read from the model's state along its own
+  trajectory; the Benchmark's normative ideal location; the GRU has none) and the beams (thick dots). Angles are unwrapped
+  around the real shield. Below: histograms of the response time (onset to the first non-stay step; a key still held from the
+  previous beam counts as 0.1 s) and of the move duration (one key press: consecutive steps in one direction) over these
+  beams, real vs every model. Settings at the top of the section: `ROLLOUT_SESSION`, `ROLLOUT_BEAMS`, `HISTOGRAM_BEAMS`.
+  About 1.5 minutes per figure.
 
 ### The simulated tasks
 

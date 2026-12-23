@@ -33,6 +33,10 @@ Per study, written to weinhardt2026/studies/<study>/results/posterior_predictive
                                  the targets (lossless, compressed); re-used while the model's checkpoint is unchanged
                                  (--resimulate forces a new simulation), so a new statistic or figure needs no simulation
     cache_runs<N>_bins<hash>/    counts of these runs per (model, instance) for these bins (--recount counts again)
+    ppc_rollout*                 only studies with PREDICTIVE_CHECKS.rollout (weber2024): the study's figure of simulated
+                                 trajectories, from one seed per model: the seed with the median held-out score in
+                                 results/model_evaluation/model_evaluation.csv (else the first seed);
+                                 --rollout_spice_seeds: one figure per given SPICE seed (ppc_rollout_seed<k>)
 
 analysis/evaluation/run_model_evaluation.py reads the overall scores (ppc_scores_instances.csv, panel 'all').
 
@@ -41,6 +45,8 @@ Usage:
     python weinhardt2026/analysis/evaluation/run_posterior_predictive.py braun2018 dezfouli2019 --n_runs 10
     python weinhardt2026/analysis/evaluation/run_posterior_predictive.py --recount      # changed statistic definitions
     python weinhardt2026/analysis/evaluation/run_posterior_predictive.py --resimulate
+    python weinhardt2026/analysis/evaluation/run_posterior_predictive.py weber2024 --rollout   # only the rollout figure
+    python weinhardt2026/analysis/evaluation/run_posterior_predictive.py weber2024 --rollout --rollout_spice_seeds 1 7
 """
 
 import os
@@ -70,7 +76,7 @@ from matplotlib.transforms import blended_transform_factory
 from spice import SpiceDataset
 from spice.utils.plotting import save_figure
 from weinhardt2026.utils.figures import MODEL_COLORS
-from weinhardt2026.utils.models import KINDS, MODELS, checkpoint_seed, final_checkpoints, load_fits
+from weinhardt2026.utils.models import KINDS, MODELS, Fit, checkpoint_seed, final_checkpoints, load_fits
 from weinhardt2026.utils.statistics import Panel, PredictiveChecks
 from weinhardt2026.utils.studies import analysis_settings, load_dataset, load_study, results_path, run_studies
 from weinhardt2026.utils.task import simulate
@@ -783,13 +789,86 @@ def plot(df: pd.DataFrame, panels: list[Panel], scores: pd.DataFrame, study: str
 
 
 # -------------------------------------------------------------------------------------------
+# ROLLOUT
+# -------------------------------------------------------------------------------------------
+
+def _median_seed(study: str, model: str, seeds: list[int]) -> int:
+    """Seed of a model whose held-out score is the median over its seeds (the lower one of two middle seeds).
+
+    Args:
+        study (str): Name of the study.
+        model (str): Name of the model (SIMULATED_MODELS).
+        seeds (list[int]): Seeds of the model's final checkpoints.
+
+    Returns:
+        seed (int): Seed; the first of `seeds` if the model evaluation has no score of these seeds.
+    """
+    path = results_path(study, 'model_evaluation', 'model_evaluation.csv')
+    evaluation = pd.read_csv(path) if os.path.isfile(path) else pd.DataFrame(columns=['model', 'seed', 'heldout'])
+    scored = evaluation[(evaluation['model'] == model) & evaluation['seed'].isin(seeds)].dropna(subset=['heldout'])
+    if scored.empty:
+        print(f'{study}: no held-out score of {model} in {path}; rollout of seed {seeds[0]}', flush=True)
+        return seeds[0]
+    scored = scored.sort_values('heldout', kind='stable')
+    return int(scored['seed'].iloc[(len(scored) - 1) // 2])
+
+
+def rollout_fits(study: str, spice_seed: int | None = None) -> list[Fit]:
+    """One fit per model for the rollout: the seed of ``_median_seed``.
+
+    Args:
+        study (str): Name of the study.
+        spice_seed (int | None): Seed of SPICE-EQ and SPICE-RNN instead of the median one.
+
+    Returns:
+        fits (list[Fit], one entry per model): Fits in the order of SIMULATED_MODELS.
+    """
+    dataset_train = load_study(study)[0]
+    loaded = {}     # path -> fits of the checkpoint (SPICE-RNN and SPICE-EQ share one)
+    fits = []
+    for name in SIMULATED_MODELS:
+        kind, = (kind for kind in KINDS if name in MODELS[kind])
+        paths = {checkpoint_seed(path): path for path in final_checkpoints(study, kind)}
+        seed = spice_seed if kind == 'spice' and spice_seed is not None else _median_seed(study, name, list(paths))
+        path = paths[seed]
+        if path not in loaded:
+            loaded[path] = load_fits(study, kind, path, dataset_train)
+        fit, = (fit for fit in loaded[path] if fit.name == name)
+        fits.append(fit)
+    return fits
+
+
+def run_rollout(study: str, checks: PredictiveChecks, dataset: SpiceDataset, output_dir: str,
+                spice_seeds: list[int] | None = None):
+    """Draw the study's rollout figure (PredictiveChecks.rollout); nothing if it has none.
+
+    Args:
+        study (str): Name of the study.
+        checks (PredictiveChecks): Statistics of the study.
+        dataset (SpiceDataset, xs: (B, T, W, F)): Real data.
+        output_dir (str): Folder of the figure.
+        spice_seeds (list[int] | None): One figure per SPICE seed, named ppc_rollout_seed<k>. None: one figure
+            (ppc_rollout) with the median seeds.
+    """
+    if checks.rollout is None:
+        return
+    if spice_seeds is None:
+        checks.rollout(rollout_fits(study), dataset, output_dir, 'ppc_rollout')
+    else:
+        for seed in spice_seeds:
+            checks.rollout(rollout_fits(study, seed), dataset, output_dir, f'ppc_rollout_seed{seed}')
+    print(f'{study}: rollout saved to {output_dir}', flush=True)
+
+
+# -------------------------------------------------------------------------------------------
 # PIPELINE
 # -------------------------------------------------------------------------------------------
 
 def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recount: bool = False,
                              resimulate: bool = False, keep_simulations: bool = False,
-                             only_seeds: list[int] | None = None) -> pd.DataFrame | None:
-    """Simulate (or load the saved files), score and plot one study.
+                             only_seeds: list[int] | None = None, only_rollout: bool = False,
+                             rollout_spice_seeds: list[int] | None = None) -> pd.DataFrame | None:
+    """Simulate (or load the saved files), score and plot one study; then its rollout figure (``run_rollout``).
 
     Args:
         study (str): Name of the study.
@@ -799,14 +878,19 @@ def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recount: bool = F
         keep_simulations (bool): Re-use the simulations also after a refit.
         only_seeds (list[int] | None): Only simulate and count the models with these seeds, without scores and figure.
             None: all.
+        only_rollout (bool): Only the rollout figure.
+        rollout_spice_seeds (list[int] | None): SPICE seeds of the rollout figures (``run_rollout``). None: the median.
 
     Returns:
         scores (pd.DataFrame | None, one row per model, panel and statistic): Scores of the study; None with
-            `only_seeds`.
+            `only_seeds` or `only_rollout`.
     """
     checks, dataset = analysis_settings(study, 'PREDICTIVE_CHECKS'), load_dataset(study)
     output_dir = results_path(study, 'posterior_predictive')
     os.makedirs(output_dir, exist_ok=True)
+    if only_rollout:
+        run_rollout(study, checks, dataset, output_dir, rollout_spice_seeds)
+        return None
     bins = checks.bins(dataset)   # from the real data, so always current
     with open(os.path.join(output_dir, 'ppc_bins.json'), 'w') as file:
         json.dump(bins, file, indent=2)
@@ -828,6 +912,7 @@ def run_posterior_predictive(study: str, n_runs: int = N_RUNS, recount: bool = F
     participants[['model', 'participant_id', 'statistic', 'value']].to_csv(os.path.join(output_dir, 'ppc_participants.csv'), index=False)
 
     plot(df, panels, scores, study, output_dir)
+    run_rollout(study, checks, dataset, output_dir, rollout_spice_seeds)
 
     overview = scores[scores['statistic'] == 'all'].pivot(index='panel', columns='model', values='mean')
     print(f'\n{study}: nRMSE (mean over instances, lower is better)')
@@ -864,7 +949,13 @@ if __name__ == '__main__':
     parser.add_argument('--seeds', type=int, nargs='+', default=None,
                         help='only simulate the instances of these checkpoint seeds (no scores or figure; one job '
                              'per seed, then score with a run without --seeds)')
+    parser.add_argument('--rollout', action='store_true',
+                        help='only the rollout figure of the studies that define one (no simulation of the checks)')
+    parser.add_argument('--rollout_spice_seeds', type=int, nargs='+', default=None,
+                        help='one rollout figure per SPICE seed (ppc_rollout_seed<k>) instead of the median seed')
     args = parser.parse_args()
 
     run_studies(partial(run_posterior_predictive, n_runs=args.n_runs, recount=args.recount, resimulate=args.resimulate,
-                        keep_simulations=args.keep_simulations, only_seeds=args.seeds), args.studies)
+                        keep_simulations=args.keep_simulations, only_seeds=args.seeds, only_rollout=args.rollout,
+                        rollout_spice_seeds=args.rollout_spice_seeds),
+                args.studies)
